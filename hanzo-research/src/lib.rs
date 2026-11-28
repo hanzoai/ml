@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 
 pub mod canonical;
 pub mod controller;
+pub mod evolution;
 pub mod lease;
 pub mod lineage;
 pub mod protocol;
@@ -60,6 +61,14 @@ pub use controller::{
     arm_candidates, detect_host_backends, execute_subprocess, AutonomousController,
     CampaignRegistry, ExposureLedger, ExposureRecord, GpuLock, ObjectiveSpec, SearchArm,
     TrialSummary,
+};
+pub use evolution::{
+    crossover_configs, genome_family_title, gp_matern52_ei, mutate_config, pareto_frontier,
+    seed_genome_templates, spawn_crossover_genome, spawn_mutated_genome, summarize_strategy_run,
+    transfer_genes, AdvancementDecision, AdvancementGate, AshaScheduler, FitnessMetrics,
+    GenomeConfig, GenomeRecord, MapElitesArchive, MapElitesCell, PopulationLedger,
+    ResourceAdmissionPolicy, ResourceStatus, SearchStrategyEngine, SplitMix64,
+    StrategyComparisonMetrics, POPULATIONS, SEARCH_STRATEGIES,
 };
 pub use lease::{CloudLeaseManager, Lease, LeaseOutcome};
 pub use lineage::{
