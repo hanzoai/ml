@@ -42,8 +42,10 @@ use sha2::{Digest, Sha256};
 
 pub mod canonical;
 pub mod controller;
+pub mod evolution;
 pub mod lease;
 pub mod lineage;
+pub mod meta_evolution;
 pub mod protocol;
 pub mod provenance;
 pub mod spool;
@@ -61,11 +63,27 @@ pub use controller::{
     CampaignRegistry, ExposureLedger, ExposureRecord, GpuLock, ObjectiveSpec, SearchArm,
     TrialSummary,
 };
+pub use evolution::{
+    crossover_configs, genome_family_title, gp_matern52_ei, mutate_config, pareto_frontier,
+    seed_genome_templates, spawn_crossover_genome, spawn_mutated_genome, summarize_strategy_run,
+    transfer_genes, AdvancementDecision, AdvancementGate, AshaScheduler, FitnessMetrics,
+    GenomeConfig, GenomeRecord, MapElitesArchive, MapElitesCell, PopulationLedger,
+    ResourceAdmissionPolicy, ResourceStatus, SearchStrategyEngine, SplitMix64,
+    StrategyComparisonMetrics, POPULATIONS, SEARCH_STRATEGIES,
+};
 pub use lease::{CloudLeaseManager, Lease, LeaseOutcome};
 pub use lineage::{
     derive_lineage_policy, verify_promotion_eligibility, ArtifactRef, Claim, ContaminationError,
     DataPurpose, DeterminismReport, EnvironmentV1, GateSpec, LineagePolicy, PairEvidence,
     ResearchEvent, TeacherInteraction,
+};
+pub use meta_evolution::{
+    assert_no_lockbox_in_search, assign_strategy_regrets, compute_scientific_fitness,
+    crossover_meta_strategies, export_science_telemetry, mutate_meta_strategy,
+    pareto_hypervolume_2d, seed_population_templates, CostAccounting, EcosystemAllocation,
+    EcosystemCoordinator, ImmutableEvaluatorSeal, MetaEvolutionEngine, MetaStrategyGenome,
+    OperatorArmStats, OperatorBandit, ScientificFitnessSummary, TypedExecutableCandidate,
+    EVALUATION_TIERS, EXECUTABLE_DOMAINS, SURROGATE_KINDS,
 };
 pub use protocol::{
     epistemic_verdict, paired_comparison, research_yield, student_t_ci95, successor_research_lift,
