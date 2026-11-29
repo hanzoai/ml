@@ -7,11 +7,11 @@ Here, we provide two examples of how to run YOLOv8 using a ML-compiled WASM bina
 To build and test the UI made in Rust you will need [Trunk](https://trunkrs.dev/#install)
 From the `hanzo-ml-wasm-examples/yolo` directory run:
 
-Download assets:
+Download or place a sample JPEG image and a YOLOv8 safetensors checkpoint (exported
+from [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics)):
 
 ```bash
-wget -c https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/candle/examples/bike.jpeg
-wget -c https://huggingface.co/lmz/candle-yolo-v8/resolve/main/yolov8s.safetensors
+# Place your input image (e.g. bike.jpeg) and exported yolov8s.safetensors in this directory.
 ```
 
 Run hot reload server:

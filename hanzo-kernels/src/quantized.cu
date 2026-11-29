@@ -4913,20 +4913,11 @@ extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
 
 // ---------------------------------------------------------------------------
 // moe_route: fused MoE router (softmax over all experts -> top-k -> optional renorm).
-// ONE block/token replaces the candle softmax->asort->narrow->sum->div chain (~6 launches/
+// ONE block/token replaces the multi-op softmax->asort->narrow->sum->div chain (~6 launches/
 // layer). Ported verbatim from the ROCm kernel (hanzo-rocm-kernels quant.hip) -- the algorithm
 // is backend-agnostic (shared-mem reductions only, no warp intrinsics), so it is byte-faithful
 // to the ROCm path and to softmax-then-topk. One source of truth for the routing math.
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// moe_route: fused MoE router (softmax over all experts -> top-k -> optional renorm).
-// ONE block/token replaces the candle softmax->asort->narrow->sum->div chain (~6 launches/
-// layer). Ported verbatim from the ROCm kernel (hanzo-rocm-kernels quant.hip) -- the algorithm
-// is backend-agnostic (shared-mem reductions only, no warp intrinsics), so it is byte-faithful
-// to the ROCm path and to softmax-then-topk. One source of truth for the routing math.
-// ---------------------------------------------------------------------------
-// softmax-then-topk), so this is numerically faithful to the chain it replaces.
 #define MOE_ROUTE_MAX_E 256
 #define MOE_ROUTE_MAX_K 32
 #define MOE_ROUTE_THREADS 64

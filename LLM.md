@@ -152,7 +152,7 @@ crate on top of these; a generator that only checks itself learns nothing new.
 - `scripts/publish-order` is the release set: every crate that does not say
   `publish = false`, topologically sorted. `publish = false` is the one way to keep a
   crate off the registry (examples, demos, the book, the PyPI extension module, and
-  `tensor-tools`, whose crates.io name belongs to the upstream candle author).
+  `tensor-tools`, whose crates.io name is reserved externally).
 - Publishing is CI's job: `.github/workflows/publish.yml`, on a `v*` tag or a manual
   dispatch (`gh workflow run publish.yml -R hanzoai/ml --ref main`), walks that order with
   `cargo publish --no-verify` (GPU build scripts can't run on crates.io builders). It

@@ -608,8 +608,8 @@ fn cuda_moe_iq2xxs_matches_cpu() {
 }
 
 // ---- fused MoE ROUTER (moe_route kernel): softmax-over-all-experts -> top-k by descending logit ->
-// optional renorm of the top-k to sum 1. ONE block/token replaces the candle softmax->asort->narrow->
-// sum->div op chain. Oracle: the CUDA kernel vs the ml-op reference -- the SAME public `moe_route` run
+// optional renorm of the top-k to sum 1. ONE block/token replaces the multi-op softmax->asort->narrow->
+// sum->div chain. Oracle: the CUDA kernel vs the ml-op reference -- the SAME public `moe_route` run
 // on a CPU tensor (no fast path -> it executes the op chain). Mirrors the ROCm `moe_route_numeric`
 // gate. ids must match EXACTLY (descending logit; random data has no f32 ties); weights agree to f32
 // reduction-order tolerance (the kernel sums Z in a shared-mem tree, the CPU sequentially). ----

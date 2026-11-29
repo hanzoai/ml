@@ -4061,7 +4061,7 @@ mod metal_dsl_board {
 
     // NORM arm: DSL `rms_norm_blk_f_f32` (threadgroup-per-row, shared-mem tree reduction, fixed 128
     // threads -- its committed MSL statically sizes the reduction scratch at 128 floats) vs the hand
-    // `rmsnorm_f32` (candle/llama reduce.metal, up to 1024 threads/row). Both f32, same rows x n.
+    // `rmsnorm_f32` (reduce.metal, up to 1024 threads/row). Both f32, same rows x n.
     #[test]
     fn board_rms_norm() {
         let dev = Device::new_metal(0).unwrap();

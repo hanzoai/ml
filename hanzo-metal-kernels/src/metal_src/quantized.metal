@@ -4949,9 +4949,9 @@ void kernel_mul_mv_q4_K_impl(
     const int r0 = tgpig.x;
     const int r1 = tgpig.y;
     const int im = tgpig.z;
-    // 2 simdgroups x NR0 rows (ggml N_SG_Q4_K=2, N_R0_Q4_K=2). The candle 0.9.2 import collapsed
-    // this to a single simdgroup, halving the in-flight simdgroup count and the memory-level
-    // parallelism this bandwidth-bound decode matvec depends on.
+    // 2 simdgroups x NR0 rows (ggml N_SG_Q4_K=2, N_R0_Q4_K=2). A single-simdgroup dispatch
+    // halves the in-flight simdgroup count and the memory-level parallelism this
+    // bandwidth-bound decode matvec depends on.
     constexpr int NR0 = 2;
     const int first_row = (r0 * N_SIMDGROUP + sgitg) * NR0;
     const int ib_row = first_row * nb;

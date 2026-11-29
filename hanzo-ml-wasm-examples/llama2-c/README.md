@@ -10,11 +10,10 @@ From the `hanzo-ml-wasm-examples/llama2-c` directory run:
 Download assets:
 
 ```bash
-# Model and tokenizer
+# Model and tokenizer (TinyStories 15M from karpathy/tinyllamas)
 
-wget -c https://huggingface.co/spaces/lmz/candle-llama2/resolve/main/model.bin
-wget -c https://huggingface.co/spaces/lmz/candle-llama2/resolve/main/tokenizer.json
-
+wget -c https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin -O model.bin
+# Provide a Llama-2 compatible tokenizer.json alongside model.bin.
 ```
 
 Run hot reload server:

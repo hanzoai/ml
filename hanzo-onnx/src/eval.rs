@@ -520,7 +520,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
             "LogSoftmax" => {
                 let input = get(&node.input[0])?;
                 let output = match get_attr_opt::<i64>(node, "axis")? {
-                    None => hanzo_nn::ops::softmax_last_dim(input)?,
+                    None => hanzo_nn::ops::log_softmax(input, hanzo_ml::D::Minus1)?,
                     Some(&axis) => {
                         let axis = input.normalize_axis(axis)?;
                         hanzo_nn::ops::log_softmax(input, axis)?

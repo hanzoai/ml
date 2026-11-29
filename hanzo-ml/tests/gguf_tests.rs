@@ -1,4 +1,4 @@
-//! Regression tests for the allocation caps added in huggingface/candle#3533.
+//! Regression tests for GGUF header and tensor metadata allocation caps.
 
 use hanzo_ml::quantized::gguf_file::Content;
 use hanzo_ml::Device;

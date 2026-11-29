@@ -619,7 +619,7 @@ fn dequantize_mul_mat_vec(
 
 /// Fused MoE router: softmax(logits over ALL experts) -> top-k by descending logit -> optional
 /// renorm of the top-k weights to sum 1 (`norm_topk_prob`). ONE `moe_route` kernel (one block/token)
-/// replaces the candle softmax->asort->narrow->sum->div op chain (~6 launches/layer). `logits` is a
+/// replaces the multi-op softmax->asort->narrow->sum->div chain (~6 launches/layer). `logits` is a
 /// contiguous [ntok, n_experts] f32 view; returns (ids [ntok,topk] u32, weights [ntok,topk] f32).
 /// The full-softmax denominator makes norm=0 byte-faithful to a plain softmax-then-topk and to the
 /// ROCm kernel of the same name (one source of truth for the routing math).

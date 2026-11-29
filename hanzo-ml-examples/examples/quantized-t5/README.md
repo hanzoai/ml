@@ -7,9 +7,9 @@ ML implementation for quantizing and running T5 translation models.
 This example uses a quantized version of the t5 model.
 
 ```bash
-$ cargo run --example quantized-t5 --release -- --prompt "translate to German: A beautiful hanzo."
+$ cargo run --example quantized-t5 --release -- --prompt "translate to German: A beautiful sunrise."
 ...
- Eine schöne Kerze.
+ Ein schöner Sonnenaufgang.
 ```
 
 ## Generating Quantized weight files
@@ -24,13 +24,14 @@ $ cargo run --bin tensor-tools --release -- quantize --quantization q6k PATH/TO/
 
 ## Using custom models
 
-To use a different model, specify the `model-id`.
-
-For example, for text editing, you can use quantized [CoEdit models](https://huggingface.co/jbochi/candle-coedit-quantized).
+To use a different model, specify the `model-id` pointing to any Hugging Face repository
+containing a quantized GGUF T5/CoEdit checkpoint (for example, quantized from
+[google/flan-t5-base](https://huggingface.co/google/flan-t5-base) or
+[grammarly/coedit-large](https://huggingface.co/grammarly/coedit-large)):
 
 ```bash
 $ cargo run --example quantized-t5 --release  -- \
-  --model-id "jbochi/candle-coedit-quantized" \
+  --model-id "<your-hf-org/coedit-quantized>" \
   --prompt "Make this text coherent: Their flight is weak. They run quickly through the tree canopy." \
   --temperature 0
 ...
@@ -42,7 +43,7 @@ custom local or remote `weight-file` and `config-file`s:
 
 ```bash
 cargo run --example quantized-t5 --release  -- \
-  --model-id "jbochi/candle-coedit-quantized" \
+  --model-id "<your-hf-org/coedit-quantized>" \
   --weight-file "model-xl.gguf" \
   --config-file "config-xl.json" \
   --prompt "Rewrite to make this easier to understand: Note that a storm surge is what forecasters consider a hurricane's most treacherous aspect." \

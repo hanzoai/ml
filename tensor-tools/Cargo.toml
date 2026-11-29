@@ -1,6 +1,6 @@
 [package]
 name = "tensor-tools"
-# Not published: the crate name `tensor-tools` on crates.io belongs to the upstream candle author, not Hanzo.
+# Not published: internal workspace utility crate (the `tensor-tools` name is reserved on crates.io).
 publish = false
 version = "0.11.18"
 edition = "2021"
