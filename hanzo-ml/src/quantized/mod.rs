@@ -4147,6 +4147,161 @@ mod tests {
     }
 
     #[test]
+    fn quantized_matmul_accuracy_q8_0_and_q4k() -> crate::Result<()> {
+        use crate::{DType, Device, Module, Tensor};
+
+        let dev = Device::Cpu;
+        let test_cases = [(2, 256, 128), (4, 512, 256), (1, 1024, 512)];
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+            let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let norm_b: f32 = b.iter().map(|y| y * y).sum::<f32>().sqrt();
+            dot / (norm_a * norm_b)
+        };
+
+        let rmse = |a: &[f32], b: &[f32]| -> f32 {
+            let mse: f32 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>()
+                / a.len() as f32;
+            mse.sqrt()
+        };
+
+        for (m, k, n) in test_cases {
+            let w = Tensor::randn(0f32, 1.0, (n, k), &dev)?;
+            let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
+
+            // 1a. Reference F32 matmul: Y = X * W^T
+            let w_t = w.t()?;
+            let ref_f32 = x.matmul(&w_t)?.flatten_all()?.to_vec1::<f32>()?;
+
+            // 1b. Reference F16 matmul: Y_f16 = (X_f16 * W_f16^T) -> F32
+            let w_f16_t = w.to_dtype(DType::F16)?.t()?;
+            let x_f16 = x.to_dtype(DType::F16)?;
+            let ref_f16 = x_f16
+                .matmul(&w_f16_t)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            // 2. Q8_0 quantization and matmul
+            let q8 = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q8_0)?);
+            let q8_vec = super::QMatMul::from_arc(q8)?
+                .forward(&x)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            // 3. Q4K (Q4_K) quantization and matmul
+            let q4k = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q4K)?);
+            let q4k_vec = super::QMatMul::from_arc(q4k)?
+                .forward(&x)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            for (label, reference) in [("F32", &ref_f32), ("F16", &ref_f16)] {
+                let ref_rms =
+                    (reference.iter().map(|v| v * v).sum::<f32>() / reference.len() as f32).sqrt();
+
+                let q8_sim = cos_sim(reference, &q8_vec);
+                let q8_rel_err = rmse(reference, &q8_vec) / ref_rms;
+
+                let q4k_sim = cos_sim(reference, &q4k_vec);
+                let q4k_rel_err = rmse(reference, &q4k_vec) / ref_rms;
+
+                assert!(
+                    q8_sim >= 0.999,
+                    "Q8_0 vs {label} cosine similarity ({q8_sim:.6}) < 0.999 for ({m},{k},{n})"
+                );
+                assert!(
+                    q8_rel_err < 0.02,
+                    "Q8_0 vs {label} relative error ({q8_rel_err:.4}) >= 0.02 for ({m},{k},{n})"
+                );
+                assert!(
+                    q4k_sim >= 0.990,
+                    "Q4_K vs {label} cosine similarity ({q4k_sim:.6}) < 0.990 for ({m},{k},{n})"
+                );
+                assert!(
+                    q4k_rel_err < 0.08,
+                    "Q4_K vs {label} relative error ({q4k_rel_err:.4}) >= 0.08 for ({m},{k},{n})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "wall-clock throughput benchmark; run with cargo test --release -- --ignored"]
+    fn quantized_matmul_perf_benchmark_q8_0_and_q4k() -> crate::Result<()> {
+        use crate::{DType, Device, Module, Tensor};
+        use std::time::Instant;
+
+        let dev = Device::Cpu;
+        let (m, k, n) = (4, 1024, 512);
+        let w = Tensor::randn(0f32, 1.0, (n, k), &dev)?;
+        let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
+
+        let w_t = w.t()?;
+        let w_f16_t = w.to_dtype(DType::F16)?.t()?.contiguous()?;
+        let x_f16 = x.to_dtype(DType::F16)?;
+        let q8 = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q8_0)?);
+        let q8_matmul = super::QMatMul::from_arc(q8)?;
+        let q4k = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q4K)?);
+        let q4k_matmul = super::QMatMul::from_arc(q4k)?;
+
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        let iterations = 20;
+
+        let _ = x.matmul(&w_t)?;
+        let _ = x_f16.matmul(&w_f16_t)?;
+        let _ = q8_matmul.forward(&x)?;
+        let _ = q4k_matmul.forward(&x)?;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = x.matmul(&w_t)?;
+        }
+        let elapsed_f32 = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_f32 = (flops / elapsed_f32) / 1e9;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = x_f16.matmul(&w_f16_t)?;
+        }
+        let elapsed_f16 = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_f16 = (flops / elapsed_f16) / 1e9;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = q8_matmul.forward(&x)?;
+        }
+        let elapsed_q8 = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_q8 = (flops / elapsed_q8) / 1e9;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = q4k_matmul.forward(&x)?;
+        }
+        let elapsed_q4k = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_q4k = (flops / elapsed_q4k) / 1e9;
+
+        println!(
+            "Perf benchmark [Shape ({m}, {k}, {n})]: F32: {gflops_f32:.2} GFLOPS ({:.2} ms) | F16: {gflops_f16:.2} GFLOPS ({:.2} ms) | Q8_0: {gflops_q8:.2} GFLOPS ({:.2} ms) | Q4_K: {gflops_q4k:.2} GFLOPS ({:.2} ms)",
+            elapsed_f32 * 1000.0,
+            elapsed_f16 * 1000.0,
+            elapsed_q8 * 1000.0,
+            elapsed_q4k * 1000.0
+        );
+
+        assert!(gflops_f16 > 0.0);
+        assert!(gflops_q8 > 0.0);
+        assert!(gflops_q4k > 0.0);
+        Ok(())
+    }
+
+    #[test]
     fn block_align_divides_type_size() {
         // `from_u32` and `block_align` are generated from the same `for_each_quant!` table, so
         // walking the id space visits every dtype.

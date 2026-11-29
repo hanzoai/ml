@@ -117,5 +117,5 @@ jobs:
           else
             export RUSTFLAGS="-C debuginfo=line-tables-only"
           fi
-          cargo test -p hanzo-ml --lib quantized::bitcos
+          cargo test -p hanzo-ml --lib quantized::
           cargo test -p hanzo-nn -p hanzo-transformers --lib
