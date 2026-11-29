@@ -29,7 +29,7 @@ use shape::{PyShape, PyShapeWithHole};
 mod onnx;
 
 #[derive(Clone, Debug)]
-#[pyclass(name = "Tensor")]
+#[pyclass(name = "Tensor", from_py_object)]
 /// A `hanzo` tensor.
 struct PyTensor(Tensor);
 
@@ -42,7 +42,7 @@ impl std::ops::Deref for PyTensor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[pyclass(name = "DType")]
+#[pyclass(name = "DType", from_py_object)]
 /// A `hanzo` dtype.
 struct PyDType(DType);
 
@@ -58,14 +58,14 @@ impl PyDType {
 }
 
 impl PyDType {
-    fn from_pyobject(ob: PyObject, py: Python<'_>) -> PyResult<Self> {
+    fn from_pyobject(ob: Py<PyAny>, py: Python<'_>) -> PyResult<Self> {
         use std::str::FromStr;
         if let Ok(dtype) = ob.extract::<String>(py) {
             let dtype = DType::from_str(&dtype)
                 .map_err(|_| PyTypeError::new_err(format!("invalid dtype '{dtype}'")))?;
             Ok(Self(dtype))
         } else {
-            ob.extract(py)
+            Ok(ob.extract(py)?)
         }
     }
 }
@@ -114,8 +114,10 @@ impl PyDevice {
     }
 }
 
-impl<'py> FromPyObject<'py> for PyDevice {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> FromPyObject<'a, 'py> for PyDevice {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let device: String = ob.extract()?;
         let device = match device.as_str() {
             "cpu" => PyDevice::Cpu,
@@ -143,13 +145,13 @@ impl<'py> IntoPyObject<'py> for PyDevice {
 }
 
 trait PyWithDType: WithDType {
-    fn to_py(&self, py: Python<'_>) -> PyResult<PyObject>;
+    fn to_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>>;
 }
 
 macro_rules! pydtype {
     ($ty:ty, $conv:expr) => {
         impl PyWithDType for $ty {
-            fn to_py(&self, py: Python<'_>) -> PyResult<PyObject> {
+            fn to_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 $conv(*self).into_py_any(py)
             }
         }
@@ -241,11 +243,13 @@ enum Indexer {
 }
 
 #[derive(Debug)]
-struct TorchTensor(PyObject);
+struct TorchTensor(Py<PyAny>);
 
-impl<'py> pyo3::FromPyObject<'py> for TorchTensor {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
-        let numpy_value: PyObject = ob.getattr("numpy")?.call0()?.extract()?;
+impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for TorchTensor {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let numpy_value: Py<PyAny> = ob.getattr("numpy")?.call0()?.extract()?;
         Ok(TorchTensor(numpy_value))
     }
 }
@@ -256,7 +260,7 @@ impl PyTensor {
     #[pyo3(text_signature = "(self, data:_ArrayLike)")]
     // TODO: Handle arbitrary input dtype and shape.
     /// Creates a new tensor from a Python value. The value can be a scalar or array-like object.
-    fn new(py: Python<'_>, data: PyObject) -> PyResult<Self> {
+    fn new(py: Python<'_>, data: Py<PyAny>) -> PyResult<Self> {
         use Device::Cpu;
         let tensor = if let Ok(vs) = data.extract::<u32>(py) {
             Tensor::new(vs, &Cpu).map_err(wrap_err)?
@@ -298,10 +302,10 @@ impl PyTensor {
 
     /// Gets the tensor's data as a Python scalar or array-like object.
     /// &RETURNS&: _ArrayLike
-    fn values(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         struct M<'a>(Python<'a>);
         impl MapDType for M<'_> {
-            type Output = PyObject;
+            type Output = Py<PyAny>;
             fn f<T: PyWithDType>(&self, t: &Tensor) -> PyResult<Self::Output> {
                 match t.rank() {
                     0 => t.to_scalar::<T>().map_err(wrap_err)?.to_py(self.0),
@@ -353,9 +357,9 @@ impl PyTensor {
 
     /// Converts hanzo's tensor to pytorch's tensor
     /// &RETURNS&: torch.Tensor
-    fn to_torch(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn to_torch(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let hanzo_values = self.values(py)?;
-        let torch_tensor: PyObject = py
+        let torch_tensor: Py<PyAny> = py
             .import("torch")?
             .getattr("tensor")?
             .call1((hanzo_values,))?
@@ -366,7 +370,7 @@ impl PyTensor {
     #[getter]
     /// Gets the tensor's shape.
     /// &RETURNS&: Tuple[int]
-    fn shape(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn shape(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         PyTuple::new(py, self.0.dims())?.into_py_any(py)
     }
 
@@ -380,7 +384,7 @@ impl PyTensor {
     #[getter]
     /// Gets the tensor's strides.
     /// &RETURNS&: Tuple[int]
-    fn stride(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn stride(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         PyTuple::new(py, self.0.stride())?.into_py_any(py)
     }
 
@@ -394,7 +398,7 @@ impl PyTensor {
     #[getter]
     /// Gets the tensor's device.
     /// &RETURNS&: Device
-    fn device(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn device(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         PyDevice::from_device(self.0.device()).into_py_any(py)
     }
 
@@ -536,7 +540,7 @@ impl PyTensor {
 
     /// Index a tensor.
     /// &RETURNS&: Tensor
-    fn __getitem__(&self, py: Python, idx: PyObject) -> PyResult<Self> {
+    fn __getitem__(&self, py: Python, idx: Py<PyAny>) -> PyResult<Self> {
         let mut indexers: Vec<Indexer> = vec![];
         let dims = self.0.shape().dims();
 
@@ -569,7 +573,7 @@ impl PyTensor {
                     Indexer::Index(to_absolute_index(index, current_dim, dims)?),
                     current_dim + 1,
                 ))
-            } else if let Ok(slice) = py_indexer.downcast::<pyo3::types::PySlice>() {
+            } else if let Ok(slice) = py_indexer.cast::<pyo3::types::PySlice>() {
                 // Handle a single slice e.g. tensor[0:1] or tensor[0:-1]
                 let index = slice.indices(dims[current_dim] as isize)?;
                 Ok((
@@ -585,7 +589,7 @@ impl PyTensor {
                     ));
                 }
                 Ok((Indexer::IndexSelect(t), current_dim + 1))
-            } else if let Ok(list) = py_indexer.downcast::<pyo3::types::PyList>() {
+            } else if let Ok(list) = py_indexer.cast::<pyo3::types::PyList>() {
                 // Handle a list of indices e.g. tensor[[0,1]]
                 let mut indexes = vec![];
                 for item in list.iter() {
@@ -598,7 +602,7 @@ impl PyTensor {
                     ),
                     current_dim + 1,
                 ))
-            } else if py_indexer.is(&py_indexer.py().Ellipsis()) {
+            } else if py_indexer.is(py_indexer.py().Ellipsis()) {
                 // Handle '...' e.g. tensor[..., 0]
                 if current_dim > 0 {
                     return Err(PyTypeError::new_err(
@@ -616,7 +620,7 @@ impl PyTensor {
             }
         }
 
-        if let Ok(tuple) = idx.downcast_bound::<pyo3::types::PyTuple>(py) {
+        if let Ok(tuple) = idx.cast_bound::<pyo3::types::PyTuple>(py) {
             let not_none_count: usize = tuple.iter().filter(|x| !x.is_none()).count();
 
             if not_none_count > dims.len() {
@@ -631,7 +635,7 @@ impl PyTensor {
                 indexers.push(indexer);
             }
         } else {
-            let (indexer, _) = extract_indexer(idx.downcast_bound::<PyAny>(py)?, 0, dims, 1)?;
+            let (indexer, _) = extract_indexer(idx.bind(py), 0, dims, 1)?;
             indexers.push(indexer);
         }
 
@@ -900,7 +904,7 @@ impl PyTensor {
     #[pyo3(text_signature = "(self, dim:Union[int, List[int]])")]
     /// Returns the sum of all elements in the input tensor. The sum is performed over all the input dimensions.
     /// &RETURNS&: Tensor
-    fn sum_keepdim(&self, dims: PyObject, py: Python<'_>) -> PyResult<Self> {
+    fn sum_keepdim(&self, dims: Py<PyAny>, py: Python<'_>) -> PyResult<Self> {
         let dims = if let Ok(dim) = dims.extract::<usize>(py) {
             vec![dim]
         } else {
@@ -992,9 +996,9 @@ impl PyTensor {
         let mut dtype: Option<PyDType> = None;
         let mut other: Option<PyTensor> = None;
 
-        fn handle_duplicates<T>(
+        fn handle_duplicates<T, E>(
             opt: &mut Option<T>,
-            extraction_result: PyResult<T>,
+            extraction_result: Result<T, E>,
             err_msg: &'static str,
         ) -> PyResult<()> {
             if let Ok(successful_extraction) = extraction_result {
@@ -1091,7 +1095,7 @@ impl PyTensor {
     #[pyo3(text_signature = "(self, dtype:Union[str,DType])")]
     /// Convert the tensor to a new dtype.
     /// &RETURNS&: Tensor
-    fn to_dtype(&self, dtype: PyObject, py: Python<'_>) -> PyResult<Self> {
+    fn to_dtype(&self, dtype: Py<PyAny>, py: Python<'_>) -> PyResult<Self> {
         let dtype = PyDType::from_pyobject(dtype, py)?;
         Ok(PyTensor(self.0.to_dtype(dtype.0).map_err(wrap_err)?))
     }
@@ -1162,7 +1166,7 @@ fn stack(tensors: Vec<PyTensor>, dim: usize) -> PyResult<PyTensor> {
 #[pyo3(text_signature = "(data:_ArrayLike)")]
 /// Creates a new tensor from a Python value. The value can be a scalar or array-like object.
 /// &RETURNS&: Tensor
-fn tensor(py: Python<'_>, data: PyObject) -> PyResult<PyTensor> {
+fn tensor(py: Python<'_>, data: Py<PyAny>) -> PyResult<PyTensor> {
     PyTensor::new(py, data)
 }
 
@@ -1193,7 +1197,7 @@ fn randn(_py: Python<'_>, shape: PyShape, device: Option<PyDevice>) -> PyResult<
 fn ones(
     py: Python<'_>,
     shape: PyShape,
-    dtype: Option<PyObject>,
+    dtype: Option<Py<PyAny>>,
     device: Option<PyDevice>,
 ) -> PyResult<PyTensor> {
     let dtype = match dtype {
@@ -1212,7 +1216,7 @@ fn ones(
 fn zeros(
     py: Python<'_>,
     shape: PyShape,
-    dtype: Option<PyObject>,
+    dtype: Option<Py<PyAny>>,
     device: Option<PyDevice>,
 ) -> PyResult<PyTensor> {
     let dtype = match dtype {
@@ -1225,7 +1229,7 @@ fn zeros(
 }
 
 #[derive(Debug, Clone)]
-#[pyclass(name = "QTensor")]
+#[pyclass(name = "QTensor", from_py_object)]
 /// A quantized tensor.
 struct PyQTensor(Arc<QTensor>);
 
@@ -1256,7 +1260,7 @@ impl PyQTensor {
     #[getter]
     ///Gets the shape of the tensor.
     /// &RETURNS&: Tuple[int]
-    fn shape(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn shape(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         PyTuple::new(py, self.0.shape().dims())?.into_py_any(py)
     }
 
@@ -1289,7 +1293,7 @@ impl PyQTensor {
 #[pyo3(text_signature = "(path:Union[str,PathLike])")]
 /// Loads a safetensors file. Returns a dictionary mapping tensor names to tensors.
 /// &RETURNS&: Dict[str,Tensor]
-fn load_safetensors(path: &str, py: Python<'_>) -> PyResult<PyObject> {
+fn load_safetensors(path: &str, py: Python<'_>) -> PyResult<Py<PyAny>> {
     let res = ::hanzo_ml::safetensors::load(path, &Device::Cpu).map_err(wrap_err)?;
     let res = res
         .into_iter()
@@ -1322,7 +1326,7 @@ fn load_ggml(
     path: &str,
     device: Option<PyDevice>,
     py: Python<'_>,
-) -> PyResult<(PyObject, PyObject, PyObject)> {
+) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
     let mut file = std::fs::File::open(path)?;
     let device = device.unwrap_or(PyDevice::Cpu).as_device()?;
     let ggml =
@@ -1362,11 +1366,11 @@ fn load_gguf(
     path: &str,
     device: Option<PyDevice>,
     py: Python<'_>,
-) -> PyResult<(PyObject, PyObject)> {
+) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let device = device.unwrap_or(PyDevice::Cpu).as_device()?;
     use ::hanzo_ml::quantized::gguf_file;
-    fn gguf_value_to_pyobject(v: &gguf_file::Value, py: Python<'_>) -> PyResult<PyObject> {
-        let v: PyObject = match v {
+    fn gguf_value_to_pyobject(v: &gguf_file::Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let v: Py<PyAny> = match v {
             gguf_file::Value::U8(x) => x.into_py_any(py)?,
             gguf_file::Value::I8(x) => x.into_py_any(py)?,
             gguf_file::Value::U16(x) => x.into_py_any(py)?,
@@ -1384,7 +1388,7 @@ fn load_gguf(
                 for elem in x.iter() {
                     list.append(gguf_value_to_pyobject(elem, py)?)?;
                 }
-                list.into()
+                list.into_any().unbind()
             }
         };
         Ok(v)
@@ -1417,7 +1421,7 @@ fn load_gguf(
     signature = (path, tensors, metadata)
 )]
 /// Save quanitzed tensors and metadata to a GGUF file.
-fn save_gguf(path: &str, tensors: PyObject, metadata: PyObject, py: Python<'_>) -> PyResult<()> {
+fn save_gguf(path: &str, tensors: Py<PyAny>, metadata: Py<PyAny>, py: Python<'_>) -> PyResult<()> {
     use ::hanzo_ml::quantized::gguf_file;
 
     fn pyobject_to_gguf_value(v: &Bound<PyAny>, py: Python<'_>) -> PyResult<gguf_file::Value> {
@@ -1445,7 +1449,7 @@ fn save_gguf(path: &str, tensors: PyObject, metadata: PyObject, py: Python<'_>) 
             gguf_file::Value::Bool(x)
         } else if let Ok(x) = v.extract::<String>() {
             gguf_file::Value::String(x)
-        } else if let Ok(x) = v.extract::<Vec<PyObject>>() {
+        } else if let Ok(x) = v.extract::<Vec<Py<PyAny>>>() {
             let x = x
                 .into_iter()
                 .map(|f| pyobject_to_gguf_value(f.bind(py), py))
@@ -1459,7 +1463,7 @@ fn save_gguf(path: &str, tensors: PyObject, metadata: PyObject, py: Python<'_>) 
         Ok(v)
     }
     let tensors = tensors
-        .downcast_bound::<PyDict>(py)
+        .cast_bound::<PyDict>(py)
         .map_err(|_| PyErr::new::<PyValueError, _>("expected a dict"))?
         .iter()
         .map(|(key, value)| {
@@ -1472,14 +1476,14 @@ fn save_gguf(path: &str, tensors: PyObject, metadata: PyObject, py: Python<'_>) 
         .collect::<PyResult<Vec<_>>>()?;
 
     let metadata = metadata
-        .downcast_bound::<PyDict>(py)
+        .cast_bound::<PyDict>(py)
         .map_err(|_| PyErr::new::<PyValueError, _>("expected a dict"))?
         .iter()
         .map(|(key, value)| {
             Ok((
                 key.extract::<String>()
                     .map_err(|_| PyErr::new::<PyValueError, _>("keys must be strings"))?,
-                pyobject_to_gguf_value(&value.as_borrowed(), py)?,
+                pyobject_to_gguf_value(&value, py)?,
             ))
         })
         .collect::<PyResult<Vec<_>>>()?;

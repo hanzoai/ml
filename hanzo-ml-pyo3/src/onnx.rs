@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyList, PyTuple};
 
 #[derive(Clone, Debug)]
-#[pyclass(name = "ONNXTensorDescription")]
+#[pyclass(name = "ONNXTensorDescription", from_py_object)]
 /// A wrapper around an ONNX tensor description.
 pub struct PyONNXTensorDescriptor(ONNXTensor);
 
@@ -80,7 +80,7 @@ impl PyONNXTensorDescriptor {
 }
 
 #[derive(Clone, Debug)]
-#[pyclass(name = "ONNXModel")]
+#[pyclass(name = "ONNXModel", from_py_object)]
 /// A wrapper around an ONNX model.
 pub struct PyONNXModel(ModelProto);
 
@@ -164,7 +164,7 @@ impl PyONNXModel {
 
     /// Get the weights of the model.
     /// &RETURNS&: Dict[str, Tensor]
-    fn initializers(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn initializers(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let mut entries = Vec::new();
         if let Some(graph) = self.0.graph.as_ref() {
             for tensor_description in graph.initializer.iter() {
@@ -199,7 +199,7 @@ impl PyONNXModel {
     #[pyo3(text_signature = "(self, inputs:Dict[str,Tensor])")]
     /// Run the model on the given inputs.
     /// &RETURNS&: Dict[str,Tensor]
-    fn run(&self, py: Python<'_>, inputs: HashMap<String, PyTensor>) -> PyResult<PyObject> {
+    fn run(&self, py: Python<'_>, inputs: HashMap<String, PyTensor>) -> PyResult<Py<PyAny>> {
         let unwrapped_tensors: HashMap<String, _> =
             inputs.into_iter().map(|(k, v)| (k, v.0)).collect();
 

@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-datasets"
-version = "0.11.10"
+version = "0.11.11"
 edition = "2021"
 description = "Multi-backend tensor & ML framework for Rust — part of the Hanzo ML stack."
 repository = "https://github.com/hanzoai/ml"
@@ -11,8 +11,8 @@ readme = "README.md"
 
 [dependencies]
 byteorder = "1.4.3"
-hanzo-ml = { path = "../hanzo-ml", package = "hanzo-ml", version = "0.11.111" }
-hanzo-nn = { path = "../hanzo-nn", version = "0.11.48" }
+hanzo-ml = { path = "../hanzo-ml", package = "hanzo-ml", version = "0.11.125" }
+hanzo-nn = { path = "../hanzo-nn", version = "0.11.52" }
 hf-hub = { version = "1.0.0", features = ["blocking"] }
 intel-mkl-src = { version = "0.8.1", features = ["mkl-static-lp64-iomp"], optional = true }
 memmap2 = { version = "0.9.3", features = ["stable_deref_trait"] }

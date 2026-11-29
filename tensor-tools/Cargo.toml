@@ -12,7 +12,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 anyhow = { version = "1", features = ["backtrace"] }
-hanzo-ml = { path = "../hanzo-ml", package = "hanzo-ml", version = "0.11.111" }
+hanzo-ml = { path = "../hanzo-ml", package = "hanzo-ml", version = "0.11.125" }
 clap = { version = "4.2.4", features = ["derive"] }
 rayon = "1.7.0"
 safetensors = "0.8.0"

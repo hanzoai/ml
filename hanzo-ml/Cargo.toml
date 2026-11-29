@@ -12,7 +12,7 @@ readme = "README.md"
 [dependencies]
 accelerate-src = { version = "0.3.2", optional = true }
 byteorder = "1.4.3"
-hanzo-kernels = { path = "../hanzo-kernels", version = "0.11.44", optional = true }
+hanzo-kernels = { path = "../hanzo-kernels", version = "0.11.45", optional = true }
 hanzo-metal-kernels = { path = "../hanzo-metal-kernels", version = "0.11.49", optional = true }
 objc2-metal = { version = "0.3.1", optional = true }
 objc2-foundation = { version = "0.3.1", optional = true }
@@ -49,7 +49,7 @@ tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-
 anyhow = { version = "1", features = ["backtrace"] }
 clap = { version = "4.2.4", features = ["derive"] }
 criterion = { version = "0.8", default-features = false }
-hanzo-research = { path = "../hanzo-research", version = "0.2.5" }
+hanzo-research = { path = "../hanzo-research", version = "0.2.6" }
 serde_json = "1.0.99"
 # Evolutionary autotuner (Space / Evolution / Evaluator). Test-only; `default-features = false` keeps
 # cubecl's runtime backends out of the ml test build -- only the schedule-search algebra is used.

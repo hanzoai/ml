@@ -31,5 +31,5 @@ line-length = 119
 target-version = ['py35']
 
 [project.optional-dependencies]
-testing = ["pytest", "black==26.3.1"]
+testing = ["pytest", "black>=26.10.1"]
 huggingface = ["transformers>=4.53.0", "huggingface-hub>=0.17.3"]

@@ -4,7 +4,7 @@
 
 [package]
 name = "hanzo-kernels"
-version = "0.11.44"
+version = "0.11.45"
 edition = "2021"
 description = "Multi-backend tensor & ML framework for Rust — part of the Hanzo ML stack."
 repository = "https://github.com/hanzoai/ml"
@@ -18,5 +18,5 @@ license = "MIT OR Apache-2.0"
 cutile = []
 
 [build-dependencies]
-bindgen_cuda = { package = "hanzo-bindgen-cuda", version = "0.1.8" }
+bindgen_cuda = { package = "hanzo-bindgen-cuda", version = "0.1.9" }
 glob = "0.3"

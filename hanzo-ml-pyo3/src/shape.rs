@@ -5,15 +5,17 @@ use pyo3::prelude::*;
 /// Represents an absolute shape e.g. (1, 2, 3)
 pub struct PyShape(Vec<usize>);
 
-impl<'py> pyo3::FromPyObject<'py> for PyShape {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyShape {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         if ob.is_none() {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "Shape cannot be None",
             ));
         }
 
-        let tuple = ob.downcast::<pyo3::types::PyTuple>()?;
+        let tuple = ob.cast::<pyo3::types::PyTuple>()?;
         if tuple.len() == 1 {
             let first_element = tuple.get_item(0)?;
             let dims: Vec<usize> = first_element.extract()?;
@@ -35,15 +37,17 @@ impl From<PyShape> for ::hanzo_ml::Shape {
 /// Represents a shape with a hole in it e.g. (1, -1, 3)
 pub struct PyShapeWithHole(Vec<isize>);
 
-impl<'py> pyo3::FromPyObject<'py> for PyShapeWithHole {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyShapeWithHole {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         if ob.is_none() {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "Shape cannot be None",
             ));
         }
 
-        let tuple = ob.downcast::<pyo3::types::PyTuple>()?;
+        let tuple = ob.cast::<pyo3::types::PyTuple>()?;
         let dims: Vec<isize> = if tuple.len() == 1 {
             let first_element = tuple.get_item(0)?;
             first_element.extract()?
