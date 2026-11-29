@@ -50,23 +50,22 @@ enum Commands {
     List,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     init_logging()?;
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::All { model, output } => run_all_benchmarks(model, output).await,
+        Commands::All { model, output } => run_all_benchmarks(model, output),
         Commands::Benchmark {
             model,
             benchmark,
             output,
-        } => run_single_benchmark(model, benchmark, output).await,
-        Commands::List => list_benchmarks().await,
+        } => run_single_benchmark(model, benchmark, output),
+        Commands::List => list_benchmarks(),
     }
 }
 
-async fn run_all_benchmarks(model_path: PathBuf, output_dir: Option<PathBuf>) -> Result<()> {
+fn run_all_benchmarks(model_path: PathBuf, output_dir: Option<PathBuf>) -> Result<()> {
     info!("Running all benchmarks for model: {}", model_path.display());
 
     let runner = BenchmarkRunner::default();
@@ -98,7 +97,7 @@ async fn run_all_benchmarks(model_path: PathBuf, output_dir: Option<PathBuf>) ->
     Ok(())
 }
 
-async fn run_single_benchmark(
+fn run_single_benchmark(
     model_path: PathBuf,
     benchmark_name: String,
     output_dir: Option<PathBuf>,
@@ -140,7 +139,7 @@ async fn run_single_benchmark(
     Ok(())
 }
 
-async fn list_benchmarks() -> Result<()> {
+fn list_benchmarks() -> Result<()> {
     println!("Available Benchmarks:");
     println!("====================");
     println!("🔹 perplexity - Measures model perplexity on evaluation dataset");

@@ -3,16 +3,14 @@
 **Native Rust training framework for Hanzo ML models** using the zen-agentic-dataset and zen-identity-dataset.
 
 [![Crates.io](https://img.shields.io/crates/v/hanzo-training.svg)](https://crates.io/crates/hanzo-training)
-[![License: BSD-3-Clause OR Apache-2.0](https://img.shields.io/badge/license-BSD--3--Clause%20OR%20Apache--2.0-blue)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](../LICENSE)
 
 ## Features
 
-- 🚀 **Native Rust Performance** - No Python overhead, maximum speed
-- 🎯 **Zero-Copy Data Loading** - Efficient memory usage with large datasets  
-- 🔥 **Multi-GPU Support** - CUDA and Metal acceleration via hanzo-ml
-- 📊 **Built-in Evaluation** - Integrated benchmarking and metrics
-- 🎛️ **Flexible Configuration** - YAML/TOML configuration files
-- 📈 **W&B Integration** - Optional Weights & Biases logging
+- 🚀 **Trainer-Free GRPO** (`hanzo_training::grpo`) — pure `hanzo-ml` autograd + `hanzo_nn::AdamW` + `LogitsProcessor` rollouts (`cargo run -p hanzo-training --example grpo_toy`)
+- 🎛️ **Flexible Configuration** — YAML/JSON/TOML configuration loading, validation, and template generation (`hanzo-training validate`, `hanzo-training template`)
+- 🔥 **Hardware Acceleration** — CUDA and Metal feature flags via `hanzo-ml`
+- 📊 **Metrics & Logging** — `MetricsCollector`, `ConsoleLogger`, `FileLogger`, `MultiLogger`, and `hanzo-eval` CLI
 
 ## Quick Start
 
@@ -44,17 +42,17 @@ trainer.train()?;
 ### Command Line
 
 ```bash
-# Train Qwen-4B on zen-agentic-dataset
-hanzo-train --config configs/qwen4b.yaml --dataset /path/to/zen-agentic-dataset
+# Run the connected trainer-free GRPO example
+cargo run -p hanzo-training --example grpo_toy
 
-# Evaluate model
-hanzo-eval --model ./output/qwen4b --benchmarks all
+# Validate a training configuration
+hanzo-training validate --config configs/zen-agentic-qwen4b.yaml
 
-# Train with GPU acceleration
-hanzo-train --config configs/llama7b.yaml --device cuda:0
+# Generate a starter YAML template
+hanzo-training template --output qwen4b.yaml --template qwen
 
-# Train with multiple GPUs
-hanzo-train --config configs/llama70b.yaml --device cuda --multi-gpu
+# List evaluation benchmarks
+hanzo-eval list
 ```
 
 ## Integration with Zen Agentic Dataset
@@ -132,7 +130,7 @@ zen-identity-dataset/
 
 ```bash
 # Train base model on agentic programming data
-hanzo-train --config configs/zen-agentic-qwen4b.yaml
+hanzo-training --config configs/zen-agentic-qwen4b.yaml
 ```
 
 **Configuration:**
@@ -161,7 +159,7 @@ training:
 
 ```bash  
 # Fine-tune personality and identity
-hanzo-train --config configs/zen-identity.yaml \
+hanzo-training --config configs/zen-identity.yaml \
   --checkpoint ./output/zen-coder-4b
 ```
 
@@ -282,13 +280,13 @@ let dataset = ZenIdentityDataset::new(
 
 ```bash
 # Create Qwen template
-hanzo-train template --output qwen4b.yaml --template qwen
+hanzo-training template --output qwen4b.yaml --template qwen
 
 # Create Llama template  
-hanzo-train template --output llama8b.yaml --template llama
+hanzo-training template --output llama8b.yaml --template llama
 
 # Create identity fine-tuning template
-hanzo-train template --output identity.yaml --template identity
+hanzo-training template --output identity.yaml --template identity
 ```
 
 ### Example Configuration
@@ -350,7 +348,7 @@ trainer.train()
 
 ```bash
 # Continue with hanzo-training (Rust) for fine-tuning
-hanzo-train --config identity.yaml \
+hanzo-training --config identity.yaml \
   --checkpoint ./output/python-trained \
   --output ./output/identity-tuned
 ```
@@ -362,15 +360,14 @@ hanzo-train --config identity.yaml \
 ```rust
 use hanzo_training::{TrainingConfig, Trainer};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = TrainingConfig::from_file("config.yaml")?;
     let mut trainer = Trainer::new(config)?;
     
     let result = trainer.train()?;
     println!("Training completed: final_loss={:.6}", result.final_loss);
     
-    trainer.save_checkpoint("./output/final_model")?;
+    trainer.save_checkpoint(std::path::Path::new("./output/final_model"))?;
     Ok(())
 }
 ```
@@ -400,12 +397,12 @@ echo "🚀 Starting Zen model training pipeline"
 
 # Stage 1: Foundation training on agentic data
 echo "📚 Stage 1: Foundation training"
-hanzo-train --config configs/zen-agentic-qwen4b.yaml \
+hanzo-training --config configs/zen-agentic-qwen4b.yaml \
   --output ./models/foundation
 
 # Stage 2: Identity fine-tuning  
 echo "🎭 Stage 2: Identity fine-tuning"
-hanzo-train --config configs/zen-identity.yaml \
+hanzo-training --config configs/zen-identity.yaml \
   --checkpoint ./models/foundation \
   --output ./models/identity
 
@@ -433,8 +430,8 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guid
 
 This project is licensed under either of:
 
-- BSD 3-Clause License ([LICENSE-MIT (or LICENSE-APACHE)](LICENSE-MIT (or LICENSE-APACHE)))
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](../LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](../LICENSE-APACHE))
 
 at your option.
 

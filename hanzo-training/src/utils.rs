@@ -11,7 +11,6 @@ pub fn estimate_training_time(
     epochs: usize,
     tokens_per_second: usize,
 ) -> f64 {
-    let _total_tokens = dataset_size * epochs;
     let batches = dataset_size.div_ceil(batch_size);
     let total_batches = batches * epochs;
 
