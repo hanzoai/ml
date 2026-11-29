@@ -4170,9 +4170,33 @@ mod tests {
             mse.sqrt()
         };
 
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut seeded_randn = |rows: usize, cols: usize| -> crate::Result<Tensor> {
+            let total = rows * cols;
+            let mut data = Vec::with_capacity(total);
+            while data.len() < total {
+                let u1 = ((next_u64() >> 11) as f64 + 1.0) / ((1u64 << 53) as f64);
+                let u2 = ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+                let r = (-2.0 * u1.ln()).sqrt();
+                let theta = 2.0 * std::f64::consts::PI * u2;
+                data.push((r * theta.cos()) as f32);
+                if data.len() < total {
+                    data.push((r * theta.sin()) as f32);
+                }
+            }
+            Tensor::from_vec(data, (rows, cols), &dev)
+        };
+
         for (m, k, n) in test_cases {
-            let w = Tensor::randn(0f32, 1.0, (n, k), &dev)?;
-            let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
+            let w = seeded_randn(n, k)?;
+            let x = seeded_randn(m, k)?;
 
             // 1a. Reference F32 matmul: Y = X * W^T
             let w_t = w.t()?;
