@@ -45,6 +45,7 @@ pub mod controller;
 pub mod evolution;
 pub mod lease;
 pub mod lineage;
+pub mod meta_evolution;
 pub mod protocol;
 pub mod provenance;
 pub mod spool;
@@ -75,6 +76,14 @@ pub use lineage::{
     derive_lineage_policy, verify_promotion_eligibility, ArtifactRef, Claim, ContaminationError,
     DataPurpose, DeterminismReport, EnvironmentV1, GateSpec, LineagePolicy, PairEvidence,
     ResearchEvent, TeacherInteraction,
+};
+pub use meta_evolution::{
+    assert_no_lockbox_in_search, assign_strategy_regrets, compute_scientific_fitness,
+    crossover_meta_strategies, export_science_telemetry, mutate_meta_strategy,
+    pareto_hypervolume_2d, seed_population_templates, CostAccounting, EcosystemAllocation,
+    EcosystemCoordinator, ImmutableEvaluatorSeal, MetaEvolutionEngine, MetaStrategyGenome,
+    OperatorArmStats, OperatorBandit, ScientificFitnessSummary, TypedExecutableCandidate,
+    EVALUATION_TIERS, EXECUTABLE_DOMAINS, SURROGATE_KINDS,
 };
 pub use protocol::{
     epistemic_verdict, paired_comparison, research_yield, student_t_ci95, successor_research_lift,
