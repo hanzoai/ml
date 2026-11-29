@@ -2208,18 +2208,20 @@ impl PopulationLedger {
             "benchmark": genome.benchmark,
             "command": command,
         });
-        let mut opts = TaskDispatchOptions::default();
-        opts.job_id = Some(format!("evo-{}", genome.genome_id));
-        opts.target = if target.is_empty() {
-            None
-        } else {
-            Some(target.to_string())
+        let opts = TaskDispatchOptions {
+            job_id: Some(format!("evo-{}", genome.genome_id)),
+            target: if target.is_empty() {
+                None
+            } else {
+                Some(target.to_string())
+            },
+            required_backend: Some(if genome.config.requires_gpu_backbone() {
+                "CUDA".into()
+            } else {
+                "CPU".into()
+            }),
+            ..TaskDispatchOptions::default()
         };
-        opts.required_backend = Some(if genome.config.requires_gpu_backbone() {
-            "CUDA".into()
-        } else {
-            "CPU".into()
-        });
         let resp = client.dispatch_task(&payload, &opts)?;
         self.wal.append(
             "genome_dispatched",
