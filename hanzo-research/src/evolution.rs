@@ -197,10 +197,7 @@ impl GenomeConfig {
 
     pub fn requires_gpu_backbone(&self) -> bool {
         (!self.use_cached_repr)
-            || matches!(
-                self.adaptation.as_str(),
-                "top_layers" | "lora" | "full_ft"
-            )
+            || matches!(self.adaptation.as_str(), "top_layers" | "lora" | "full_ft")
     }
 
     pub fn to_feature_vector(&self) -> Vec<f64> {
@@ -480,16 +477,15 @@ impl AdvancementGate {
 
 fn niche_coords(genome: &GenomeRecord) -> (&'static str, &'static str, &'static str) {
     let cfg = &genome.config;
-    let compute_tier = if cfg.use_cached_repr
-        && !cfg.requires_gpu_backbone()
-        && genome.fitness.gpu_seconds <= 0.0
-    {
-        "cpu_cached"
-    } else if genome.fitness.gpu_seconds <= 180.0 && cfg.adaptation != "full_ft" {
-        "gpu_light"
-    } else {
-        "gpu_full"
-    };
+    let compute_tier =
+        if cfg.use_cached_repr && !cfg.requires_gpu_backbone() && genome.fitness.gpu_seconds <= 0.0
+        {
+            "cpu_cached"
+        } else if genome.fitness.gpu_seconds <= 180.0 && cfg.adaptation != "full_ft" {
+            "gpu_light"
+        } else {
+            "gpu_full"
+        };
 
     let sup = match cfg.supervision.as_str() {
         "hybrid" => "hybrid",
@@ -687,7 +683,10 @@ impl AshaScheduler {
             benchmark: cand.benchmark.clone(),
             generation: cand.generation + 1,
             parent_ids: vec![cand.genome_id.clone()],
-            operator: format!("asha_promote:r{}->r{}", cand.config.fidelity_rung, next_rung),
+            operator: format!(
+                "asha_promote:r{}->r{}",
+                cand.config.fidelity_rung, next_rung
+            ),
             strategy: cand.strategy.clone(),
             hypothesis: format!(
                 "ASHA promotion of top rung-{} survivor {} ({:.4})",
@@ -976,7 +975,8 @@ pub fn mutate_config(
             cfg.lr = round_dec((cfg.lr * f).clamp(5e-6, 2e-2), 8);
         }
         "supervision" => {
-            cfg.supervision = SUPERVISION_MODES[rng.rand_index(SUPERVISION_MODES.len())].to_string();
+            cfg.supervision =
+                SUPERVISION_MODES[rng.rand_index(SUPERVISION_MODES.len())].to_string();
             cfg.kd_alpha = match cfg.supervision.as_str() {
                 "gold_only" => 0.0,
                 "teacher_only" => 1.0,
@@ -1181,7 +1181,11 @@ pub fn crossover_configs(
 
     cfg.warm_start_genome_id.clear();
     if cfg.requires_gpu_backbone() && cfg.lr > 5e-4 {
-        cfg.lr = if cfg.adaptation == "lora" { 1.5e-4 } else { 3e-5 };
+        cfg.lr = if cfg.adaptation == "lora" {
+            1.5e-4
+        } else {
+            3e-5
+        };
     } else if !cfg.requires_gpu_backbone() && cfg.lr < 2e-4 {
         cfg.lr = 1.5e-3;
     }
@@ -1414,11 +1418,7 @@ pub fn gp_matern52_ei(
         return vec![1.0; candidates_x.len()];
     }
     let mean_y: f64 = observed_y.iter().sum::<f64>() / (n as f64);
-    let var_y: f64 = observed_y
-        .iter()
-        .map(|y| (y - mean_y).powi(2))
-        .sum::<f64>()
-        / (n as f64);
+    let var_y: f64 = observed_y.iter().map(|y| (y - mean_y).powi(2)).sum::<f64>() / (n as f64);
     let std_y = if var_y > 1e-12 { var_y.sqrt() } else { 1.0 };
     let norm_y: Vec<f64> = observed_y.iter().map(|y| (y - mean_y) / std_y).collect();
     let best_y = norm_y.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -1426,8 +1426,8 @@ pub fn gp_matern52_ei(
     let mut k_mat = vec![vec![0.0; n]; n];
     for i in 0..n {
         for j in 0..n {
-            k_mat[i][j] =
-                matern52(&observed_x[i], &observed_x[j], 0.65) + if i == j { noise_var } else { 0.0 };
+            k_mat[i][j] = matern52(&observed_x[i], &observed_x[j], 0.65)
+                + if i == j { noise_var } else { 0.0 };
         }
     }
     let low = cholesky(&k_mat);
@@ -1435,10 +1435,7 @@ pub fn gp_matern52_ei(
 
     let mut eis = Vec::with_capacity(candidates_x.len());
     for cx in candidates_x {
-        let k_star: Vec<f64> = observed_x
-            .iter()
-            .map(|ox| matern52(cx, ox, 0.65))
-            .collect();
+        let k_star: Vec<f64> = observed_x.iter().map(|ox| matern52(cx, ox, 0.65)).collect();
         let mu: f64 = k_star.iter().zip(alpha.iter()).map(|(a, b)| a * b).sum();
         let v = solve_lower(&low, &k_star);
         let sigma2 = (1.0 - v.iter().map(|vi| vi * vi).sum::<f64>()).max(1e-12);
@@ -1707,7 +1704,10 @@ impl SearchStrategyEngine {
         }
 
         if self.strategy == "bayesian_optimization" {
-            let obs_x: Vec<Vec<f64>> = evaled.iter().map(|g| g.config.to_feature_vector()).collect();
+            let obs_x: Vec<Vec<f64>> = evaled
+                .iter()
+                .map(|g| g.config.to_feature_vector())
+                .collect();
             let obs_y: Vec<f64> = evaled.iter().map(|g| g.fitness.primary_score).collect();
             let mut pool = Vec::new();
             for _ in 0..64 {
@@ -1720,7 +1720,11 @@ impl SearchStrategyEngine {
                 let cand_x: Vec<Vec<f64>> = pool.iter().map(|c| c.to_feature_vector()).collect();
                 let eis = gp_matern52_ei(&obs_x, &obs_y, &cand_x, 1e-4, 0.002);
                 let best_idx = (0..pool.len())
-                    .max_by(|&a, &b| eis[a].partial_cmp(&eis[b]).unwrap_or(std::cmp::Ordering::Equal))
+                    .max_by(|&a, &b| {
+                        eis[a]
+                            .partial_cmp(&eis[b])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .unwrap_or(0);
                 let chosen = pool.swap_remove(best_idx);
                 self.seen_fingerprints
@@ -1876,15 +1880,19 @@ impl SearchStrategyEngine {
             }
             if !brood.is_empty() {
                 if self.strategy == "hanzo_hybrid" {
-                    let obs_x: Vec<Vec<f64>> =
-                        evaled.iter().map(|g| g.config.to_feature_vector()).collect();
+                    let obs_x: Vec<Vec<f64>> = evaled
+                        .iter()
+                        .map(|g| g.config.to_feature_vector())
+                        .collect();
                     let obs_y: Vec<f64> = evaled.iter().map(|g| g.fitness.primary_score).collect();
                     let cand_x: Vec<Vec<f64>> =
                         brood.iter().map(|b| b.config.to_feature_vector()).collect();
                     let eis = gp_matern52_ei(&obs_x, &obs_y, &cand_x, 1e-4, 0.002);
                     let best_idx = (0..brood.len())
                         .max_by(|&a, &b| {
-                            eis[a].partial_cmp(&eis[b]).unwrap_or(std::cmp::Ordering::Equal)
+                            eis[a]
+                                .partial_cmp(&eis[b])
+                                .unwrap_or(std::cmp::Ordering::Equal)
                         })
                         .unwrap_or(0);
                     let winner = brood.swap_remove(best_idx);
@@ -2165,7 +2173,10 @@ impl PopulationLedger {
             self.dead_ends.push(de);
             let dp = self.root.join("dead_ends.json");
             let tmp = self.root.join("dead_ends.json.tmp");
-            fs::write(&tmp, serde_json::to_vec_pretty(&json!({"dead_ends": self.dead_ends}))?)?;
+            fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&json!({"dead_ends": self.dead_ends}))?,
+            )?;
             fs::rename(&tmp, &dp)?;
         }
         Ok(genome)
@@ -2204,13 +2215,11 @@ impl PopulationLedger {
         } else {
             Some(target.to_string())
         };
-        opts.required_backend = Some(
-            if genome.config.requires_gpu_backbone() {
-                "CUDA".into()
-            } else {
-                "CPU".into()
-            },
-        );
+        opts.required_backend = Some(if genome.config.requires_gpu_backbone() {
+            "CUDA".into()
+        } else {
+            "CPU".into()
+        });
         let resp = client.dispatch_task(&payload, &opts)?;
         self.wal.append(
             "genome_dispatched",
