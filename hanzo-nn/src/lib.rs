@@ -32,6 +32,7 @@ pub mod memory;
 pub mod moe;
 pub mod ops;
 pub mod optim;
+pub mod packed_adamw;
 pub mod rnn;
 pub mod rotary_emb;
 pub mod sampling;
@@ -66,6 +67,7 @@ pub use optim::{
     newton_schulz, AdamW, HybridMuonAdamW, Muon, MuonClip, Optimizer, ParamsAdamW, ParamsMuon,
     ParamsMuonClip, SGD,
 };
+pub use packed_adamw::{FirstMoment, PackedAdamW, ParamsPackedAdamW};
 pub use rnn::{gru, lstm, GRUConfig, LSTMConfig, GRU, LSTM, RNN};
 pub use sequential::{seq, Sequential};
 pub use sigreg::{random_directions, SigReg};
