@@ -2636,6 +2636,29 @@ dsl_artifacts! {
     "fwht_hadamard_b2048_f32" => "fwht_hadamard_f_f32",
     "fwht_hadamard_b2048_f16" => "fwht_hadamard_f_",
     "fwht_hadamard_b2048_bf16" => "fwht_hadamard_f_",
+    // Qwen4 / Zen6 / Qwen3.5 fused hot-path kernels (Hanzo DSL -> Metal MSL)
+    "mul_sigmoid_f32" => "mul_sigmoid_f_f32",
+    "mul_sigmoid_f16" => "mul_sigmoid_f_",
+    "mul_sigmoid_bf16" => "mul_sigmoid_f_",
+    "hyper_mean_f32" => "hyper_mean_f_f32",
+    "hyper_mean_f16" => "hyper_mean_f_",
+    "hyper_mean_bf16" => "hyper_mean_f_",
+    "hyper_combine_f32" => "hyper_combine_f_f32",
+    "hyper_combine_f16" => "hyper_combine_f_",
+    "hyper_combine_bf16" => "hyper_combine_f_",
+    "hyper_silu_div_f32" => "hyper_silu_div_f_f32",
+    "hyper_silu_div_f16" => "hyper_silu_div_f_",
+    "hyper_silu_div_bf16" => "hyper_silu_div_f_",
+    "hyper_rms_norm_f32" => "hyper_rms_norm_f_f32",
+    "hyper_rms_norm_f16" => "hyper_rms_norm_f_",
+    "hyper_rms_norm_bf16" => "hyper_rms_norm_f_",
+    "moe_route_f32" => "moe_route_f32_dsl",
+    "qk_norm_partial_rope_f32" => "qk_norm_partial_rope_f_f32",
+    "qk_norm_partial_rope_f16" => "qk_norm_partial_rope_f_",
+    "qk_norm_partial_rope_bf16" => "qk_norm_partial_rope_f_",
+    "gdn_decode_mixer_128_f32" => "gdn_decode_mixer_128_f_f32",
+    "gdn_decode_mixer_128_f16" => "gdn_decode_mixer_128_f_",
+    "gdn_decode_mixer_128_bf16" => "gdn_decode_mixer_128_f_",
 }
 
 /// Resource binding kind for DSL kernel dispatch via [`MetalDevice::dispatch_dsl_bindings`].
@@ -3530,6 +3553,385 @@ impl MetalDevice {
             block_size,
         );
         Ok(())
+    }
+
+    /// Hanzo DSL `mul_sigmoid`: `out[i] = a[i] * sigmoid(b[i])` (F32/F16/BF16).
+    pub fn mul_sigmoid_dsl(
+        &self,
+        dtype: crate::DType,
+        a: (&Buffer, usize),
+        b: (&Buffer, usize),
+        out: (&Buffer, usize),
+        total: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "mul_sigmoid_f32",
+            crate::DType::F16 => "mul_sigmoid_f16",
+            crate::DType::BF16 => "mul_sigmoid_bf16",
+            other => crate::bail!("mul_sigmoid_dsl: unsupported dtype {other:?}"),
+        };
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [total as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(a.0, a.1),
+                DslBinding::In(b.0, b.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `hyper_mean`: `(1/n_streams) * sum_s sigmoid(g[t,s,h]) * xn[t,s,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_mean_dsl(
+        &self,
+        dtype: crate::DType,
+        xn: (&Buffer, usize),
+        g: (&Buffer, usize),
+        out: (&Buffer, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "hyper_mean_f32",
+            crate::DType::F16 => "hyper_mean_f16",
+            crate::DType::BF16 => "hyper_mean_bf16",
+            other => crate::bail!("hyper_mean_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * hidden;
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [num_tokens as u32, n_streams as u32, hidden as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(xn.0, xn.1),
+                DslBinding::In(g.0, g.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `hyper_combine`: `x[t,s,h] + 2 * sigmoid(inj[t,s] / n_streams) * y[t,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        y: (&Buffer, usize),
+        inj: (&Buffer, usize),
+        out: (&Buffer, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "hyper_combine_f32",
+            crate::DType::F16 => "hyper_combine_f16",
+            crate::DType::BF16 => "hyper_combine_bf16",
+            other => crate::bail!("hyper_combine_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * n_streams * hidden;
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [num_tokens as u32, n_streams as u32, hidden as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(y.0, y.1),
+                DslBinding::In(inj.0, inj.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 10],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `hyper_silu_div`: `silu(r * inv_n)`.
+    pub fn hyper_silu_div_dsl(
+        &self,
+        dtype: crate::DType,
+        r: (&Buffer, usize),
+        out: (&Buffer, usize),
+        total: usize,
+        inv_n: f32,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "hyper_silu_div_f32",
+            crate::DType::F16 => "hyper_silu_div_f16",
+            crate::DType::BF16 => "hyper_silu_div_bf16",
+            other => crate::bail!("hyper_silu_div_dsl: unsupported dtype {other:?}"),
+        };
+        if total == 0 {
+            return Ok(());
+        }
+        let cfg = [inv_n];
+        let dims = [total as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(r.0, r.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&cfg)),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `hyper_rms_norm`: per-stream RMSNorm with per-stream F32 weight (`simd_sum`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_rms_norm_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        weight: (&Buffer, usize),
+        out: (&Buffer, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "hyper_rms_norm_f32",
+            crate::DType::F16 => "hyper_rms_norm_f16",
+            crate::DType::BF16 => "hyper_rms_norm_bf16",
+            other => crate::bail!("hyper_rms_norm_dsl: unsupported dtype {other:?}"),
+        };
+        let rows = num_tokens * n_streams;
+        if rows == 0 {
+            return Ok(());
+        }
+        let cfg = [eps];
+        let dims = [n_streams as u32, hidden as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(weight.0, weight.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&cfg)),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 10],
+            objc2_metal::MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `moe_route_f32`: fused softmax + top-k + optional renorm in 1 simdgroup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_dsl(
+        &self,
+        logits: (&Buffer, usize),
+        out_indices: (&Buffer, usize),
+        out_scores: (&Buffer, usize),
+        num_tokens: usize,
+        num_experts: usize,
+        topk: usize,
+        norm_topk: bool,
+    ) -> Result<()> {
+        if num_tokens == 0 || num_experts == 0 || num_experts > 512 {
+            crate::bail!("moe_route_dsl: invalid shape ({num_tokens}, {num_experts})");
+        }
+        let dims = [num_experts as u32, topk as u32, u32::from(norm_topk)];
+        self.dispatch_dsl_bindings(
+            "moe_route_f32",
+            &[
+                DslBinding::In(logits.0, logits.1),
+                DslBinding::Out(out_indices.0, out_indices.1),
+                DslBinding::Out(out_scores.0, out_scores.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: num_tokens,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `qk_norm_partial_rope`: fused per-head RMSNorm + partial NeoX RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_partial_rope_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        weight: (&Buffer, usize),
+        cos_in: (&Buffer, usize),
+        sin_in: (&Buffer, usize),
+        out: (&Buffer, usize),
+        batch: usize,
+        n_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        half_rot: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "qk_norm_partial_rope_f32",
+            crate::DType::F16 => "qk_norm_partial_rope_f16",
+            crate::DType::BF16 => "qk_norm_partial_rope_bf16",
+            other => crate::bail!("qk_norm_partial_rope_dsl: unsupported dtype {other:?}"),
+        };
+        let rows = batch * n_heads * seq_len;
+        if rows == 0 {
+            return Ok(());
+        }
+        let cfg = [eps];
+        let dims = [
+            n_heads as u32,
+            seq_len as u32,
+            head_dim as u32,
+            half_rot as u32,
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(weight.0, weight.1),
+                DslBinding::In(cos_in.0, cos_in.1),
+                DslBinding::In(sin_in.0, sin_in.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&cfg)),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 14],
+            objc2_metal::MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `gdn_decode_mixer_128`: fused L2-norm + gating + 128x128 state recurrence + Gated RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_mixer_128_dsl(
+        &self,
+        out_dtype: crate::DType,
+        mixed_qkv: (&Buffer, usize),
+        a_in: (&Buffer, usize),
+        b_in: (&Buffer, usize),
+        z_in: (&Buffer, usize),
+        neg_exp_a: (&Buffer, usize),
+        dt_bias: (&Buffer, usize),
+        norm_w: (&Buffer, usize),
+        state: (&Buffer, usize),
+        out: (&Buffer, usize),
+        num_k_heads: usize,
+        num_v_heads: usize,
+        eps: f32,
+        use_sigmoid: bool,
+    ) -> Result<()> {
+        let artifact = match out_dtype {
+            crate::DType::F32 => "gdn_decode_mixer_128_f32",
+            crate::DType::F16 => "gdn_decode_mixer_128_f16",
+            crate::DType::BF16 => "gdn_decode_mixer_128_bf16",
+            other => crate::bail!("gdn_decode_mixer_128_dsl: unsupported dtype {other:?}"),
+        };
+        if num_v_heads == 0 {
+            return Ok(());
+        }
+        let cfg = [eps];
+        let dims = [num_k_heads as u32, u32::from(use_sigmoid)];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(mixed_qkv.0, mixed_qkv.1),
+                DslBinding::In(a_in.0, a_in.1),
+                DslBinding::In(b_in.0, b_in.1),
+                DslBinding::In(z_in.0, z_in.1),
+                DslBinding::In(neg_exp_a.0, neg_exp_a.1),
+                DslBinding::In(dt_bias.0, dt_bias.1),
+                DslBinding::In(norm_w.0, norm_w.1),
+                DslBinding::Out(state.0, state.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&cfg)),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 22],
+            objc2_metal::MTLSize {
+                width: num_v_heads,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )
     }
 }
 

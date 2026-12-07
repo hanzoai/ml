@@ -8,7 +8,10 @@ use hanzo_metal_kernels::{
     Kernels,
 };
 use objc2_foundation::NSURL;
-use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
+use objc2_metal::{
+    MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager, MTLCompileOptions,
+    MTLMathFloatingPointFunctions, MTLMathMode,
+};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -111,9 +114,21 @@ impl MetalDevice {
         func_name: &str,
         msl: &str,
     ) -> Result<hanzo_metal_kernels::metal::ComputePipeline> {
+        let opts = MTLCompileOptions::new();
+        let fast_math = !matches!(
+            std::env::var("METAL_ENABLE_FAST_MATH").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        );
+        if fast_math {
+            opts.setMathMode(MTLMathMode::Fast);
+            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
+        } else {
+            opts.setMathMode(MTLMathMode::Relaxed);
+            opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        }
         let lib = self
             .device
-            .new_library_with_source(msl, None)
+            .new_library_with_source(msl, Some(&opts))
             .map_err(MetalError::from)?;
         let func = lib
             .get_function(func_name, None)
