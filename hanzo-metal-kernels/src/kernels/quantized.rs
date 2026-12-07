@@ -845,13 +845,94 @@ pub fn call_mul_mv_id_bf16(
     Ok(())
 }
 
-/// Fused MoE prefill GEMM -- ggml `kernel_mul_mm_id`, the multi-token twin of [`call_mul_mv_id`].
-/// One dispatch tiles a 64x32 simdgroup matmul over the tokens routed to each expert (expert on the
-/// grid's z axis; the ids are scanned on-device into a threadgroup rowid map), so each expert's
-/// quantized weight is read once and amortized over all its tokens -- llama's `mul_mat_id`. Args
-/// mirror `call_mul_mv_id`: `src0s` is the resident `[n_experts, n, k]` bank (blocks `expert_bytes`
-/// apart), `src1` is `[t, s, k]` f32 (`s == 1` shared gate/up input or `s == topk` per-slot down),
-/// `ids` is `[t, topk]` u32, `dst` is `[t, topk, n]` f32 -- same layout the matvec path writes.
+/// Two-pass GPU binning of MoE routing ids `[t, topk]` into per-expert CSR `(offsets, rowids)`
+/// buffers for O(1)-lookup `call_mul_mm_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_moe_bin_ids(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    n_experts: usize,
+    t: usize,
+    topk: usize,
+    ids: &Buffer,
+    ids_offset: usize,
+    counts: &Buffer,
+    offsets: &Buffer,
+    cursor: &Buffer,
+    rowids: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let nei0 = topk as i64;
+    let nei1 = t as i64;
+    let nbi1 = (topk * std::mem::size_of::<u32>()) as i64;
+    let ne = n_experts as i64;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+
+    let count_pipe = kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_count_prefix")?;
+    encoder.set_compute_pipeline_state(&count_pipe);
+    set_params!(
+        encoder,
+        (
+            (ids, ids_offset),
+            Output::with_offset(counts, 0),
+            Output::with_offset(offsets, 0),
+            Output::with_offset(cursor, 0),
+            nei0,
+            nei1,
+            nbi1,
+            ne
+        )
+    );
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+
+    let total = t * topk;
+    if total > 0 {
+        let scatter_pipe = kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_scatter")?;
+        encoder.set_compute_pipeline_state(&scatter_pipe);
+        set_params!(
+            encoder,
+            (
+                (ids, ids_offset),
+                Output::with_offset(cursor, 0),
+                Output::with_offset(rowids, 0),
+                nei0,
+                nei1,
+                nbi1,
+                ne
+            )
+        );
+        encoder.dispatch_thread_groups(
+            MTLSize {
+                width: divide(total, 256),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Fused MoE prefill GEMM -- ggml `kernel_mul_mm_id`, consuming pre-binned `(expert_offsets, expert_rowids)`
+/// from [`call_moe_bin_ids`] so each threadgroup exits in O(1) when its tile is past the expert's
+/// routed count and never scans `[t, topk]` redundantly.
 #[allow(clippy::too_many_arguments)]
 pub fn call_mul_mm_id(
     device: &Device,
@@ -869,15 +950,13 @@ pub fn call_mul_mm_id(
     src0_offset: usize,
     src1: &Buffer,
     src1_offset: usize,
-    ids: &Buffer,
-    ids_offset: usize,
+    expert_offsets: &Buffer,
+    expert_rowids: &Buffer,
     dst: &Buffer,
     dst_offset: usize,
 ) -> Result<(), MetalKernelError> {
     let ne00 = k as i64;
     let ne02 = n_experts as i64;
-    // The mm impl indexes weight rows explicitly (unlike the matvec wrappers that pass nb01=0), so the
-    // real quantized row stride is required: expert_bytes = n * (k/block_size) * type_size.
     let nb01 = (expert_bytes / n) as i64;
     let nb02 = expert_bytes as i64;
 
@@ -887,10 +966,6 @@ pub fn call_mul_mm_id(
     let nb10 = std::mem::size_of::<f32>() as i64;
     let nb11 = (k * std::mem::size_of::<f32>()) as i64;
     let nb12 = (s * k * std::mem::size_of::<f32>()) as i64;
-
-    let nei0 = topk as i64;
-    let nei1 = t as i64;
-    let nbi1 = (topk * std::mem::size_of::<u32>()) as i64;
 
     let ne0 = n as i64;
     let ne1 = topk as i64;
@@ -940,10 +1015,8 @@ pub fn call_mul_mm_id(
             (src0s, src0_offset),
             (src1, src1_offset),
             Output::with_offset(dst, dst_offset),
-            (ids, ids_offset),
-            nei0,
-            nei1,
-            nbi1,
+            (expert_offsets, 0usize),
+            (expert_rowids, 0usize),
             ne00,
             ne02,
             nb01,
@@ -960,10 +1033,8 @@ pub fn call_mul_mm_id(
         )
     );
 
-    // 8192 B of sa/sb GEMM tiles + the on-device rowid map (one ushort2 per routed row). MoE top-k ids
-    // are distinct per token, so a single expert receives at most `t` rows -> `t` ushort2 entries.
-    let rowids_bytes = (t * std::mem::size_of::<u32>()).next_multiple_of(16);
-    encoder.set_threadgroup_memory_length(0, 8192 + rowids_bytes);
+    // Strictly 8192 B of sa/sb GEMM tiles; rowids live in device memory so any sequence length works.
+    encoder.set_threadgroup_memory_length(0, 8192);
 
     // Classic ggml mul_mat_id grid: token tiles (x) x output-row tiles (y) x experts (z); 128 threads.
     let thread_groups = MTLSize {
