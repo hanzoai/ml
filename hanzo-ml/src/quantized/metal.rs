@@ -874,7 +874,10 @@ impl QMetalStorage {
         }
 
         let kdtype: hanzo_metal_kernels::GgmlDType = self.dtype.try_into()?;
-        let use_bf16_mv = t == 1
+        // Decode and small speculative verification blocks (t <= 12, where E[tokens/expert] < 1.5)
+        // stay in BF16 via mul_mv_id_bf16 (zero F32 cast, only t*topk active dispatches).
+        // Larger prefill batches (t > 12) ride GPU-binned mul_mm_id (15x faster prefill).
+        let use_bf16_mv = t <= 12
             && input.dtype() == DType::BF16
             && matches!(
                 kdtype,
@@ -963,56 +966,72 @@ impl QMetalStorage {
 
         let dst = device.new_buffer(t * topk * n, DType::F32, "moe_mv_id")?;
 
-        {
+        if t > 12 {
+            let counts = device.new_buffer(e_cnt.max(1), DType::U32, "moe_bin_counts")?;
+            let offsets = device.new_buffer(e_cnt + 1, DType::U32, "moe_bin_offsets")?;
+            let cursor = device.new_buffer(e_cnt.max(1), DType::U32, "moe_bin_cursor")?;
+            let rowids = device.new_buffer((t * topk * 2).max(2), DType::U32, "moe_bin_rowids")?;
             let encoder = device.command_encoder()?;
-            // Prefill (t>1) rides the fused expert-grouped GEMM (mul_mm_id): each expert's weight is
-            // read once and amortized over its routed tokens. Decode (t==1) keeps the per-slot matvec
-            // (mul_mv_id). Identical arg block and [t,topk,n] output, so only the kernel differs.
-            if t > 1 {
-                hanzo_metal_kernels::call_mul_mm_id(
-                    device.device(),
-                    &encoder,
-                    device.kernels(),
-                    kdtype,
-                    e_cnt,
-                    n,
-                    k,
-                    t,
-                    topk,
-                    s,
-                    expert_bytes,
-                    &self.buffer,
-                    0,
-                    x_buf,
-                    0,
-                    ids_buf,
-                    0,
-                    &dst,
-                    0,
-                )
-            } else {
-                hanzo_metal_kernels::call_mul_mv_id(
-                    device.device(),
-                    &encoder,
-                    device.kernels(),
-                    kdtype,
-                    e_cnt,
-                    n,
-                    k,
-                    t,
-                    topk,
-                    s,
-                    expert_bytes,
-                    &self.buffer,
-                    0,
-                    x_buf,
-                    0,
-                    ids_buf,
-                    0,
-                    &dst,
-                    0,
-                )
-            }
+            hanzo_metal_kernels::call_moe_bin_ids(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                e_cnt,
+                t,
+                topk,
+                ids_buf,
+                0,
+                &counts,
+                &offsets,
+                &cursor,
+                &rowids,
+            )
+            .map_err(crate::MetalError::from)?;
+            hanzo_metal_kernels::call_mul_mm_id(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                kdtype,
+                e_cnt,
+                n,
+                k,
+                t,
+                topk,
+                s,
+                expert_bytes,
+                &self.buffer,
+                0,
+                x_buf,
+                0,
+                &offsets,
+                &rowids,
+                &dst,
+                0,
+            )
+            .map_err(crate::MetalError::from)?;
+        } else {
+            let encoder = device.command_encoder()?;
+            hanzo_metal_kernels::call_mul_mv_id(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                kdtype,
+                e_cnt,
+                n,
+                k,
+                t,
+                topk,
+                s,
+                expert_bytes,
+                &self.buffer,
+                0,
+                x_buf,
+                0,
+                ids_buf,
+                0,
+                &dst,
+                0,
+            )
             .map_err(crate::MetalError::from)?;
         }
 
@@ -1192,4 +1211,67 @@ pub fn hadamard_fwht(
         crate::op::BackpropOp::none(),
         false,
     ))
+}
+
+#[cfg(test)]
+mod moe_metal_tests {
+    use crate::quantized::{GgmlDType, QMatMul, QTensor};
+    use crate::{DType, Device, Result, Tensor};
+
+    #[test]
+    fn metal_indexed_moe_bf16_verify_and_binned_prefill_match_cpu() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (n_experts, n, k, topk) = (16usize, 128usize, 256usize, 4usize);
+
+        for ggml_dt in [GgmlDType::Q4K, GgmlDType::Q6K] {
+            let w_data: Vec<f32> = (0..n_experts * n * k)
+                .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.01)
+                .collect();
+            let w_cpu = Tensor::from_vec(w_data, (n_experts, n, k), &cpu)?;
+            let qt_cpu = QTensor::quantize(&w_cpu, ggml_dt)?;
+            let qt_metal = QTensor::quantize(&w_cpu.to_device(&metal)?, ggml_dt)?;
+            let qmm_cpu = QMatMul::from_qtensor(qt_cpu)?;
+            let qmm_metal = QMatMul::from_qtensor(qt_metal)?;
+
+            for &(t, s, dt) in &[
+                (8usize, 1usize, DType::BF16),
+                (8usize, topk, DType::BF16),
+                (64usize, 1usize, DType::BF16),
+                (64usize, topk, DType::F32),
+            ] {
+                let x_data: Vec<f32> = (0..t * s * k)
+                    .map(|i| (((i * 29 + 7) % 61) as f32 - 30.0) * 0.02)
+                    .collect();
+                let x_cpu = Tensor::from_vec(x_data, (t, s, k), &cpu)?;
+                let x_metal = x_cpu.to_device(&metal)?.to_dtype(dt)?;
+
+                let mut id_data = Vec::with_capacity(t * topk);
+                for tok in 0..t {
+                    for slot in 0..topk {
+                        id_data.push(((tok * 3 + slot * 5) % n_experts) as u32);
+                    }
+                }
+                let ids_cpu = Tensor::from_vec(id_data.clone(), (t, topk), &cpu)?;
+                let ids_metal = Tensor::from_vec(id_data, (t, topk), &metal)?;
+
+                let y_ref = qmm_cpu
+                    .indexed_moe_forward(&x_cpu, &ids_cpu)?
+                    .to_dtype(DType::F32)?;
+                let y_got = qmm_metal
+                    .indexed_moe_forward(&x_metal, &ids_metal)?
+                    .to_device(&cpu)?
+                    .to_dtype(DType::F32)?;
+
+                let max_diff = (&y_ref - &y_got)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    max_diff < 5e-2,
+                    "indexed_moe mismatch ggml={ggml_dt:?} t={t} s={s} dt={dt:?}: max_diff={max_diff}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

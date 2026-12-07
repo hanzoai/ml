@@ -8138,12 +8138,74 @@ kernel void kernel_mul_mm(device const  uchar * src0,
     mm_store_result(dst, mc, shared_memory, r0, r1, im, ne0, ne1, sgitg, tiitg, n_rows, n_cols);
 }
 
-// same as kernel_mul_mm_impl, but src1 and dst are accessed via indices stored in rowids
+// Two-pass O(t * topk) GPU binning for MoE prefill GEMM: eliminates O(grid * t * topk) redundant
+// per-threadgroup scans inside kernel_mul_mm_id.
+kernel void kernel_moe_bin_count_prefix(
+        device const  uchar * ids,
+        device atomic_uint  * counts,
+        device        uint  * offsets,
+        device        uint  * cursor,
+        constant    int64_t & nei0,
+        constant    int64_t & nei1,
+        constant   uint64_t & nbi1,
+        constant    int64_t & n_experts,
+        uint                  tid [[thread_index_in_threadgroup]]) {
+    for (int64_t e = (int64_t)tid; e < n_experts; e += 256) {
+        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const int64_t total = nei0 * nei1;
+    for (int64_t idx = (int64_t)tid; idx < total; idx += 256) {
+        const int64_t ii1 = idx / nei0;
+        const int64_t ii0 = idx % nei0;
+        const int32_t id = ((device const int32_t *)(ids + ii1 * nbi1))[ii0];
+        if (id >= 0 && (int64_t)id < n_experts) {
+            atomic_fetch_add_explicit(&counts[id], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0) {
+        uint acc = 0u;
+        for (int64_t e = 0; e < n_experts; ++e) {
+            const uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+            offsets[e] = acc;
+            cursor[e] = acc;
+            acc += c;
+        }
+        offsets[n_experts] = acc;
+    }
+}
+
+kernel void kernel_moe_bin_scatter(
+        device const  uchar * ids,
+        device atomic_uint  * cursor,
+        device        uint2 * rowids,
+        constant    int64_t & nei0,
+        constant    int64_t & nei1,
+        constant   uint64_t & nbi1,
+        constant    int64_t & n_experts,
+        uint                  gid [[thread_position_in_grid]]) {
+    const int64_t total = nei0 * nei1;
+    if ((int64_t)gid >= total) {
+        return;
+    }
+    const int64_t ii1 = (int64_t)gid / nei0;
+    const int64_t ii0 = (int64_t)gid % nei0;
+    const int32_t id = ((device const int32_t *)(ids + ii1 * nbi1))[ii0];
+    if (id >= 0 && (int64_t)id < n_experts) {
+        const uint pos = atomic_fetch_add_explicit(&cursor[id], 1u, memory_order_relaxed);
+        rowids[pos] = uint2((uint)ii0, (uint)ii1);
+    }
+}
+
+// same as kernel_mul_mm_impl, but src1 and dst are accessed via pre-binned indices stored in rowids
 template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
 void kernel_mul_mm_id_impl(
         device const  uchar * src0,
         device const  uchar * src1,
-        threadgroup ushort2 * rowids,
+        device const  uint2 * rowids,
         device        float * dst,
         constant    int64_t & ne00,
         constant    int64_t & ne02,
@@ -8188,7 +8250,7 @@ void kernel_mul_mm_id_impl(
 
     ushort offset1 = il/nl;
 
-    threadgroup const auto & id = rowids[r1 * BLOCK_SIZE_N + thread_col];
+    const uint2 id = rowids[r1 * BLOCK_SIZE_N + thread_col];
 
     device const block_q * x = (device const block_q *)(src0 + (r0 * BLOCK_SIZE_M + thread_row) * nb01) + offset1;
     device const float   * y = (device const float   *)(src1
@@ -8251,8 +8313,8 @@ void kernel_mul_mm_id_impl(
         device float * C = dst + (BLOCK_SIZE_M * r0);
         if (sgitg == 0) {
             for (int j = tiitg; j < n_cols; j += BLOCK_SIZE_N) {
-                threadgroup const auto & jid = rowids[r1 * BLOCK_SIZE_N + j];
-                int joff =  jid[0] * ne0 + jid[1] * ne0ne1;
+                const uint2 jid = rowids[r1 * BLOCK_SIZE_N + j];
+                int64_t joff = (int64_t)jid[0] * ne0 + (int64_t)jid[1] * ne0ne1;
                 for (int i = 0; i < n_rows; i++) {
                     *(C + i + joff) = *(temp_str + i + j * BLOCK_SIZE_M);
                 }
@@ -8266,10 +8328,8 @@ kernel void kernel_mul_mm_id(
         device const   uchar * src0s,
         device const   uchar * src1,
         device         float * dst,
-        device const   uchar * ids,
-        constant     int64_t & nei0,
-        constant     int64_t & nei1,
-        constant    uint64_t & nbi1,
+        device const    uint * expert_offsets,
+        device const   uint2 * expert_rowids,
         constant     int64_t & ne00,
         constant     int64_t & ne02,
         constant    uint64_t & nb01,
@@ -8289,28 +8349,15 @@ kernel void kernel_mul_mm_id(
         uint                   sgitg[[simdgroup_index_in_threadgroup]]) {
 
     const int32_t i02 = tgpig.z;
-    tgpig.z = 0;
-
-    device const uchar * src0 = src0s + i02*nb02;
-
-    // row indices
-    threadgroup ushort2 * rowids = (threadgroup ushort2 *)(shared_memory + 8192);
-
-    // TODO: parallelize this loop
-    int64_t _ne1 = 0;
-    for (ushort ii1 = 0; ii1 < nei1; ii1++) {
-        for (ushort ii0 = 0; ii0 < nei0; ii0++) {
-            int32_t id = ((device int32_t *) (ids + ii1*nbi1))[ii0];
-            if (id == i02) {
-                //if (tiitg == 0) {
-                    rowids[_ne1] = ushort2(ii0, ii1);
-                //}
-                _ne1++;
-            }
-        }
+    const uint start = expert_offsets[i02];
+    const int64_t _ne1 = (int64_t)(expert_offsets[i02 + 1] - start);
+    if ((int64_t)(tgpig.x * BLOCK_SIZE_N) >= _ne1) {
+        return;
     }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tgpig.z = 0;
+    device const uchar * src0 = src0s + i02*nb02;
+    device const uint2 * rowids = expert_rowids + start;
 
     kernel_mul_mm_id_impl<block_q, nl, dequantize_func>(
         src0,
