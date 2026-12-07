@@ -77,8 +77,8 @@ pub fn rms_norm_blk<F: Float>(
     // incumbent. Every other backend takes the shared-mem tree (`default`), so the shipped Vulkan .spv --
     // regenerated at target=Vulkan -- is byte-identical to the one on main. `s` = the block sum-of-squares.
     let s = island! {
-        rocm => {
-            let ws = plane_sum(partial); // shuffle-reduce within each plane (warp)
+        rocm | metal => {
+            let ws = plane_sum(partial); // shuffle-reduce within each plane (warp/simdgroup)
             let nwarps = CUBE_DIM / PLANE_DIM;
             if UNIT_POS % PLANE_DIM == 0 {
                 smem[(UNIT_POS / PLANE_DIM) as usize] = ws;
@@ -153,7 +153,7 @@ pub fn add_rmsnorm_blk<F: Float>(
     let mut smem = SharedMemory::<f32>::new(nt);
     // Target-gated block reduction (see `rms_norm_blk`): warp-shuffle on ROCm, shared-mem tree elsewhere.
     let ss = island! {
-        rocm => {
+        rocm | metal => {
             let ws = plane_sum(partial);
             let nwarps = CUBE_DIM / PLANE_DIM;
             if UNIT_POS % PLANE_DIM == 0 {

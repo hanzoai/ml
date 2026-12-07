@@ -873,38 +873,95 @@ impl QMetalStorage {
             );
         }
 
-        let none = crate::op::BackpropOp::none();
-        // src1: [t, s, k] contiguous f32, resident on the Metal device.
-        let input_t = crate::tensor::from_storage(
-            crate::Storage::Metal(input.clone()),
-            input_l.shape().clone(),
-            none.clone(),
-            false,
-        );
-        let x_f32 = input_t.to_dtype(DType::F32)?.contiguous()?;
+        let kdtype: hanzo_metal_kernels::GgmlDType = self.dtype.try_into()?;
+        let use_bf16_mv = t == 1
+            && input.dtype() == DType::BF16
+            && matches!(
+                kdtype,
+                hanzo_metal_kernels::GgmlDType::Q4K
+                    | hanzo_metal_kernels::GgmlDType::Q6K
+                    | hanzo_metal_kernels::GgmlDType::PQ2_0
+                    | hanzo_metal_kernels::GgmlDType::PTQ1_0
+                    | hanzo_metal_kernels::GgmlDType::Q1_0
+                    | hanzo_metal_kernels::GgmlDType::Q2_0
+            );
 
-        // ids: [t, topk] contiguous u32, resident on the Metal device (read on-GPU by the kernel).
-        let ids_t = crate::tensor::from_storage(
-            crate::Storage::Metal(ids.clone()),
-            ids_l.shape().clone(),
-            none,
-            false,
-        );
-        let ids_u32 = ids_t.to_dtype(DType::U32)?.contiguous()?;
+        let none = crate::op::BackpropOp::none();
+
+        // Only cast ids when not already U32 (input_l/ids_l are already verified contiguous @ 0).
+        let ids_u32_owned = if ids.dtype() == DType::U32 {
+            None
+        } else {
+            let ids_t = crate::tensor::from_storage(
+                crate::Storage::Metal(ids.clone()),
+                ids_l.shape().clone(),
+                none.clone(),
+                false,
+            );
+            Some(ids_t.to_dtype(DType::U32)?.contiguous()?)
+        };
+        let ids_guard = ids_u32_owned.as_ref().map(|t| t.storage_and_layout());
+        let ids_buf = match ids_guard.as_ref() {
+            Some((store, _)) => match &**store {
+                crate::Storage::Metal(st) => st.buffer(),
+                _ => crate::bail!("indexed_moe_forward: ids not on metal after contiguous()"),
+            },
+            None => ids.buffer(),
+        };
+
+        if use_bf16_mv {
+            let dst = device.new_buffer(t * topk * n, DType::BF16, "moe_mv_id_bf16")?;
+            {
+                let encoder = device.command_encoder()?;
+                hanzo_metal_kernels::call_mul_mv_id_bf16(
+                    device.device(),
+                    &encoder,
+                    device.kernels(),
+                    kdtype,
+                    e_cnt,
+                    n,
+                    k,
+                    t,
+                    topk,
+                    s,
+                    expert_bytes,
+                    &self.buffer,
+                    0,
+                    input.buffer(),
+                    0,
+                    ids_buf,
+                    0,
+                    &dst,
+                    0,
+                )
+                .map_err(crate::MetalError::from)?;
+            }
+            let out_storage = MetalStorage::new(dst, device, t * topk * n, DType::BF16);
+            return Ok((out_storage, (t, topk, n).into()));
+        }
+
+        // src1: [t, s, k] contiguous f32, resident on the Metal device.
+        let x_f32_owned = if input.dtype() == DType::F32 {
+            None
+        } else {
+            let input_t = crate::tensor::from_storage(
+                crate::Storage::Metal(input.clone()),
+                input_l.shape().clone(),
+                none,
+                false,
+            );
+            Some(input_t.to_dtype(DType::F32)?.contiguous()?)
+        };
+        let x_guard = x_f32_owned.as_ref().map(|t| t.storage_and_layout());
+        let x_buf = match x_guard.as_ref() {
+            Some((store, _)) => match &**store {
+                crate::Storage::Metal(st) => st.buffer(),
+                _ => crate::bail!("indexed_moe_forward: x not on metal after contiguous()"),
+            },
+            None => input.buffer(),
+        };
 
         let dst = device.new_buffer(t * topk * n, DType::F32, "moe_mv_id")?;
-        let kdtype: hanzo_metal_kernels::GgmlDType = self.dtype.try_into()?;
-
-        let (x_store, _) = x_f32.storage_and_layout();
-        let x_metal = match &*x_store {
-            crate::Storage::Metal(st) => st,
-            _ => crate::bail!("indexed_moe_forward: x not on metal after contiguous()"),
-        };
-        let (ids_store, _) = ids_u32.storage_and_layout();
-        let ids_metal = match &*ids_store {
-            crate::Storage::Metal(st) => st,
-            _ => crate::bail!("indexed_moe_forward: ids not on metal after contiguous()"),
-        };
 
         {
             let encoder = device.command_encoder()?;
@@ -926,9 +983,9 @@ impl QMetalStorage {
                     expert_bytes,
                     &self.buffer,
                     0,
-                    x_metal.buffer(),
+                    x_buf,
                     0,
-                    ids_metal.buffer(),
+                    ids_buf,
                     0,
                     &dst,
                     0,
@@ -948,9 +1005,9 @@ impl QMetalStorage {
                     expert_bytes,
                     &self.buffer,
                     0,
-                    x_metal.buffer(),
+                    x_buf,
                     0,
-                    ids_metal.buffer(),
+                    ids_buf,
                     0,
                     &dst,
                     0,

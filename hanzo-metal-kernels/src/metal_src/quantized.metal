@@ -8669,6 +8669,101 @@ template [[host_name("kernel_mul_mv_id_ptq1_0_f32")]]  kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q1_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q1_0_f32_impl>>;
 template [[host_name("kernel_mul_mv_id_q2_0_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_0_f32_impl>>;
 
+#if defined(__HAVE_BFLOAT__)
+typedef void (kernel_mul_mv2_bf16_impl_t)(
+        device const   void * src0,
+        device const bfloat * src1,
+        device       bfloat * dst,
+                    int64_t   ne00,
+                    int64_t   ne01,
+                    int64_t   ne02,
+                    int64_t   ne10,
+                    int64_t   ne12,
+                    int64_t   ne0,
+                    int64_t   ne1,
+                       uint   r2,
+                       uint   r3,
+        threadgroup int8_t  * shared_values,
+                       uint3  tgpig,
+                       uint   tiisg,
+                       uint   sgitg);
+
+template<kernel_mul_mv2_bf16_impl_t impl_fn>
+kernel void kernel_mul_mv_id_bf16(
+        device const    char * src0s,
+        device const    char * src1,
+        device        bfloat * dst,
+        device const    char * ids,
+        constant     int64_t & nei0,
+        constant     int64_t & nei1,
+        constant    uint64_t & nbi1,
+        constant     int64_t & ne00,
+        constant     int64_t & ne01,
+        constant     int64_t & ne02,
+        constant    uint64_t & nb00,
+        constant    uint64_t & nb01,
+        constant    uint64_t & nb02,
+        constant     int64_t & ne10,
+        constant     int64_t & ne11,
+        constant     int64_t & ne12,
+        constant     int64_t & ne13,
+        constant    uint64_t & nb10,
+        constant    uint64_t & nb11,
+        constant    uint64_t & nb12,
+        constant     int64_t & ne0,
+        constant     int64_t & ne1,
+        constant    uint64_t & nb1,
+        threadgroup int8_t   * shared_values [[threadgroup(0)]],
+        uint3                  tgpig[[threadgroup_position_in_grid]],
+        uint                   tiitg[[thread_index_in_threadgroup]],
+        uint                   tiisg[[thread_index_in_simdgroup]],
+        uint                   sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int iid1 = tgpig.z/nei0;
+    const int idx = tgpig.z%nei0;
+
+    tgpig.z = 0;
+
+    const int32_t i02 = ((device const int32_t *) (ids + iid1*nbi1))[idx];
+
+    const int64_t i11 = idx % ne11;
+    const int64_t i12 = iid1;
+
+    const int64_t i1 = idx;
+    const int64_t i2 = i12;
+
+    device const   char * src0_cur = src0s + i02*nb02;
+    device const bfloat * src1_cur = (device const bfloat *)(src1 + i11*nb11 + i12*nb12);
+    device       bfloat * dst_cur  = dst + i1*ne0 + i2*ne1*ne0;
+
+    impl_fn(
+        /* src0 */ src0_cur,
+        /* src1 */ src1_cur,
+        /* dst  */ dst_cur,
+        /* ne00 */ ne00,
+        /* ne01 */ ne01,
+        /* ne02 */ 1,
+        /* ne10 */ ne10,
+        /* ne12 */ 1,
+        /* ne0  */ ne0,
+        /* ne1  */ 1,
+        /* r2   */ 1,
+        /* r3   */ 1,
+        shared_values,
+        tgpig,
+        tiisg,
+        sgitg);
+}
+
+typedef decltype(kernel_mul_mv_id_bf16<kernel_mul_mv_q4_K_impl<bfloat>>) kernel_mul_mv_id_bf16_t;
+
+template [[host_name("kernel_mul_mv_id_q4_K_bf16")]]   kernel kernel_mul_mv_id_bf16_t kernel_mul_mv_id_bf16<kernel_mul_mv_q4_K_impl<bfloat>>;
+template [[host_name("kernel_mul_mv_id_q6_K_bf16")]]   kernel kernel_mul_mv_id_bf16_t kernel_mul_mv_id_bf16<kernel_mul_mv_q6_K_impl<bfloat>>;
+template [[host_name("kernel_mul_mv_id_pq2_0_bf16")]]  kernel kernel_mul_mv_id_bf16_t kernel_mul_mv_id_bf16<kernel_mul_mv_pq2_0_impl<bfloat>>;
+template [[host_name("kernel_mul_mv_id_ptq1_0_bf16")]] kernel kernel_mul_mv_id_bf16_t kernel_mul_mv_id_bf16<kernel_mul_mv_ptq1_0_impl<bfloat>>;
+template [[host_name("kernel_mul_mv_id_q1_0_bf16")]]   kernel kernel_mul_mv_id_bf16_t kernel_mul_mv_id_bf16<kernel_mul_mv_q1_0_impl<bfloat>>;
+template [[host_name("kernel_mul_mv_id_q2_0_bf16")]]   kernel kernel_mul_mv_id_bf16_t kernel_mul_mv_id_bf16<kernel_mul_mv_q2_0_impl<bfloat>>;
+#endif
+
 template <typename InT, typename OutT, int E>
 inline void hadamard_fwht_metal_e(
         device const InT   * x,

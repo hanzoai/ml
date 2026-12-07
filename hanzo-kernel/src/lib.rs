@@ -74,3 +74,4 @@ pub mod packed;
 pub mod place;
 pub mod rope;
 pub mod route;
+pub mod zen6;
