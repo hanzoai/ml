@@ -37,8 +37,8 @@ threadgroup float* shared_memory_22 = reinterpret_cast<threadgroup float*>(&dyna
 threadgroup float* shared_memory_23 = reinterpret_cast<threadgroup float*>(&dynamic_shared_mem[1024]);
 // Shared array size: 4, 16 bytes
 threadgroup float* shared_memory_24 = reinterpret_cast<threadgroup float*>(&dynamic_shared_mem[1040]);
-float l_mut_62;
-float l_mut_69;
+float l_mut_63;
+float l_mut_70;
 const uint l_0 = buffer_10[uint(0)];
 const uint l_1 = buffer_10[uint(1)];
 const float l_2 = buffer_9[uint(0)];
@@ -60,143 +60,154 @@ const uint l_17 = threadgroup_index_in_grid * uint(128);
 const uint l_18 = l_17 + thread_index_in_threadgroup;
 const float l_19 = buffer_3[l_18];
 const uint l_20 = threadgroup_index_in_grid * uint(16384);
-const float l_25 = l_7 * l_7;
-const float l_26 = float {simd_sum(l_25)
-};
-const float l_27 = l_11 * l_11;
-const float l_28 = float {simd_sum(l_27)
-};
-const uint l_29 = thread_index_in_threadgroup % simd_size;
-const bool l_30 = l_29 == uint(0);
-if (l_30) {
-const uint l_31 = thread_index_in_threadgroup / simd_size;
-shared_memory_23[l_31] = l_26;
-shared_memory_24[l_31] = l_28;
+const bool l_25 = thread_index_in_threadgroup < uint(4);
+if (l_25) {
+shared_memory_23[thread_index_in_threadgroup] = float(0.0);
+shared_memory_24[thread_index_in_threadgroup] = float(0.0);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const float l_32 = shared_memory_23[uint(0)];
-const float l_33 = shared_memory_23[uint(1)];
-const float l_34 = l_32 + l_33;
-const float l_35 = shared_memory_23[uint(2)];
-const float l_36 = l_34 + l_35;
-const float l_37 = shared_memory_23[uint(3)];
-const float l_38 = l_36 + l_37;
-const float l_39 = shared_memory_24[uint(0)];
-const float l_40 = shared_memory_24[uint(1)];
-const float l_41 = l_39 + l_40;
-const float l_42 = shared_memory_24[uint(2)];
-const float l_43 = l_41 + l_42;
-const float l_44 = shared_memory_24[uint(3)];
-const float l_45 = l_43 + l_44;
-const float l_46 = l_38 + float(9.999999974752427e-7);
-const float l_47 = sqrt(l_46);
-const float l_48 = l_7 / l_47;
-const float l_49 = l_48 * float(0.0883883535861969);
-shared_memory_21[thread_index_in_threadgroup] = l_49;
-const float l_50 = l_45 + float(9.999999974752427e-7);
-const float l_51 = sqrt(l_50);
-const float l_52 = l_11 / l_51;
-shared_memory_22[thread_index_in_threadgroup] = l_52;
+const float l_26 = l_7 * l_7;
+const float l_27 = float {simd_sum(l_26)
+};
+const float l_28 = l_11 * l_11;
+const float l_29 = float {simd_sum(l_28)
+};
+const uint l_30 = thread_index_in_threadgroup % simd_size;
+const bool l_31 = l_30 == uint(0);
+if (l_31) {
+const uint l_32 = thread_index_in_threadgroup / simd_size;
+shared_memory_23[l_32] = l_27;
+shared_memory_24[l_32] = l_29;
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const float l_53 = buffer_2[threadgroup_index_in_grid];
-const float l_54 = -l_53;
-const float l_55 = exp(l_54);
-const float l_56 = float(1.0) + l_55;
-const float l_57 = float(1.0) / l_56;
-const float l_58 = buffer_1[threadgroup_index_in_grid];
-const float l_59 = buffer_5[threadgroup_index_in_grid];
-const float l_60 = l_58 + l_59;
-const bool l_61 = l_60 > float(20.0);
-if (l_61) {
-l_mut_62 = l_60;
+const float l_33 = shared_memory_23[uint(0)];
+const float l_34 = shared_memory_23[uint(1)];
+const float l_35 = l_33 + l_34;
+const float l_36 = shared_memory_23[uint(2)];
+const float l_37 = l_35 + l_36;
+const float l_38 = shared_memory_23[uint(3)];
+const float l_39 = l_37 + l_38;
+const float l_40 = shared_memory_24[uint(0)];
+const float l_41 = shared_memory_24[uint(1)];
+const float l_42 = l_40 + l_41;
+const float l_43 = shared_memory_24[uint(2)];
+const float l_44 = l_42 + l_43;
+const float l_45 = shared_memory_24[uint(3)];
+const float l_46 = l_44 + l_45;
+const float l_47 = l_39 + float(9.999999974752427e-7);
+const float l_48 = sqrt(l_47);
+const float l_49 = l_7 / l_48;
+const float l_50 = l_49 * float(0.0883883535861969);
+shared_memory_21[thread_index_in_threadgroup] = l_50;
+const float l_51 = l_46 + float(9.999999974752427e-7);
+const float l_52 = sqrt(l_51);
+const float l_53 = l_11 / l_52;
+shared_memory_22[thread_index_in_threadgroup] = l_53;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float l_54 = buffer_2[threadgroup_index_in_grid];
+const float l_55 = -l_54;
+const float l_56 = exp(l_55);
+const float l_57 = float(1.0) + l_56;
+const float l_58 = float(1.0) / l_57;
+const float l_59 = buffer_1[threadgroup_index_in_grid];
+const float l_60 = buffer_5[threadgroup_index_in_grid];
+const float l_61 = l_59 + l_60;
+const bool l_62 = l_61 > float(20.0);
+if (l_62) {
+l_mut_63 = l_61;
 } else {
-const bool l_63 = l_60 > float(0.0);
-if (l_63) {
-const float l_64 = -l_60;
-const float l_65 = exp(l_64);
-const float l_66 = float(1.0) + l_65;
-const float l_67 = log(l_66);
-const float l_68 = l_60 + l_67;
-l_mut_69 = l_68;
+const bool l_64 = l_61 > float(0.0);
+if (l_64) {
+const float l_65 = -l_61;
+const float l_66 = exp(l_65);
+const float l_67 = float(1.0) + l_66;
+const float l_68 = log(l_67);
+const float l_69 = l_61 + l_68;
+l_mut_70 = l_69;
 } else {
-const float l_70 = exp(l_60);
-const float l_71 = float(1.0) + l_70;
-const float l_72 = log(l_71);
-l_mut_69 = l_72;
+const float l_71 = exp(l_61);
+const float l_72 = float(1.0) + l_71;
+const float l_73 = log(l_72);
+l_mut_70 = l_73;
 }
-l_mut_62 = l_mut_69;
+l_mut_63 = l_mut_70;
 }
-const float l_73 = buffer_4[threadgroup_index_in_grid];
-const float l_74 = l_73 * l_mut_62;
-const float l_75 = exp(l_74);
-l_mut_69 = float(0.0);
+const float l_74 = buffer_4[threadgroup_index_in_grid];
+const float l_75 = l_74 * l_mut_63;
+const float l_76 = exp(l_75);
+l_mut_70 = float(0.0);
 
-for (uint l_mut_76 = uint(0); l_mut_76 < uint(128); ++l_mut_76) {
-const uint l_77 = l_mut_76 * uint(128);
-const uint l_78 = l_20 + l_77;
-const uint l_79 = l_78 + thread_index_in_threadgroup;
-const float l_80 = buffer_7[l_79];
-const float l_81 = l_80 * l_75;
-const float l_82 = shared_memory_22[l_mut_76];
-const float l_83 = l_81 * l_82;
-l_mut_69 = l_mut_69 + l_83;
+for (uint l_mut_77 = uint(0); l_mut_77 < uint(128); ++l_mut_77) {
+const uint l_78 = l_mut_77 * uint(128);
+const uint l_79 = l_20 + l_78;
+const uint l_80 = l_79 + thread_index_in_threadgroup;
+const float l_81 = buffer_7[l_80];
+const float l_82 = l_81 * l_76;
+const float l_83 = shared_memory_22[l_mut_77];
+const float l_84 = l_82 * l_83;
+l_mut_70 = l_mut_70 + l_84;
 }
-const float l_84 = l_16 - l_mut_69;
-const float l_85 = l_84 * l_57;
-l_mut_69 = float(0.0);
+const float l_85 = l_16 - l_mut_70;
+const float l_86 = l_85 * l_58;
+l_mut_70 = float(0.0);
 
-for (uint l_mut_86 = uint(0); l_mut_86 < uint(128); ++l_mut_86) {
-const uint l_87 = l_mut_86 * uint(128);
-const uint l_88 = l_20 + l_87;
-const uint l_89 = l_88 + thread_index_in_threadgroup;
-const float l_90 = buffer_7[l_89];
-const float l_91 = l_90 * l_75;
-const float l_92 = shared_memory_22[l_mut_86];
-const float l_93 = l_92 * l_85;
-const float l_94 = l_91 + l_93;
-buffer_7[l_89] = l_94;
-const float l_95 = shared_memory_21[l_mut_86];
-const float l_96 = l_94 * l_95;
-l_mut_69 = l_mut_69 + l_96;
+for (uint l_mut_87 = uint(0); l_mut_87 < uint(128); ++l_mut_87) {
+const uint l_88 = l_mut_87 * uint(128);
+const uint l_89 = l_20 + l_88;
+const uint l_90 = l_89 + thread_index_in_threadgroup;
+const float l_91 = buffer_7[l_90];
+const float l_92 = l_91 * l_76;
+const float l_93 = shared_memory_22[l_mut_87];
+const float l_94 = l_93 * l_86;
+const float l_95 = l_92 + l_94;
+buffer_7[l_90] = l_95;
+const float l_96 = shared_memory_21[l_mut_87];
+const float l_97 = l_95 * l_96;
+l_mut_70 = l_mut_70 + l_97;
 }
-const float l_97 = l_mut_69 * l_mut_69;
-const float l_98 = float {simd_sum(l_97)
-};
-const uint l_99 = thread_index_in_threadgroup % simd_size;
-const bool l_100 = l_99 == uint(0);
-if (l_100) {
-const uint l_101 = thread_index_in_threadgroup / simd_size;
-shared_memory_23[l_101] = l_98;
+const bool l_98 = thread_index_in_threadgroup < uint(4);
+if (l_98) {
+shared_memory_23[thread_index_in_threadgroup] = float(0.0);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const float l_102 = shared_memory_23[uint(0)];
-const float l_103 = shared_memory_23[uint(1)];
-const float l_104 = l_102 + l_103;
-const float l_105 = shared_memory_23[uint(2)];
+const float l_99 = l_mut_70 * l_mut_70;
+const float l_100 = float {simd_sum(l_99)
+};
+const uint l_101 = thread_index_in_threadgroup % simd_size;
+const bool l_102 = l_101 == uint(0);
+if (l_102) {
+const uint l_103 = thread_index_in_threadgroup / simd_size;
+shared_memory_23[l_103] = l_100;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float l_104 = shared_memory_23[uint(0)];
+const float l_105 = shared_memory_23[uint(1)];
 const float l_106 = l_104 + l_105;
-const float l_107 = shared_memory_23[uint(3)];
+const float l_107 = shared_memory_23[uint(2)];
 const float l_108 = l_106 + l_107;
-const float l_109 = l_108 / float(128.0);
-const float l_110 = l_109 + l_2;
-const float l_111 = sqrt(l_110);
-const float l_112 = float(1.0) / l_111;
-const float l_113 = -l_19;
-const float l_114 = exp(l_113);
-const float l_115 = float(1.0) + l_114;
-const float l_116 = float(1.0) / l_115;
-const bool l_117 = l_1 != uint(0);
-if (l_117) {
-l_mut_62 = l_116;
+const float l_109 = shared_memory_23[uint(3)];
+const float l_110 = l_108 + l_109;
+const float l_111 = l_110 / float(128.0);
+const float l_112 = l_111 + l_2;
+const float l_113 = sqrt(l_112);
+const float l_114 = float(1.0) / l_113;
+const float l_115 = -l_19;
+const float l_116 = exp(l_115);
+const float l_117 = float(1.0) + l_116;
+const float l_118 = float(1.0) / l_117;
+const bool l_119 = l_1 != uint(0);
+if (l_119) {
+l_mut_63 = l_118;
 } else {
-const float l_118 = l_19 * l_116;
-l_mut_62 = l_118;
+const float l_120 = l_19 * l_118;
+l_mut_63 = l_120;
 }
-const uint l_119 = threadgroup_index_in_grid * uint(128);
-const uint l_120 = l_119 + thread_index_in_threadgroup;
-const float l_121 = l_mut_69 * l_112;
-const float l_122 = buffer_6[thread_index_in_threadgroup];
-const float l_123 = l_121 * l_122;
-const float l_124 = l_123 * l_mut_62;
-buffer_8[l_120] = l_124;
+const uint l_121 = threadgroup_index_in_grid * uint(128);
+const uint l_122 = l_121 + thread_index_in_threadgroup;
+const float l_123 = l_mut_70 * l_114;
+const float l_124 = buffer_6[thread_index_in_threadgroup];
+const float l_125 = l_123 * l_124;
+const float l_126 = l_125 * l_mut_63;
+buffer_8[l_122] = l_126;
 
 }

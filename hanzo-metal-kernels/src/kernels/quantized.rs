@@ -870,7 +870,8 @@ pub fn call_moe_bin_ids(
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
 
-    let count_pipe = kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_count_prefix")?;
+    let count_pipe =
+        kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_count_prefix")?;
     encoder.set_compute_pipeline_state(&count_pipe);
     set_params!(
         encoder,
@@ -900,7 +901,8 @@ pub fn call_moe_bin_ids(
 
     let total = t * topk;
     if total > 0 {
-        let scatter_pipe = kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_scatter")?;
+        let scatter_pipe =
+            kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_scatter")?;
         encoder.set_compute_pipeline_state(&scatter_pipe);
         set_params!(
             encoder,

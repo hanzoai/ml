@@ -1333,12 +1333,17 @@ fn metal_specs() -> Vec<Spec<cubecl::wgpu::WgpuRuntime>> {
         },
     ]);
     specs.extend(gdn_and_flash_prod_specs::<R>(true));
-    specs.extend(zen6_metal_specs::<R>());
+    specs.extend(zen6_specs::<R>());
     specs
 }
 
-#[cfg(feature = "metal")]
-fn zen6_metal_specs<R: Runtime>() -> Vec<Spec<R>> {
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    all(feature = "vulkan", feature = "spirv-dump")
+))]
+fn zen6_specs<R: Runtime>() -> Vec<Spec<R>> {
     use hanzo_kernel::zen6::*;
     macro_rules! mul_sig_spec {
         ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
@@ -1368,7 +1373,21 @@ fn zen6_metal_specs<R: Runtime>() -> Vec<Spec<R>> {
                 artifact: $art,
                 entry: $entry,
                 launch: |c| {
-                    let _ = hyper_combine_run::<$ty, R>(c, &[$z; 32], &[$z; 16], &[$z; 2], 1, 2, 16);
+                    let _ =
+                        hyper_combine_run::<$ty, R>(c, &[$z; 32], &[$z; 16], &[$z; 2], 1, 2, 16);
+                },
+            }
+        };
+    }
+    macro_rules! hcomb_gated_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = hyper_combine_gated_run::<$ty, R>(
+                        c, &[$z; 32], &[$z; 16], &[$z; 2], 1, 2, 16,
+                    );
                 },
             }
         };
@@ -1384,13 +1403,25 @@ fn zen6_metal_specs<R: Runtime>() -> Vec<Spec<R>> {
             }
         };
     }
+    macro_rules! hsplit_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = hyper_split_silu_inj_run::<$ty, R>(c, &[$z; 20], 1, 16, 4);
+                },
+            }
+        };
+    }
     macro_rules! hrms_spec {
         ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
             Spec {
                 artifact: $art,
                 entry: $entry,
                 launch: |c| {
-                    let _ = hyper_rms_norm_run::<$ty, R>(c, &[$z; 32], &[1.0f32; 32], 1, 2, 16, 1e-6);
+                    let _ =
+                        hyper_rms_norm_run::<$ty, R>(c, &[$z; 32], &[1.0f32; 32], 1, 2, 16, 1e-6);
                 },
             }
         };
@@ -1443,22 +1474,139 @@ fn zen6_metal_specs<R: Runtime>() -> Vec<Spec<R>> {
             }
         };
     }
+    macro_rules! moe_swiglu_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = moe_swiglu_merged_run::<$ty, R>(c, &[$z; 32], 1, 16);
+                },
+            }
+        };
+    }
+    macro_rules! moe_combine_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = moe_weighted_combine_run::<$ty, R>(
+                        c,
+                        &[$z; 32],
+                        &[0.5f32; 2],
+                        &[$z; 16],
+                        1,
+                        2,
+                        16,
+                        true,
+                    );
+                },
+            }
+        };
+    }
     vec![
         mul_sig_spec!("mul_sigmoid_f32", "mul_sigmoid_f_f32", f32, 0.0f32),
-        mul_sig_spec!("mul_sigmoid_f16", "mul_sigmoid_f_", half::f16, half::f16::from_f32(0.0)),
-        mul_sig_spec!("mul_sigmoid_bf16", "mul_sigmoid_f_", half::bf16, half::bf16::from_f32(0.0)),
+        mul_sig_spec!(
+            "mul_sigmoid_f16",
+            "mul_sigmoid_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        mul_sig_spec!(
+            "mul_sigmoid_bf16",
+            "mul_sigmoid_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         hmean_spec!("hyper_mean_f32", "hyper_mean_f_f32", f32, 0.0f32),
-        hmean_spec!("hyper_mean_f16", "hyper_mean_f_", half::f16, half::f16::from_f32(0.0)),
-        hmean_spec!("hyper_mean_bf16", "hyper_mean_f_", half::bf16, half::bf16::from_f32(0.0)),
+        hmean_spec!(
+            "hyper_mean_f16",
+            "hyper_mean_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        hmean_spec!(
+            "hyper_mean_bf16",
+            "hyper_mean_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         hcomb_spec!("hyper_combine_f32", "hyper_combine_f_f32", f32, 0.0f32),
-        hcomb_spec!("hyper_combine_f16", "hyper_combine_f_", half::f16, half::f16::from_f32(0.0)),
-        hcomb_spec!("hyper_combine_bf16", "hyper_combine_f_", half::bf16, half::bf16::from_f32(0.0)),
+        hcomb_spec!(
+            "hyper_combine_f16",
+            "hyper_combine_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        hcomb_spec!(
+            "hyper_combine_bf16",
+            "hyper_combine_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        hcomb_gated_spec!(
+            "hyper_combine_gated_f32",
+            "hyper_combine_gated_f_f32",
+            f32,
+            0.0f32
+        ),
+        hcomb_gated_spec!(
+            "hyper_combine_gated_f16",
+            "hyper_combine_gated_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        hcomb_gated_spec!(
+            "hyper_combine_gated_bf16",
+            "hyper_combine_gated_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         hsilu_spec!("hyper_silu_div_f32", "hyper_silu_div_f_f32", f32, 0.0f32),
-        hsilu_spec!("hyper_silu_div_f16", "hyper_silu_div_f_", half::f16, half::f16::from_f32(0.0)),
-        hsilu_spec!("hyper_silu_div_bf16", "hyper_silu_div_f_", half::bf16, half::bf16::from_f32(0.0)),
+        hsilu_spec!(
+            "hyper_silu_div_f16",
+            "hyper_silu_div_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        hsilu_spec!(
+            "hyper_silu_div_bf16",
+            "hyper_silu_div_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        hsplit_spec!(
+            "hyper_split_silu_inj_f32",
+            "hyper_split_silu_inj_f_f32",
+            f32,
+            0.0f32
+        ),
+        hsplit_spec!(
+            "hyper_split_silu_inj_f16",
+            "hyper_split_silu_inj_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        hsplit_spec!(
+            "hyper_split_silu_inj_bf16",
+            "hyper_split_silu_inj_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         hrms_spec!("hyper_rms_norm_f32", "hyper_rms_norm_f_f32", f32, 0.0f32),
-        hrms_spec!("hyper_rms_norm_f16", "hyper_rms_norm_f_", half::f16, half::f16::from_f32(0.0)),
-        hrms_spec!("hyper_rms_norm_bf16", "hyper_rms_norm_f_", half::bf16, half::bf16::from_f32(0.0)),
+        hrms_spec!(
+            "hyper_rms_norm_f16",
+            "hyper_rms_norm_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        hrms_spec!(
+            "hyper_rms_norm_bf16",
+            "hyper_rms_norm_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         Spec {
             artifact: "moe_route_f32",
             entry: "moe_route_f32_dsl",
@@ -1466,12 +1614,95 @@ fn zen6_metal_specs<R: Runtime>() -> Vec<Spec<R>> {
                 let _ = moe_route_run::<R>(c, &[0.0f32; 8], 1, 8, 2, true);
             },
         },
-        qkrope_spec!("qk_norm_partial_rope_f32", "qk_norm_partial_rope_f_f32", f32, 0.0f32),
-        qkrope_spec!("qk_norm_partial_rope_f16", "qk_norm_partial_rope_f_", half::f16, half::f16::from_f32(0.0)),
-        qkrope_spec!("qk_norm_partial_rope_bf16", "qk_norm_partial_rope_f_", half::bf16, half::bf16::from_f32(0.0)),
-        gdn_mix_spec!("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f_f32", f32),
-        gdn_mix_spec!("gdn_decode_mixer_128_f16", "gdn_decode_mixer_128_f_", half::f16),
-        gdn_mix_spec!("gdn_decode_mixer_128_bf16", "gdn_decode_mixer_128_f_", half::bf16),
+        Spec {
+            artifact: "moe_bin_count_prefix_u32",
+            entry: "moe_bin_count_prefix",
+            launch: |c| {
+                let _ = moe_bin_count_prefix_run::<R>(c, &[0u32, 1, 0, 2], 8);
+            },
+        },
+        Spec {
+            artifact: "moe_bin_scatter_u32",
+            entry: "moe_bin_scatter",
+            launch: |c| {
+                let _ = moe_bin_scatter_run::<R>(
+                    c,
+                    &[0u32, 1, 0, 2],
+                    &[0u32, 2, 3, 4, 4, 4, 4, 4],
+                    2,
+                    8,
+                );
+            },
+        },
+        moe_swiglu_spec!(
+            "moe_swiglu_merged_f32",
+            "moe_swiglu_merged_f_f32",
+            f32,
+            0.0f32
+        ),
+        moe_swiglu_spec!(
+            "moe_swiglu_merged_f16",
+            "moe_swiglu_merged_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        moe_swiglu_spec!(
+            "moe_swiglu_merged_bf16",
+            "moe_swiglu_merged_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        moe_combine_spec!(
+            "moe_weighted_combine_f32",
+            "moe_weighted_combine_f_f32",
+            f32,
+            0.0f32
+        ),
+        moe_combine_spec!(
+            "moe_weighted_combine_f16",
+            "moe_weighted_combine_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        moe_combine_spec!(
+            "moe_weighted_combine_bf16",
+            "moe_weighted_combine_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        qkrope_spec!(
+            "qk_norm_partial_rope_f32",
+            "qk_norm_partial_rope_f_f32",
+            f32,
+            0.0f32
+        ),
+        qkrope_spec!(
+            "qk_norm_partial_rope_f16",
+            "qk_norm_partial_rope_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        qkrope_spec!(
+            "qk_norm_partial_rope_bf16",
+            "qk_norm_partial_rope_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        gdn_mix_spec!(
+            "gdn_decode_mixer_128_f32",
+            "gdn_decode_mixer_128_f_f32",
+            f32
+        ),
+        gdn_mix_spec!(
+            "gdn_decode_mixer_128_f16",
+            "gdn_decode_mixer_128_f_",
+            half::f16
+        ),
+        gdn_mix_spec!(
+            "gdn_decode_mixer_128_bf16",
+            "gdn_decode_mixer_128_f_",
+            half::bf16
+        ),
     ]
 }
 
@@ -1763,6 +1994,7 @@ fn main() {
             let client = CudaRuntime::client(&CudaDevice::new(0));
             let mut specs = ternary_specs::<CudaRuntime>();
             specs.extend(gdn_and_flash_prod_specs::<CudaRuntime>(false));
+            specs.extend(zen6_specs::<CudaRuntime>());
             let got = capture(&client, &specs, &log).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
@@ -1779,6 +2011,7 @@ fn main() {
             let client = HipRuntime::client(&AmdDevice::default());
             let mut specs = ternary_specs::<HipRuntime>();
             specs.extend(gdn_and_flash_prod_specs::<HipRuntime>(false));
+            specs.extend(zen6_specs::<HipRuntime>());
             specs.push(Spec {
                 artifact: "moe_grouped_q4k_gfx1201",
                 entry: "moe_grouped_q4k_gfx1201",
@@ -1823,22 +2056,34 @@ fn main() {
             let plane = if force_p64 { 64 } else { hw_plane };
             let mut all_specs = ternary_specs::<WgpuRuntime>();
             all_specs.extend(gdn_and_flash_prod_specs::<WgpuRuntime>(false));
+            all_specs.extend(zen6_specs::<WgpuRuntime>());
             let specs: Vec<_> = all_specs
                 .into_iter()
                 .filter(|s| {
+                    let is_zen6_vk = (s.artifact.ends_with("_f32") || s.artifact.ends_with("_u32"))
+                        && (s.artifact.starts_with("mul_sigmoid_")
+                            || s.artifact.starts_with("hyper_")
+                            || s.artifact.starts_with("moe_route_")
+                            || s.artifact.starts_with("moe_bin_")
+                            || s.artifact.starts_with("moe_swiglu_")
+                            || s.artifact.starts_with("moe_weighted_")
+                            || s.artifact.starts_with("qk_norm_partial_rope_")
+                            || s.artifact.starts_with("gdn_decode_mixer_128_"));
                     if force_p64 && hw_plane != 64 {
-                        return s.artifact.ends_with("_f32")
+                        return (s.artifact.ends_with("_f32")
                             && (s.artifact.starts_with("flash_attn_paged_split_kv_")
-                                || s.artifact.starts_with("flash_attn_split_kv_"));
+                                || s.artifact.starts_with("flash_attn_split_kv_")))
+                            || is_zen6_vk;
                     }
-                    // Emit f32 ternary + GDN + paged/split-KV FlashAttention + FWHT kernels.
-                    s.artifact.ends_with("_f32")
-                        && (plane == 32
-                            || s.artifact.starts_with("matmul_")
-                            || s.artifact.starts_with("gdn_")
-                            || s.artifact.starts_with("flash_attn_paged_")
-                            || s.artifact.starts_with("flash_attn_split_kv_")
-                            || s.artifact.starts_with("fwht_"))
+                    // Emit f32 ternary + GDN + paged/split-KV FlashAttention + FWHT + Qwen4/Zen7 kernels.
+                    is_zen6_vk
+                        || (s.artifact.ends_with("_f32")
+                            && (plane == 32
+                                || s.artifact.starts_with("matmul_")
+                                || s.artifact.starts_with("gdn_")
+                                || s.artifact.starts_with("flash_attn_paged_")
+                                || s.artifact.starts_with("flash_attn_split_kv_")
+                                || s.artifact.starts_with("fwht_")))
                 })
                 .collect();
             let mut items: Vec<(String, Vec<u8>)> = Vec::with_capacity(specs.len());

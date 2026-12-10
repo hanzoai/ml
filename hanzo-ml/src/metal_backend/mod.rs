@@ -2659,6 +2659,20 @@ dsl_artifacts! {
     "gdn_decode_mixer_128_f32" => "gdn_decode_mixer_128_f_f32",
     "gdn_decode_mixer_128_f16" => "gdn_decode_mixer_128_f_",
     "gdn_decode_mixer_128_bf16" => "gdn_decode_mixer_128_f_",
+    "hyper_combine_gated_f32" => "hyper_combine_gated_f_f32",
+    "hyper_combine_gated_f16" => "hyper_combine_gated_f_",
+    "hyper_combine_gated_bf16" => "hyper_combine_gated_f_",
+    "hyper_split_silu_inj_f32" => "hyper_split_silu_inj_f_f32",
+    "hyper_split_silu_inj_f16" => "hyper_split_silu_inj_f_",
+    "hyper_split_silu_inj_bf16" => "hyper_split_silu_inj_f_",
+    "moe_bin_count_prefix_u32" => "moe_bin_count_prefix",
+    "moe_bin_scatter_u32" => "moe_bin_scatter",
+    "moe_swiglu_merged_f32" => "moe_swiglu_merged_f_f32",
+    "moe_swiglu_merged_f16" => "moe_swiglu_merged_f_",
+    "moe_swiglu_merged_bf16" => "moe_swiglu_merged_f_",
+    "moe_weighted_combine_f32" => "moe_weighted_combine_f_f32",
+    "moe_weighted_combine_f16" => "moe_weighted_combine_f_",
+    "moe_weighted_combine_bf16" => "moe_weighted_combine_f_",
 }
 
 /// Resource binding kind for DSL kernel dispatch via [`MetalDevice::dispatch_dsl_bindings`].
@@ -3928,6 +3942,252 @@ impl MetalDevice {
             },
             objc2_metal::MTLSize {
                 width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `hyper_combine_gated`: `x[t,s,h] + gate[t,s] * y[t,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_gated_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        y: (&Buffer, usize),
+        gate: (&Buffer, usize),
+        out: (&Buffer, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "hyper_combine_gated_f32",
+            crate::DType::F16 => "hyper_combine_gated_f16",
+            crate::DType::BF16 => "hyper_combine_gated_bf16",
+            other => crate::bail!("hyper_combine_gated_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * n_streams * hidden;
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [num_tokens as u32, n_streams as u32, hidden as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(y.0, y.1),
+                DslBinding::In(gate.0, gate.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 10],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `hyper_split_silu_inj`: fused split + `silu(r/n)` + `2*sigmoid(inj/n)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_split_silu_inj_dsl(
+        &self,
+        dtype: crate::DType,
+        di: (&Buffer, usize),
+        r_act: (&Buffer, usize),
+        inj_gate: (&Buffer, usize),
+        num_tokens: usize,
+        rank: usize,
+        n_streams: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "hyper_split_silu_inj_f32",
+            crate::DType::F16 => "hyper_split_silu_inj_f16",
+            crate::DType::BF16 => "hyper_split_silu_inj_bf16",
+            other => crate::bail!("hyper_split_silu_inj_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * (rank + n_streams);
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [num_tokens as u32, rank as u32, n_streams as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(di.0, di.1),
+                DslBinding::Out(r_act.0, r_act.1),
+                DslBinding::Out(inj_gate.0, inj_gate.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL 2-pass O(t * topk) GPU CSR MoE expert binning (`n_experts <= 512`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_bin_ids_dsl(
+        &self,
+        ids: (&Buffer, usize),
+        counts: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        cursor: (&Buffer, usize),
+        rowids: (&Buffer, usize),
+        num_tokens: usize,
+        topk: usize,
+        num_experts: usize,
+    ) -> Result<()> {
+        let total = num_tokens * topk;
+        if total == 0 || num_experts == 0 || num_experts > 512 {
+            crate::bail!("moe_bin_ids_dsl: invalid shape ({num_tokens}, {topk}, {num_experts})");
+        }
+        let dims1 = [total as u32, num_experts as u32];
+        self.dispatch_dsl_bindings(
+            "moe_bin_count_prefix_u32",
+            &[
+                DslBinding::In(ids.0, ids.1),
+                DslBinding::Out(counts.0, counts.1),
+                DslBinding::Out(offsets.0, offsets.1),
+                DslBinding::Out(cursor.0, cursor.1),
+                DslBinding::Bytes(slice_as_bytes(&dims1)),
+            ],
+            &[0u32; 10],
+            objc2_metal::MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        let dims2 = [total as u32, topk as u32, num_experts as u32];
+        self.dispatch_dsl_bindings(
+            "moe_bin_scatter_u32",
+            &[
+                DslBinding::In(ids.0, ids.1),
+                DslBinding::Out(cursor.0, cursor.1),
+                DslBinding::Out(rowids.0, rowids.1),
+                DslBinding::Bytes(slice_as_bytes(&dims2)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `moe_swiglu_merged`: `silu(gate_up[r, i]) * gate_up[r, inter + i]`.
+    pub fn moe_swiglu_merged_dsl(
+        &self,
+        dtype: crate::DType,
+        gate_up: (&Buffer, usize),
+        out: (&Buffer, usize),
+        rows: usize,
+        inter: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_swiglu_merged_f32",
+            crate::DType::F16 => "moe_swiglu_merged_f16",
+            crate::DType::BF16 => "moe_swiglu_merged_bf16",
+            other => crate::bail!("moe_swiglu_merged_dsl: unsupported dtype {other:?}"),
+        };
+        let total = rows * inter;
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [rows as u32, inter as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(gate_up.0, gate_up.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 6],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `moe_weighted_combine`: weighted top-k sum + optional shared-expert residual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_weighted_combine_dsl(
+        &self,
+        dtype: crate::DType,
+        experts: (&Buffer, usize),
+        scores: (&Buffer, usize),
+        shared: Option<(&Buffer, usize)>,
+        out: (&Buffer, usize),
+        num_tokens: usize,
+        topk: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_weighted_combine_f32",
+            crate::DType::F16 => "moe_weighted_combine_f16",
+            crate::DType::BF16 => "moe_weighted_combine_bf16",
+            other => crate::bail!("moe_weighted_combine_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * hidden;
+        if total == 0 {
+            return Ok(());
+        }
+        let (sh_buf, sh_off, has_shared) = match shared {
+            Some((b, o)) => (b, o, 1u32),
+            None => (experts.0, experts.1, 0u32),
+        };
+        let dims = [num_tokens as u32, topk as u32, hidden as u32, has_shared];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(experts.0, experts.1),
+                DslBinding::In(scores.0, scores.1),
+                DslBinding::In(sh_buf, sh_off),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 10],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
                 height: 1,
                 depth: 1,
             },

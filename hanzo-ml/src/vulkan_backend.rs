@@ -384,6 +384,47 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "fwht_hadamard_b2048_f32_p64" => {
             include_bytes!("vulkan/dsl/fwht_hadamard_b2048_f32_p64.spv")
         }
+        // Canonical DSL Qwen4 / Zen7 fused operators (Wave32 + Wave64).
+        "mul_sigmoid_f32" => include_bytes!("vulkan/dsl/mul_sigmoid_f32.spv"),
+        "hyper_mean_f32" => include_bytes!("vulkan/dsl/hyper_mean_f32.spv"),
+        "hyper_combine_f32" => include_bytes!("vulkan/dsl/hyper_combine_f32.spv"),
+        "hyper_combine_gated_f32" => include_bytes!("vulkan/dsl/hyper_combine_gated_f32.spv"),
+        "hyper_silu_div_f32" => include_bytes!("vulkan/dsl/hyper_silu_div_f32.spv"),
+        "hyper_split_silu_inj_f32" => include_bytes!("vulkan/dsl/hyper_split_silu_inj_f32.spv"),
+        "hyper_rms_norm_f32" => include_bytes!("vulkan/dsl/hyper_rms_norm_f32.spv"),
+        "moe_route_f32" => include_bytes!("vulkan/dsl/moe_route_f32.spv"),
+        "moe_bin_count_prefix_u32" => include_bytes!("vulkan/dsl/moe_bin_count_prefix_u32.spv"),
+        "moe_bin_scatter_u32" => include_bytes!("vulkan/dsl/moe_bin_scatter_u32.spv"),
+        "moe_swiglu_merged_f32" => include_bytes!("vulkan/dsl/moe_swiglu_merged_f32.spv"),
+        "moe_weighted_combine_f32" => include_bytes!("vulkan/dsl/moe_weighted_combine_f32.spv"),
+        "qk_norm_partial_rope_f32" => include_bytes!("vulkan/dsl/qk_norm_partial_rope_f32.spv"),
+        "gdn_decode_mixer_128_f32" => include_bytes!("vulkan/dsl/gdn_decode_mixer_128_f32.spv"),
+        "mul_sigmoid_f32_p64" => include_bytes!("vulkan/dsl/mul_sigmoid_f32_p64.spv"),
+        "hyper_mean_f32_p64" => include_bytes!("vulkan/dsl/hyper_mean_f32_p64.spv"),
+        "hyper_combine_f32_p64" => include_bytes!("vulkan/dsl/hyper_combine_f32_p64.spv"),
+        "hyper_combine_gated_f32_p64" => {
+            include_bytes!("vulkan/dsl/hyper_combine_gated_f32_p64.spv")
+        }
+        "hyper_silu_div_f32_p64" => include_bytes!("vulkan/dsl/hyper_silu_div_f32_p64.spv"),
+        "hyper_split_silu_inj_f32_p64" => {
+            include_bytes!("vulkan/dsl/hyper_split_silu_inj_f32_p64.spv")
+        }
+        "hyper_rms_norm_f32_p64" => include_bytes!("vulkan/dsl/hyper_rms_norm_f32_p64.spv"),
+        "moe_route_f32_p64" => include_bytes!("vulkan/dsl/moe_route_f32_p64.spv"),
+        "moe_bin_count_prefix_u32_p64" => {
+            include_bytes!("vulkan/dsl/moe_bin_count_prefix_u32_p64.spv")
+        }
+        "moe_bin_scatter_u32_p64" => include_bytes!("vulkan/dsl/moe_bin_scatter_u32_p64.spv"),
+        "moe_swiglu_merged_f32_p64" => include_bytes!("vulkan/dsl/moe_swiglu_merged_f32_p64.spv"),
+        "moe_weighted_combine_f32_p64" => {
+            include_bytes!("vulkan/dsl/moe_weighted_combine_f32_p64.spv")
+        }
+        "qk_norm_partial_rope_f32_p64" => {
+            include_bytes!("vulkan/dsl/qk_norm_partial_rope_f32_p64.spv")
+        }
+        "gdn_decode_mixer_128_f32_p64" => {
+            include_bytes!("vulkan/dsl/gdn_decode_mixer_128_f32_p64.spv")
+        }
         _ => crate::bail!("vulkan: no SPIR-V kernel for `{name}`"),
     };
     Ok(b)
@@ -4694,6 +4735,394 @@ impl VulkanDevice {
             block_size,
         )?;
         Ok(Some(out))
+    }
+
+    fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> &'static str {
+        if self.inner.subgroup_size == 64 {
+            w64
+        } else {
+            w32
+        }
+    }
+
+    /// Canonical DSL `mul_sigmoid` (F32).
+    pub fn mul_sigmoid_dsl(
+        &self,
+        a: &VulkanStorage,
+        b: &VulkanStorage,
+        total: usize,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(total)?;
+        let dims = self.upload_u32(&[total as u32])?;
+        let artifact = self.vk_dsl_name("mul_sigmoid_f32", "mul_sigmoid_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[a.buffer, b.buffer, out.buffer, dims.buffer],
+            &[2],
+            ((total as u32).div_ceil(256), 1, 1),
+            total,
+            1,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_mean` (F32).
+    pub fn hyper_mean_dsl(
+        &self,
+        xn: &VulkanStorage,
+        g: &VulkanStorage,
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<VulkanStorage> {
+        let total = num_tokens * hidden;
+        let out = self.alloc_f32(total)?;
+        let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let artifact = self.vk_dsl_name("hyper_mean_f32", "hyper_mean_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[xn.buffer, g.buffer, out.buffer, dims.buffer],
+            &[2],
+            ((total as u32).div_ceil(256), 1, 1),
+            hidden,
+            num_tokens,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_combine` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_dsl(
+        &self,
+        x: &VulkanStorage,
+        y: &VulkanStorage,
+        inj: &VulkanStorage,
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<VulkanStorage> {
+        let total = num_tokens * n_streams * hidden;
+        let out = self.alloc_f32(total)?;
+        let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let artifact = self.vk_dsl_name("hyper_combine_f32", "hyper_combine_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[x.buffer, y.buffer, inj.buffer, out.buffer, dims.buffer],
+            &[3],
+            ((total as u32).div_ceil(256), 1, 1),
+            hidden,
+            num_tokens,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_combine_gated` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_gated_dsl(
+        &self,
+        x: &VulkanStorage,
+        y: &VulkanStorage,
+        gate: &VulkanStorage,
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<VulkanStorage> {
+        let total = num_tokens * n_streams * hidden;
+        let out = self.alloc_f32(total)?;
+        let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let artifact = self.vk_dsl_name("hyper_combine_gated_f32", "hyper_combine_gated_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[x.buffer, y.buffer, gate.buffer, out.buffer, dims.buffer],
+            &[3],
+            ((total as u32).div_ceil(256), 1, 1),
+            hidden,
+            num_tokens,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_silu_div` (F32).
+    pub fn hyper_silu_div_dsl(
+        &self,
+        r: &VulkanStorage,
+        total: usize,
+        inv_n: f32,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(total)?;
+        let cfg = self.upload_f32(&[inv_n])?;
+        let dims = self.upload_u32(&[total as u32])?;
+        let artifact = self.vk_dsl_name("hyper_silu_div_f32", "hyper_silu_div_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[r.buffer, out.buffer, cfg.buffer, dims.buffer],
+            &[1],
+            ((total as u32).div_ceil(256), 1, 1),
+            total,
+            1,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_split_silu_inj` (F32).
+    pub fn hyper_split_silu_inj_dsl(
+        &self,
+        di: &VulkanStorage,
+        num_tokens: usize,
+        rank: usize,
+        n_streams: usize,
+    ) -> Result<(VulkanStorage, VulkanStorage)> {
+        let total = num_tokens * (rank + n_streams);
+        let r_act = self.alloc_f32(num_tokens * rank)?;
+        let inj_gate = self.alloc_f32(num_tokens * n_streams)?;
+        let dims = self.upload_u32(&[num_tokens as u32, rank as u32, n_streams as u32])?;
+        let artifact = self.vk_dsl_name("hyper_split_silu_inj_f32", "hyper_split_silu_inj_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[di.buffer, r_act.buffer, inj_gate.buffer, dims.buffer],
+            &[1, 2],
+            ((total as u32).div_ceil(256), 1, 1),
+            rank + n_streams,
+            num_tokens,
+        )?;
+        Ok((r_act, inj_gate))
+    }
+
+    /// Canonical DSL `hyper_rms_norm` (F32).
+    pub fn hyper_rms_norm_dsl(
+        &self,
+        x: &VulkanStorage,
+        weight: &VulkanStorage,
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<VulkanStorage> {
+        let rows = num_tokens * n_streams;
+        let out = self.alloc_f32(rows * hidden)?;
+        let cfg = self.upload_f32(&[eps])?;
+        let dims = self.upload_u32(&[n_streams as u32, hidden as u32])?;
+        let artifact = self.vk_dsl_name("hyper_rms_norm_f32", "hyper_rms_norm_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[x.buffer, weight.buffer, out.buffer, cfg.buffer, dims.buffer],
+            &[2],
+            (rows as u32, 1, 1),
+            hidden,
+            rows,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_route_f32`.
+    pub fn moe_route_dsl(
+        &self,
+        logits: &VulkanStorage,
+        num_tokens: usize,
+        num_experts: usize,
+        topk: usize,
+        norm_topk: bool,
+    ) -> Result<(VulkanStorage, VulkanStorage)> {
+        let out_idx = self.alloc_u32(num_tokens * topk)?;
+        let out_sc = self.alloc_f32(num_tokens * topk)?;
+        let dims = self.upload_u32(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
+        let artifact = self.vk_dsl_name("moe_route_f32", "moe_route_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[logits.buffer, out_idx.buffer, out_sc.buffer, dims.buffer],
+            &[1, 2],
+            (num_tokens as u32, 1, 1),
+            num_experts,
+            num_tokens,
+        )?;
+        Ok((out_idx, out_sc))
+    }
+
+    /// Canonical DSL 2-pass O(t * topk) GPU CSR MoE expert binning (`n_experts <= 512`).
+    pub fn moe_bin_ids_dsl(
+        &self,
+        ids: &VulkanStorage,
+        num_tokens: usize,
+        topk: usize,
+        num_experts: usize,
+    ) -> Result<(VulkanStorage, VulkanStorage, VulkanStorage, VulkanStorage)> {
+        let total = num_tokens * topk;
+        let counts = self.alloc_u32(num_experts)?;
+        let offsets = self.alloc_u32(num_experts + 1)?;
+        let cursor = self.alloc_u32(num_experts)?;
+        let rowids = self.alloc_u32((total * 2).max(2))?;
+        let dims1 = self.upload_u32(&[total as u32, num_experts as u32])?;
+        let dims2 = self.upload_u32(&[total as u32, topk as u32, num_experts as u32])?;
+        let art1 = self.vk_dsl_name("moe_bin_count_prefix_u32", "moe_bin_count_prefix_u32_p64");
+        let art2 = self.vk_dsl_name("moe_bin_scatter_u32", "moe_bin_scatter_u32_p64");
+        self.dispatch_dsl_tracked(
+            art1,
+            &[
+                ids.buffer,
+                counts.buffer,
+                offsets.buffer,
+                cursor.buffer,
+                dims1.buffer,
+            ],
+            &[1, 2, 3],
+            (1, 1, 1),
+            num_experts,
+            total,
+        )?;
+        self.dispatch_dsl_tracked(
+            art2,
+            &[ids.buffer, cursor.buffer, rowids.buffer, dims2.buffer],
+            &[1, 2],
+            ((total as u32).div_ceil(256), 1, 1),
+            num_experts,
+            total,
+        )?;
+        Ok((counts, offsets, cursor, rowids))
+    }
+
+    /// Canonical DSL `moe_swiglu_merged` (F32).
+    pub fn moe_swiglu_merged_dsl(
+        &self,
+        gate_up: &VulkanStorage,
+        rows: usize,
+        inter: usize,
+    ) -> Result<VulkanStorage> {
+        let total = rows * inter;
+        let out = self.alloc_f32(total)?;
+        let dims = self.upload_u32(&[rows as u32, inter as u32])?;
+        let artifact = self.vk_dsl_name("moe_swiglu_merged_f32", "moe_swiglu_merged_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[gate_up.buffer, out.buffer, dims.buffer],
+            &[1],
+            ((total as u32).div_ceil(256), 1, 1),
+            inter,
+            rows,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_weighted_combine` (F32).
+    pub fn moe_weighted_combine_dsl(
+        &self,
+        experts: &VulkanStorage,
+        scores: &VulkanStorage,
+        shared: Option<&VulkanStorage>,
+        num_tokens: usize,
+        topk: usize,
+        hidden: usize,
+    ) -> Result<VulkanStorage> {
+        let total = num_tokens * hidden;
+        let out = self.alloc_f32(total)?;
+        let (sh_buf, has_shared) = match shared {
+            Some(s) => (s.buffer, 1u32),
+            None => (experts.buffer, 0u32),
+        };
+        let dims = self.upload_u32(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
+        let artifact = self.vk_dsl_name("moe_weighted_combine_f32", "moe_weighted_combine_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                experts.buffer,
+                scores.buffer,
+                sh_buf,
+                out.buffer,
+                dims.buffer,
+            ],
+            &[3],
+            ((total as u32).div_ceil(256), 1, 1),
+            hidden,
+            num_tokens,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `qk_norm_partial_rope` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_partial_rope_dsl(
+        &self,
+        x: &VulkanStorage,
+        weight: &VulkanStorage,
+        cos_in: &VulkanStorage,
+        sin_in: &VulkanStorage,
+        batch: usize,
+        n_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        half_rot: usize,
+        eps: f32,
+    ) -> Result<VulkanStorage> {
+        let rows = batch * n_heads * seq_len;
+        let out = self.alloc_f32(rows * head_dim)?;
+        let cfg = self.upload_f32(&[eps])?;
+        let dims = self.upload_u32(&[
+            n_heads as u32,
+            seq_len as u32,
+            head_dim as u32,
+            half_rot as u32,
+        ])?;
+        let artifact = self.vk_dsl_name("qk_norm_partial_rope_f32", "qk_norm_partial_rope_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                x.buffer,
+                weight.buffer,
+                cos_in.buffer,
+                sin_in.buffer,
+                out.buffer,
+                cfg.buffer,
+                dims.buffer,
+            ],
+            &[4],
+            (rows as u32, 1, 1),
+            head_dim,
+            rows,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `gdn_decode_mixer_128` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_mixer_128_dsl(
+        &self,
+        mixed_qkv: &VulkanStorage,
+        a_in: &VulkanStorage,
+        b_in: &VulkanStorage,
+        z_in: &VulkanStorage,
+        neg_exp_a: &VulkanStorage,
+        dt_bias: &VulkanStorage,
+        norm_w: &VulkanStorage,
+        state: &VulkanStorage,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        eps: f32,
+        use_sigmoid: bool,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_v_heads * 128)?;
+        let cfg = self.upload_f32(&[eps])?;
+        let dims = self.upload_u32(&[num_k_heads as u32, u32::from(use_sigmoid)])?;
+        let artifact = self.vk_dsl_name("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                mixed_qkv.buffer,
+                a_in.buffer,
+                b_in.buffer,
+                z_in.buffer,
+                neg_exp_a.buffer,
+                dt_bias.buffer,
+                norm_w.buffer,
+                state.buffer,
+                out.buffer,
+                cfg.buffer,
+                dims.buffer,
+            ],
+            &[7, 8],
+            (num_v_heads as u32, 1, 1),
+            num_v_heads,
+            128,
+        )?;
+        Ok(out)
     }
 
     /// TQ2_0 matvec with the activation supplied as a host f32 slice (`x.len() == k`).
