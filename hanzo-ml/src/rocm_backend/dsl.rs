@@ -143,6 +143,43 @@ rocm_dsl_artifacts! {
     "fwht_hadamard_b2048_f32" => "fwht_hadamard_f_f32",
     "fwht_hadamard_b2048_f16" => "fwht_hadamard_f_",
     "fwht_hadamard_b2048_bf16" => "fwht_hadamard_f_",
+    // Production Qwen4 / Zen7 fused hyper-connections, GDN decode mixer, QK-norm+RoPE, sparse MoE
+    "mul_sigmoid_f32" => "mul_sigmoid_f_f32",
+    "mul_sigmoid_f16" => "mul_sigmoid_f_",
+    "mul_sigmoid_bf16" => "mul_sigmoid_f_",
+    "hyper_mean_f32" => "hyper_mean_f_f32",
+    "hyper_mean_f16" => "hyper_mean_f_",
+    "hyper_mean_bf16" => "hyper_mean_f_",
+    "hyper_combine_f32" => "hyper_combine_f_f32",
+    "hyper_combine_f16" => "hyper_combine_f_",
+    "hyper_combine_bf16" => "hyper_combine_f_",
+    "hyper_combine_gated_f32" => "hyper_combine_gated_f_f32",
+    "hyper_combine_gated_f16" => "hyper_combine_gated_f_",
+    "hyper_combine_gated_bf16" => "hyper_combine_gated_f_",
+    "hyper_silu_div_f32" => "hyper_silu_div_f_f32",
+    "hyper_silu_div_f16" => "hyper_silu_div_f_",
+    "hyper_silu_div_bf16" => "hyper_silu_div_f_",
+    "hyper_split_silu_inj_f32" => "hyper_split_silu_inj_f_f32",
+    "hyper_split_silu_inj_f16" => "hyper_split_silu_inj_f_",
+    "hyper_split_silu_inj_bf16" => "hyper_split_silu_inj_f_",
+    "hyper_rms_norm_f32" => "hyper_rms_norm_f_f32",
+    "hyper_rms_norm_f16" => "hyper_rms_norm_f_",
+    "hyper_rms_norm_bf16" => "hyper_rms_norm_f_",
+    "moe_route_f32" => "moe_route_f32_dsl",
+    "moe_bin_count_prefix_u32" => "moe_bin_count_prefix",
+    "moe_bin_scatter_u32" => "moe_bin_scatter",
+    "moe_swiglu_merged_f32" => "moe_swiglu_merged_f_f32",
+    "moe_swiglu_merged_f16" => "moe_swiglu_merged_f_",
+    "moe_swiglu_merged_bf16" => "moe_swiglu_merged_f_",
+    "moe_weighted_combine_f32" => "moe_weighted_combine_f_f32",
+    "moe_weighted_combine_f16" => "moe_weighted_combine_f_",
+    "moe_weighted_combine_bf16" => "moe_weighted_combine_f_",
+    "qk_norm_partial_rope_f32" => "qk_norm_partial_rope_f_f32",
+    "qk_norm_partial_rope_f16" => "qk_norm_partial_rope_f_",
+    "qk_norm_partial_rope_bf16" => "qk_norm_partial_rope_f_",
+    "gdn_decode_mixer_128_f32" => "gdn_decode_mixer_128_f_f32",
+    "gdn_decode_mixer_128_f16" => "gdn_decode_mixer_128_f_",
+    "gdn_decode_mixer_128_bf16" => "gdn_decode_mixer_128_f_",
 }
 
 /// Compute exact dynamic shared memory bytes declared by cubecl's `// Shared array size: N, B bytes`
@@ -827,6 +864,520 @@ impl RocmDevice {
         dsl::note_dispatch(QkImpl::Dsl, artifact, n_blocks, block_size);
         Ok(out)
     }
+
+    fn alloc_dsl_u32(&self, elems: usize) -> Result<RocmStorage> {
+        Ok(RocmStorage {
+            slice: RocmStorageSlice::U32(self.alloc::<u32>(elems)?),
+            device: self.clone(),
+        })
+    }
+
+    /// Canonical DSL `mul_sigmoid`: `out[i] = a[i] * sigmoid(b[i])` (F32/F16/BF16).
+    pub fn mul_sigmoid_dsl(
+        &self,
+        dtype: DType,
+        a: (&RocmStorage, usize),
+        b: (&RocmStorage, usize),
+        total: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "mul_sigmoid_f32",
+            DType::F16 => "mul_sigmoid_f16",
+            DType::BF16 => "mul_sigmoid_bf16",
+            other => crate::bail!("rocm mul_sigmoid_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[total as u32])?;
+        let ap = rocm_storage_ptr(a.0, a.1, dtype)?;
+        let bp = rocm_storage_ptr(b.0, b.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[ap, bp, op, dp],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, total, 1);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_mean`: `(1/n_streams) * sum_s sigmoid(g[t,s,h]) * xn[t,s,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_mean_dsl(
+        &self,
+        dtype: DType,
+        xn: (&RocmStorage, usize),
+        g: (&RocmStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_mean_f32",
+            DType::F16 => "hyper_mean_f16",
+            DType::BF16 => "hyper_mean_bf16",
+            other => crate::bail!("rocm hyper_mean_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * hidden;
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let xnp = rocm_storage_ptr(xn.0, xn.1, dtype)?;
+        let gp = rocm_storage_ptr(g.0, g.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xnp, gp, op, dp],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_combine`: `x[t,s,h] + 2 * sigmoid(inj[t,s] / n_streams) * y[t,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        y: (&RocmStorage, usize),
+        inj: (&RocmStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_combine_f32",
+            DType::F16 => "hyper_combine_f16",
+            DType::BF16 => "hyper_combine_bf16",
+            other => crate::bail!("rocm hyper_combine_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * n_streams * hidden;
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let yp = rocm_storage_ptr(y.0, y.1, dtype)?;
+        let ip = rocm_storage_ptr(inj.0, inj.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xp, yp, ip, op, dp],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_combine_gated`: `x[t,s,h] + gate[t,s] * y[t,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_gated_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        y: (&RocmStorage, usize),
+        gate: (&RocmStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_combine_gated_f32",
+            DType::F16 => "hyper_combine_gated_f16",
+            DType::BF16 => "hyper_combine_gated_bf16",
+            other => crate::bail!("rocm hyper_combine_gated_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * n_streams * hidden;
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let yp = rocm_storage_ptr(y.0, y.1, dtype)?;
+        let gp = rocm_storage_ptr(gate.0, gate.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xp, yp, gp, op, dp],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_silu_div`: `silu(r * inv_n)`.
+    pub fn hyper_silu_div_dsl(
+        &self,
+        dtype: DType,
+        r: (&RocmStorage, usize),
+        total: usize,
+        inv_n: f32,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_silu_div_f32",
+            DType::F16 => "hyper_silu_div_f16",
+            DType::BF16 => "hyper_silu_div_bf16",
+            other => crate::bail!("rocm hyper_silu_div_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[inv_n])?;
+        let dims = self.dsl_const_u32_slice(&[total as u32])?;
+        let rp = rocm_storage_ptr(r.0, r.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        let cp = cfg.as_ptr();
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[rp, op, cp, dp],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, total, 1);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_split_silu_inj`: fused split + `silu(r/n)` + `2*sigmoid(inj/n)`.
+    pub fn hyper_split_silu_inj_dsl(
+        &self,
+        dtype: DType,
+        di: (&RocmStorage, usize),
+        num_tokens: usize,
+        rank: usize,
+        n_streams: usize,
+    ) -> Result<(RocmStorage, RocmStorage)> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_split_silu_inj_f32",
+            DType::F16 => "hyper_split_silu_inj_f16",
+            DType::BF16 => "hyper_split_silu_inj_bf16",
+            other => crate::bail!("rocm hyper_split_silu_inj_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * (rank + n_streams);
+        let r_act = self.alloc_dsl_float(num_tokens * rank, dtype)?;
+        let inj_gate = self.alloc_dsl_float(num_tokens * n_streams, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, rank as u32, n_streams as u32])?;
+        let dip = rocm_storage_ptr(di.0, di.1, dtype)?;
+        let rp = rocm_storage_ptr(&r_act, 0, dtype)?;
+        let gp = rocm_storage_ptr(&inj_gate, 0, dtype)?;
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[dip, rp, gp, dp],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, rank + n_streams, num_tokens);
+        Ok((r_act, inj_gate))
+    }
+
+    /// Canonical DSL `hyper_rms_norm`: per-stream RMSNorm with per-stream F32 weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_rms_norm_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        weight: (&RocmStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_rms_norm_f32",
+            DType::F16 => "hyper_rms_norm_f16",
+            DType::BF16 => "hyper_rms_norm_bf16",
+            other => crate::bail!("rocm hyper_rms_norm_dsl: unsupported dtype {other:?}"),
+        };
+        let rows = num_tokens * n_streams;
+        let out = self.alloc_dsl_float(rows * hidden, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[n_streams as u32, hidden as u32])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let wp = rocm_storage_ptr(weight.0, weight.1, DType::F32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        let cp = cfg.as_ptr();
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xp, wp, op, cp, dp],
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, hidden, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_route_f32`: fused softmax + top-k + optional renorm in 1 wavefront.
+    pub fn moe_route_dsl(
+        &self,
+        logits: (&RocmStorage, usize),
+        num_tokens: usize,
+        num_experts: usize,
+        topk: usize,
+        norm_topk: bool,
+    ) -> Result<(RocmStorage, RocmStorage)> {
+        let out_idx = self.alloc_dsl_u32(num_tokens * topk)?;
+        let out_sc = self.alloc_dsl_float(num_tokens * topk, DType::F32)?;
+        let dims = self.dsl_const_u32_slice(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
+        let art = kernel_hip("moe_route_f32")?;
+        let block_x = parse_launch_bounds_x(art.hip).unwrap_or(32);
+        let lp = rocm_storage_ptr(logits.0, logits.1, DType::F32)?;
+        let ip = rocm_storage_ptr(&out_idx, 0, DType::U32)?;
+        let sp = rocm_storage_ptr(&out_sc, 0, DType::F32)?;
+        let dp = dims.as_ptr();
+        unsafe {
+            self.dispatch_dsl_raw(
+                "moe_route_f32",
+                &[lp, ip, sp, dp],
+                (num_tokens as u32, 1, 1),
+                (block_x, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, "moe_route_f32", num_experts, num_tokens);
+        Ok((out_idx, out_sc))
+    }
+
+    /// Canonical DSL 2-pass O(t * topk) GPU CSR MoE expert binning (`n_experts <= 512`).
+    pub fn moe_bin_ids_dsl(
+        &self,
+        ids: (&RocmStorage, usize),
+        num_tokens: usize,
+        topk: usize,
+        num_experts: usize,
+    ) -> Result<(RocmStorage, RocmStorage, RocmStorage, RocmStorage)> {
+        let total = num_tokens * topk;
+        let counts = self.alloc_dsl_u32(num_experts)?;
+        let offsets = self.alloc_dsl_u32(num_experts + 1)?;
+        let cursor = self.alloc_dsl_u32(num_experts)?;
+        let rowids = self.alloc_dsl_u32((total * 2).max(2))?;
+        let dims1 = self.dsl_const_u32_slice(&[total as u32, num_experts as u32])?;
+        let dims2 = self.dsl_const_u32_slice(&[total as u32, topk as u32, num_experts as u32])?;
+        let ip = rocm_storage_ptr(ids.0, ids.1, DType::U32)?;
+        let cp = rocm_storage_ptr(&counts, 0, DType::U32)?;
+        let op = rocm_storage_ptr(&offsets, 0, DType::U32)?;
+        let curp = rocm_storage_ptr(&cursor, 0, DType::U32)?;
+        let rp = rocm_storage_ptr(&rowids, 0, DType::U32)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                "moe_bin_count_prefix_u32",
+                &[ip, cp, op, curp, dims1.as_ptr()],
+                (1, 1, 1),
+                (256, 1, 1),
+            )?;
+            self.dispatch_dsl_raw(
+                "moe_bin_scatter_u32",
+                &[ip, curp, rp, dims2.as_ptr()],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, "moe_bin_count_prefix_u32", num_experts, total);
+        dsl::note_dispatch(QkImpl::Dsl, "moe_bin_scatter_u32", num_experts, total);
+        Ok((counts, offsets, cursor, rowids))
+    }
+
+    /// Canonical DSL `moe_swiglu_merged`: `silu(gate_up[r, i]) * gate_up[r, inter + i]`.
+    pub fn moe_swiglu_merged_dsl(
+        &self,
+        dtype: DType,
+        gate_up: (&RocmStorage, usize),
+        rows: usize,
+        inter: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_swiglu_merged_f32",
+            DType::F16 => "moe_swiglu_merged_f16",
+            DType::BF16 => "moe_swiglu_merged_bf16",
+            other => crate::bail!("rocm moe_swiglu_merged_dsl: unsupported dtype {other:?}"),
+        };
+        let total = rows * inter;
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[rows as u32, inter as u32])?;
+        let gp = rocm_storage_ptr(gate_up.0, gate_up.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[gp, op, dims.as_ptr()],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, inter, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_weighted_combine`: weighted top-k sum + optional shared-expert residual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_weighted_combine_dsl(
+        &self,
+        dtype: DType,
+        experts: (&RocmStorage, usize),
+        scores: (&RocmStorage, usize),
+        shared: Option<(&RocmStorage, usize)>,
+        num_tokens: usize,
+        topk: usize,
+        hidden: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_weighted_combine_f32",
+            DType::F16 => "moe_weighted_combine_f16",
+            DType::BF16 => "moe_weighted_combine_bf16",
+            other => crate::bail!("rocm moe_weighted_combine_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * hidden;
+        let out = self.alloc_dsl_float(total, dtype)?;
+        let has_shared = u32::from(shared.is_some());
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
+        let ep = rocm_storage_ptr(experts.0, experts.1, dtype)?;
+        let scp = rocm_storage_ptr(scores.0, scores.1, DType::F32)?;
+        let shp = match shared {
+            Some((s, o)) => rocm_storage_ptr(s, o, dtype)?,
+            None => ep,
+        };
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[ep, scp, shp, op, dims.as_ptr()],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `qk_norm_partial_rope`: fused per-head RMSNorm + partial NeoX RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_partial_rope_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        weight: (&RocmStorage, usize),
+        cos_in: (&RocmStorage, usize),
+        sin_in: (&RocmStorage, usize),
+        batch: usize,
+        n_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        half_rot: usize,
+        eps: f32,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "qk_norm_partial_rope_f32",
+            DType::F16 => "qk_norm_partial_rope_f16",
+            DType::BF16 => "qk_norm_partial_rope_bf16",
+            other => crate::bail!("rocm qk_norm_partial_rope_dsl: unsupported dtype {other:?}"),
+        };
+        let rows = batch * n_heads * seq_len;
+        let out = self.alloc_dsl_float(rows * head_dim, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[
+            n_heads as u32,
+            seq_len as u32,
+            head_dim as u32,
+            half_rot as u32,
+        ])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let wp = rocm_storage_ptr(weight.0, weight.1, DType::F32)?;
+        let cosp = rocm_storage_ptr(cos_in.0, cos_in.1, DType::F32)?;
+        let sinp = rocm_storage_ptr(sin_in.0, sin_in.1, DType::F32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xp, wp, cosp, sinp, op, cfg.as_ptr(), dims.as_ptr()],
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, head_dim, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `gdn_decode_mixer_128`: fused L2-norm + gating + 128x128 recurrence + Gated RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_mixer_128_dsl(
+        &self,
+        out_dtype: DType,
+        mixed_qkv: (&RocmStorage, usize),
+        a_in: (&RocmStorage, usize),
+        b_in: (&RocmStorage, usize),
+        z_in: (&RocmStorage, usize),
+        neg_exp_a: (&RocmStorage, usize),
+        dt_bias: (&RocmStorage, usize),
+        norm_w: (&RocmStorage, usize),
+        state: (&mut RocmStorage, usize),
+        num_k_heads: usize,
+        num_v_heads: usize,
+        eps: f32,
+        use_sigmoid: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match out_dtype {
+            DType::F32 => "gdn_decode_mixer_128_f32",
+            DType::F16 => "gdn_decode_mixer_128_f16",
+            DType::BF16 => "gdn_decode_mixer_128_bf16",
+            other => crate::bail!("rocm gdn_decode_mixer_128_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_v_heads * 128, out_dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[num_k_heads as u32, u32::from(use_sigmoid)])?;
+        let qkvp = rocm_storage_ptr(mixed_qkv.0, mixed_qkv.1, DType::F32)?;
+        let ap = rocm_storage_ptr(a_in.0, a_in.1, DType::F32)?;
+        let bp = rocm_storage_ptr(b_in.0, b_in.1, DType::F32)?;
+        let zp = rocm_storage_ptr(z_in.0, z_in.1, DType::F32)?;
+        let neap = rocm_storage_ptr(neg_exp_a.0, neg_exp_a.1, DType::F32)?;
+        let dtp = rocm_storage_ptr(dt_bias.0, dt_bias.1, DType::F32)?;
+        let nwp = rocm_storage_ptr(norm_w.0, norm_w.1, DType::F32)?;
+        let stp = rocm_storage_ptr(state.0, state.1, DType::F32)?;
+        let op = rocm_storage_ptr(&out, 0, out_dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[
+                    qkvp,
+                    ap,
+                    bp,
+                    zp,
+                    neap,
+                    dtp,
+                    nwp,
+                    stp,
+                    op,
+                    cfg.as_ptr(),
+                    dims.as_ptr(),
+                ],
+                (num_v_heads as u32, 1, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, num_v_heads, 128);
+        Ok(out)
+    }
+}
+
+fn parse_launch_bounds_x(hip: &str) -> Option<u32> {
+    let idx = hip.find("__launch_bounds__(")?;
+    let rest = &hip[idx + "__launch_bounds__(".len()..];
+    let end = rest.find(')')?;
+    rest[..end].trim().split(',').next()?.trim().parse().ok()
 }
 
 fn rocm_storage_ptr(s: &RocmStorage, elem_offset: usize, dtype: DType) -> Result<*mut c_void> {

@@ -971,22 +971,36 @@ impl QMetalStorage {
             let offsets = device.new_buffer(e_cnt + 1, DType::U32, "moe_bin_offsets")?;
             let cursor = device.new_buffer(e_cnt.max(1), DType::U32, "moe_bin_cursor")?;
             let rowids = device.new_buffer((t * topk * 2).max(2), DType::U32, "moe_bin_rowids")?;
+            if crate::zen6::zen6_dsl_enabled() && e_cnt > 0 && e_cnt <= 512 {
+                device.moe_bin_ids_dsl(
+                    (ids_buf, 0),
+                    (&counts, 0),
+                    (&offsets, 0),
+                    (&cursor, 0),
+                    (&rowids, 0),
+                    t,
+                    topk,
+                    e_cnt,
+                )?;
+            } else {
+                let encoder = device.command_encoder()?;
+                hanzo_metal_kernels::call_moe_bin_ids(
+                    device.device(),
+                    &encoder,
+                    device.kernels(),
+                    e_cnt,
+                    t,
+                    topk,
+                    ids_buf,
+                    0,
+                    &counts,
+                    &offsets,
+                    &cursor,
+                    &rowids,
+                )
+                .map_err(crate::MetalError::from)?;
+            }
             let encoder = device.command_encoder()?;
-            hanzo_metal_kernels::call_moe_bin_ids(
-                device.device(),
-                &encoder,
-                device.kernels(),
-                e_cnt,
-                t,
-                topk,
-                ids_buf,
-                0,
-                &counts,
-                &offsets,
-                &cursor,
-                &rowids,
-            )
-            .map_err(crate::MetalError::from)?;
             hanzo_metal_kernels::call_mul_mm_id(
                 device.device(),
                 &encoder,

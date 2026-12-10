@@ -136,6 +136,43 @@ cuda_dsl_artifacts! {
     "fwht_hadamard_b2048_f32" => "fwht_hadamard_f_f32",
     "fwht_hadamard_b2048_f16" => "fwht_hadamard_f_",
     "fwht_hadamard_b2048_bf16" => "fwht_hadamard_f_",
+    // Production Qwen4 / Zen7 fused hyper-connections, GDN decode mixer, QK-norm+RoPE, sparse MoE
+    "mul_sigmoid_f32" => "mul_sigmoid_f_f32",
+    "mul_sigmoid_f16" => "mul_sigmoid_f_",
+    "mul_sigmoid_bf16" => "mul_sigmoid_f_",
+    "hyper_mean_f32" => "hyper_mean_f_f32",
+    "hyper_mean_f16" => "hyper_mean_f_",
+    "hyper_mean_bf16" => "hyper_mean_f_",
+    "hyper_combine_f32" => "hyper_combine_f_f32",
+    "hyper_combine_f16" => "hyper_combine_f_",
+    "hyper_combine_bf16" => "hyper_combine_f_",
+    "hyper_combine_gated_f32" => "hyper_combine_gated_f_f32",
+    "hyper_combine_gated_f16" => "hyper_combine_gated_f_",
+    "hyper_combine_gated_bf16" => "hyper_combine_gated_f_",
+    "hyper_silu_div_f32" => "hyper_silu_div_f_f32",
+    "hyper_silu_div_f16" => "hyper_silu_div_f_",
+    "hyper_silu_div_bf16" => "hyper_silu_div_f_",
+    "hyper_split_silu_inj_f32" => "hyper_split_silu_inj_f_f32",
+    "hyper_split_silu_inj_f16" => "hyper_split_silu_inj_f_",
+    "hyper_split_silu_inj_bf16" => "hyper_split_silu_inj_f_",
+    "hyper_rms_norm_f32" => "hyper_rms_norm_f_f32",
+    "hyper_rms_norm_f16" => "hyper_rms_norm_f_",
+    "hyper_rms_norm_bf16" => "hyper_rms_norm_f_",
+    "moe_route_f32" => "moe_route_f32_dsl",
+    "moe_bin_count_prefix_u32" => "moe_bin_count_prefix",
+    "moe_bin_scatter_u32" => "moe_bin_scatter",
+    "moe_swiglu_merged_f32" => "moe_swiglu_merged_f_f32",
+    "moe_swiglu_merged_f16" => "moe_swiglu_merged_f_",
+    "moe_swiglu_merged_bf16" => "moe_swiglu_merged_f_",
+    "moe_weighted_combine_f32" => "moe_weighted_combine_f_f32",
+    "moe_weighted_combine_f16" => "moe_weighted_combine_f_",
+    "moe_weighted_combine_bf16" => "moe_weighted_combine_f_",
+    "qk_norm_partial_rope_f32" => "qk_norm_partial_rope_f_f32",
+    "qk_norm_partial_rope_f16" => "qk_norm_partial_rope_f_",
+    "qk_norm_partial_rope_bf16" => "qk_norm_partial_rope_f_",
+    "gdn_decode_mixer_128_f32" => "gdn_decode_mixer_128_f_f32",
+    "gdn_decode_mixer_128_f16" => "gdn_decode_mixer_128_f_",
+    "gdn_decode_mixer_128_bf16" => "gdn_decode_mixer_128_f_",
 }
 
 /// Trailing `const __grid_constant__ info_st info` parameter emitted by cubecl-cpp CUDA kernels
@@ -1009,6 +1046,549 @@ impl CudaDevice {
             n_blocks,
             block_size,
         );
+        Ok(out)
+    }
+
+    fn alloc_dsl_u32(&self, elems: usize) -> Result<CudaStorage> {
+        Ok(CudaStorage {
+            slice: CudaStorageSlice::U32(unsafe { self.alloc::<u32>(elems)? }),
+            device: self.clone(),
+        })
+    }
+
+    /// Canonical DSL `mul_sigmoid`: `out[i] = a[i] * sigmoid(b[i])` (F32/F16/BF16).
+    pub fn mul_sigmoid_dsl(
+        &self,
+        dtype: DType,
+        a: (&CudaStorage, usize),
+        b: (&CudaStorage, usize),
+        total: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "mul_sigmoid_f32",
+            DType::F16 => "mul_sigmoid_f16",
+            DType::BF16 => "mul_sigmoid_bf16",
+            other => crate::bail!("cuda mul_sigmoid_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[total as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (ap, _ga) = cuda_storage_ptr(a.0, a.1, dtype, &stream)?;
+            let (bp, _gb) = cuda_storage_ptr(b.0, b.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    artifact,
+                    &[ap, bp, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, total, 1);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_mean`: `(1/n_streams) * sum_s sigmoid(g[t,s,h]) * xn[t,s,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_mean_dsl(
+        &self,
+        dtype: DType,
+        xn: (&CudaStorage, usize),
+        g: (&CudaStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_mean_f32",
+            DType::F16 => "hyper_mean_f16",
+            DType::BF16 => "hyper_mean_bf16",
+            other => crate::bail!("cuda hyper_mean_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * hidden;
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (xnp, _gx) = cuda_storage_ptr(xn.0, xn.1, dtype, &stream)?;
+            let (gp, _gg) = cuda_storage_ptr(g.0, g.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    artifact,
+                    &[xnp, gp, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_combine`: `x[t,s,h] + 2 * sigmoid(inj[t,s] / n_streams) * y[t,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        y: (&CudaStorage, usize),
+        inj: (&CudaStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_combine_f32",
+            DType::F16 => "hyper_combine_f16",
+            DType::BF16 => "hyper_combine_bf16",
+            other => crate::bail!("cuda hyper_combine_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * n_streams * hidden;
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (yp, _gy) = cuda_storage_ptr(y.0, y.1, dtype, &stream)?;
+            let (ip, _gi) = cuda_storage_ptr(inj.0, inj.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<10>(
+                    artifact,
+                    &[xp, yp, ip, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_combine_gated`: `x[t,s,h] + gate[t,s] * y[t,h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_combine_gated_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        y: (&CudaStorage, usize),
+        gate: (&CudaStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_combine_gated_f32",
+            DType::F16 => "hyper_combine_gated_f16",
+            DType::BF16 => "hyper_combine_gated_bf16",
+            other => crate::bail!("cuda hyper_combine_gated_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * n_streams * hidden;
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (yp, _gy) = cuda_storage_ptr(y.0, y.1, dtype, &stream)?;
+            let (gp, _gg) = cuda_storage_ptr(gate.0, gate.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<10>(
+                    artifact,
+                    &[xp, yp, gp, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_silu_div`: `silu(r * inv_n)`.
+    pub fn hyper_silu_div_dsl(
+        &self,
+        dtype: DType,
+        r: (&CudaStorage, usize),
+        total: usize,
+        inv_n: f32,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_silu_div_f32",
+            DType::F16 => "hyper_silu_div_f16",
+            DType::BF16 => "hyper_silu_div_bf16",
+            other => crate::bail!("cuda hyper_silu_div_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[inv_n])?;
+        let dims = self.dsl_const_u32_slice(&[total as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (rp, _gr) = cuda_storage_ptr(r.0, r.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (cp, _gc) = cfg.device_ptr(&stream);
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    artifact,
+                    &[rp, op, cp, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, total, 1);
+        Ok(out)
+    }
+
+    /// Canonical DSL `hyper_split_silu_inj`: fused split + `silu(r/n)` + `2*sigmoid(inj/n)`.
+    pub fn hyper_split_silu_inj_dsl(
+        &self,
+        dtype: DType,
+        di: (&CudaStorage, usize),
+        num_tokens: usize,
+        rank: usize,
+        n_streams: usize,
+    ) -> Result<(CudaStorage, CudaStorage)> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_split_silu_inj_f32",
+            DType::F16 => "hyper_split_silu_inj_f16",
+            DType::BF16 => "hyper_split_silu_inj_bf16",
+            other => crate::bail!("cuda hyper_split_silu_inj_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * (rank + n_streams);
+        let mut r_act = self.alloc_dsl_float(num_tokens * rank, dtype)?;
+        let mut inj_gate = self.alloc_dsl_float(num_tokens * n_streams, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, rank as u32, n_streams as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (dip, _gdi) = cuda_storage_ptr(di.0, di.1, dtype, &stream)?;
+            let (rp, _gr) = cuda_storage_ptr_mut(&mut r_act, 0, dtype, &stream)?;
+            let (gp, _gg) = cuda_storage_ptr_mut(&mut inj_gate, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    artifact,
+                    &[dip, rp, gp, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, rank + n_streams, num_tokens);
+        Ok((r_act, inj_gate))
+    }
+
+    /// Canonical DSL `hyper_rms_norm`: per-stream RMSNorm with per-stream F32 weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hyper_rms_norm_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        weight: (&CudaStorage, usize),
+        num_tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "hyper_rms_norm_f32",
+            DType::F16 => "hyper_rms_norm_f16",
+            DType::BF16 => "hyper_rms_norm_bf16",
+            other => crate::bail!("cuda hyper_rms_norm_dsl: unsupported dtype {other:?}"),
+        };
+        let rows = num_tokens * n_streams;
+        let mut out = self.alloc_dsl_float(rows * hidden, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[n_streams as u32, hidden as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (wp, _gw) = cuda_storage_ptr(weight.0, weight.1, DType::F32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (cp, _gc) = cfg.device_ptr(&stream);
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<10>(
+                    artifact,
+                    &[xp, wp, op, cp, dp],
+                    (rows as u32, 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_route_f32`: fused softmax + top-k + optional renorm in 1 warp.
+    pub fn moe_route_dsl(
+        &self,
+        logits: (&CudaStorage, usize),
+        num_tokens: usize,
+        num_experts: usize,
+        topk: usize,
+        norm_topk: bool,
+    ) -> Result<(CudaStorage, CudaStorage)> {
+        let mut out_idx = self.alloc_dsl_u32(num_tokens * topk)?;
+        let mut out_sc = self.alloc_dsl_float(num_tokens * topk, DType::F32)?;
+        let dims = self.dsl_const_u32_slice(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
+        let stream = self.cuda_stream();
+        {
+            let (lp, _gl) = cuda_storage_ptr(logits.0, logits.1, DType::F32, &stream)?;
+            let (ip, _gi) = cuda_storage_ptr_mut(&mut out_idx, 0, DType::U32, &stream)?;
+            let (sp, _gs) = cuda_storage_ptr_mut(&mut out_sc, 0, DType::F32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    "moe_route_f32",
+                    &[lp, ip, sp, dp],
+                    (num_tokens as u32, 1, 1),
+                    (32, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "moe_route_f32", num_experts, num_tokens);
+        Ok((out_idx, out_sc))
+    }
+
+    /// Canonical DSL 2-pass O(t * topk) GPU CSR MoE expert binning (`n_experts <= 512`).
+    pub fn moe_bin_ids_dsl(
+        &self,
+        ids: (&CudaStorage, usize),
+        num_tokens: usize,
+        topk: usize,
+        num_experts: usize,
+    ) -> Result<(CudaStorage, CudaStorage, CudaStorage, CudaStorage)> {
+        let total = num_tokens * topk;
+        let mut counts = self.alloc_dsl_u32(num_experts)?;
+        let mut offsets = self.alloc_dsl_u32(num_experts + 1)?;
+        let mut cursor = self.alloc_dsl_u32(num_experts)?;
+        let mut rowids = self.alloc_dsl_u32((total * 2).max(2))?;
+        let dims1 = self.dsl_const_u32_slice(&[total as u32, num_experts as u32])?;
+        let dims2 = self.dsl_const_u32_slice(&[total as u32, topk as u32, num_experts as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (ip, _gi) = cuda_storage_ptr(ids.0, ids.1, DType::U32, &stream)?;
+            let (cp, _gc) = cuda_storage_ptr_mut(&mut counts, 0, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut offsets, 0, DType::U32, &stream)?;
+            let (curp, _gcur) = cuda_storage_ptr_mut(&mut cursor, 0, DType::U32, &stream)?;
+            let (rp, _gr) = cuda_storage_ptr_mut(&mut rowids, 0, DType::U32, &stream)?;
+            let (d1p, _gd1) = dims1.device_ptr(&stream);
+            let (d2p, _gd2) = dims2.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<10>(
+                    "moe_bin_count_prefix_u32",
+                    &[ip, cp, op, curp, d1p],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                )?;
+                self.dispatch_dsl_raw::<8>(
+                    "moe_bin_scatter_u32",
+                    &[ip, curp, rp, d2p],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "moe_bin_count_prefix_u32", num_experts, total);
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "moe_bin_scatter_u32", num_experts, total);
+        Ok((counts, offsets, cursor, rowids))
+    }
+
+    /// Canonical DSL `moe_swiglu_merged`: `silu(gate_up[r, i]) * gate_up[r, inter + i]`.
+    pub fn moe_swiglu_merged_dsl(
+        &self,
+        dtype: DType,
+        gate_up: (&CudaStorage, usize),
+        rows: usize,
+        inter: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_swiglu_merged_f32",
+            DType::F16 => "moe_swiglu_merged_f16",
+            DType::BF16 => "moe_swiglu_merged_bf16",
+            other => crate::bail!("cuda moe_swiglu_merged_dsl: unsupported dtype {other:?}"),
+        };
+        let total = rows * inter;
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[rows as u32, inter as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (gp, _gg) = cuda_storage_ptr(gate_up.0, gate_up.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<6>(
+                    artifact,
+                    &[gp, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, inter, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_weighted_combine`: weighted top-k sum + optional shared-expert residual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_weighted_combine_dsl(
+        &self,
+        dtype: DType,
+        experts: (&CudaStorage, usize),
+        scores: (&CudaStorage, usize),
+        shared: Option<(&CudaStorage, usize)>,
+        num_tokens: usize,
+        topk: usize,
+        hidden: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_weighted_combine_f32",
+            DType::F16 => "moe_weighted_combine_f16",
+            DType::BF16 => "moe_weighted_combine_bf16",
+            other => crate::bail!("cuda moe_weighted_combine_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_tokens * hidden;
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let has_shared = u32::from(shared.is_some());
+        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
+        let stream = self.cuda_stream();
+        {
+            let (ep, _ge) = cuda_storage_ptr(experts.0, experts.1, dtype, &stream)?;
+            let (scp, _gsc) = cuda_storage_ptr(scores.0, scores.1, DType::F32, &stream)?;
+            let (shp, _gsh) = match shared {
+                Some((s, o)) => {
+                    let (p, g) = cuda_storage_ptr(s, o, dtype, &stream)?;
+                    (p, Some(g))
+                }
+                None => (ep, None),
+            };
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<10>(
+                    artifact,
+                    &[ep, scp, shp, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `qk_norm_partial_rope`: fused per-head RMSNorm + partial NeoX RoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_partial_rope_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        weight: (&CudaStorage, usize),
+        cos_in: (&CudaStorage, usize),
+        sin_in: (&CudaStorage, usize),
+        batch: usize,
+        n_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        half_rot: usize,
+        eps: f32,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "qk_norm_partial_rope_f32",
+            DType::F16 => "qk_norm_partial_rope_f16",
+            DType::BF16 => "qk_norm_partial_rope_bf16",
+            other => crate::bail!("cuda qk_norm_partial_rope_dsl: unsupported dtype {other:?}"),
+        };
+        let rows = batch * n_heads * seq_len;
+        let mut out = self.alloc_dsl_float(rows * head_dim, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[
+            n_heads as u32,
+            seq_len as u32,
+            head_dim as u32,
+            half_rot as u32,
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (wp, _gw) = cuda_storage_ptr(weight.0, weight.1, DType::F32, &stream)?;
+            let (cosp, _gcos) = cuda_storage_ptr(cos_in.0, cos_in.1, DType::F32, &stream)?;
+            let (sinp, _gsin) = cuda_storage_ptr(sin_in.0, sin_in.1, DType::F32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (cp, _gc) = cfg.device_ptr(&stream);
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<14>(
+                    artifact,
+                    &[xp, wp, cosp, sinp, op, cp, dp],
+                    (rows as u32, 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, head_dim, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `gdn_decode_mixer_128`: fused L2-norm + gating + 128x128 recurrence + Gated RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_decode_mixer_128_dsl(
+        &self,
+        out_dtype: DType,
+        mixed_qkv: (&CudaStorage, usize),
+        a_in: (&CudaStorage, usize),
+        b_in: (&CudaStorage, usize),
+        z_in: (&CudaStorage, usize),
+        neg_exp_a: (&CudaStorage, usize),
+        dt_bias: (&CudaStorage, usize),
+        norm_w: (&CudaStorage, usize),
+        state: (&mut CudaStorage, usize),
+        num_k_heads: usize,
+        num_v_heads: usize,
+        eps: f32,
+        use_sigmoid: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match out_dtype {
+            DType::F32 => "gdn_decode_mixer_128_f32",
+            DType::F16 => "gdn_decode_mixer_128_f16",
+            DType::BF16 => "gdn_decode_mixer_128_bf16",
+            other => crate::bail!("cuda gdn_decode_mixer_128_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_v_heads * 128, out_dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[num_k_heads as u32, u32::from(use_sigmoid)])?;
+        let stream = self.cuda_stream();
+        {
+            let (qkvp, _gqkv) = cuda_storage_ptr(mixed_qkv.0, mixed_qkv.1, DType::F32, &stream)?;
+            let (ap, _ga) = cuda_storage_ptr(a_in.0, a_in.1, DType::F32, &stream)?;
+            let (bp, _gb) = cuda_storage_ptr(b_in.0, b_in.1, DType::F32, &stream)?;
+            let (zp, _gz) = cuda_storage_ptr(z_in.0, z_in.1, DType::F32, &stream)?;
+            let (neap, _gnea) = cuda_storage_ptr(neg_exp_a.0, neg_exp_a.1, DType::F32, &stream)?;
+            let (dtp, _gdt) = cuda_storage_ptr(dt_bias.0, dt_bias.1, DType::F32, &stream)?;
+            let (nwp, _gnw) = cuda_storage_ptr(norm_w.0, norm_w.1, DType::F32, &stream)?;
+            let (stp, _gst) = cuda_storage_ptr_mut(state.0, state.1, DType::F32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, out_dtype, &stream)?;
+            let (cp, _gc) = cfg.device_ptr(&stream);
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<22>(
+                    artifact,
+                    &[qkvp, ap, bp, zp, neap, dtp, nwp, stp, op, cp, dp],
+                    (num_v_heads as u32, 1, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, num_v_heads, 128);
         Ok(out)
     }
 }

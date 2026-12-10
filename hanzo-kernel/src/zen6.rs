@@ -170,6 +170,7 @@ pub fn moe_route_f32_dsl(
     let row_base = t * num_experts;
     let out_base = t * topk;
 
+    let stride = CUBE_DIM as usize;
     let mut probs = SharedMemory::<f32>::new(512usize);
 
     // Pass 1: row max
@@ -180,7 +181,7 @@ pub fn moe_route_f32_dsl(
         if v > local_max {
             local_max = v;
         }
-        e += 32usize;
+        e += stride;
     }
     let row_max = plane_max(local_max);
 
@@ -191,7 +192,7 @@ pub fn moe_route_f32_dsl(
         let p = (logits[row_base + e] - row_max).exp();
         probs[e] = p;
         local_sum += p;
-        e += 32usize;
+        e += stride;
     }
     let inv_sum = f32::new(1.0f32) / plane_sum(local_sum);
 
@@ -199,7 +200,7 @@ pub fn moe_route_f32_dsl(
     e = lane;
     while e < num_experts {
         probs[e] = probs[e] * inv_sum;
-        e += 32usize;
+        e += stride;
     }
     sync_cube();
 
@@ -216,7 +217,7 @@ pub fn moe_route_f32_dsl(
                 best_val = p;
                 best_idx = eu;
             }
-            e += 32usize;
+            e += stride;
         }
         let win_val = plane_max(best_val);
         let mut cand_idx = u32::new(0x7fff_ffffi64);
@@ -360,6 +361,11 @@ pub fn gdn_decode_mixer_128<F: Float>(
     let mut k_buf = SharedMemory::<f32>::new(128usize);
     let mut sg_q = SharedMemory::<f32>::new(4usize);
     let mut sg_k = SharedMemory::<f32>::new(4usize);
+    if tid < 4usize {
+        sg_q[tid] = 0.0f32;
+        sg_k[tid] = 0.0f32;
+    }
+    sync_cube();
 
     let q_sq = plane_sum(q_raw * q_raw);
     let k_sq = plane_sum(k_raw * k_raw);
@@ -402,6 +408,10 @@ pub fn gdn_decode_mixer_128<F: Float>(
         y_val += sj * q_buf[j];
     }
 
+    if tid < 4usize {
+        sg_q[tid] = 0.0f32;
+    }
+    sync_cube();
     let y_sq = plane_sum(y_val * y_val);
     if UNIT_POS % PLANE_DIM == 0 {
         sg_q[(UNIT_POS / PLANE_DIM) as usize] = y_sq;
@@ -587,11 +597,12 @@ pub fn moe_route_run<R: Runtime>(
         topk as u32,
         u32::from(norm_topk),
     ]));
+    let plane = client.properties().hardware.plane_size_max.clamp(32, 64);
     unsafe {
         moe_route_f32_dsl::launch_unchecked::<R>(
             client,
             Grid::Static(num_tokens as u32, 1, 1),
-            Block::new_1d(32),
+            Block::new_1d(plane),
             ArrayArg::from_raw_parts(lh, logits.len()),
             ArrayArg::from_raw_parts(ih.clone(), num_tokens * topk),
             ArrayArg::from_raw_parts(sh.clone(), num_tokens * topk),
@@ -698,4 +709,401 @@ pub fn gdn_decode_mixer_128_run<Out: Float + CubeElement, R: Runtime>(
         );
     }
     Out::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}
+
+// ===========================================================================
+// P0 Qwen4 / Zen7 Fused Hyper-Connections & Canonical GPU-Binned Sparse MoE
+// ===========================================================================
+
+/// Fused Hyper-Connections merged `down_inject` split + activation in ONE dispatch:
+/// Given `di: [num_tokens, rank + n_streams]` (`F`):
+/// - `r_act[t, r] = silu(di[t, r] / n_streams)` (`r in 0..rank`),
+/// - `inj_gate[t, s] = 2 * sigmoid(di[t, rank + s] / n_streams)` (`s in 0..n_streams`).
+/// Eliminates two `.narrow().contiguous()` copies + separate SiLU/sigmoid passes.
+/// `dims = [num_tokens, rank, n_streams]`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn hyper_split_silu_inj<F: Float>(
+    di: &Array<F>,
+    r_act: &mut Array<F>,
+    inj_gate: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let num_tokens = dims[0] as usize;
+    let rank = dims[1] as usize;
+    let n_streams = dims[2] as usize;
+    let width = rank + n_streams;
+    let total = num_tokens * width;
+    let idx = ABSOLUTE_POS;
+    if idx < total {
+        let t = idx / width;
+        let c = idx % width;
+        let inv_n = 1.0f32 / f32::cast_from(n_streams as u32);
+        let v = f32::cast_from(di[idx]) * inv_n;
+        let sig = 1.0f32 / (1.0f32 + (-v).exp());
+        if c < rank {
+            r_act[t * rank + c] = F::cast_from(v * sig);
+        } else {
+            let s = c - rank;
+            inj_gate[t * n_streams + s] = F::cast_from(2.0f32 * sig);
+        }
+    }
+}
+
+/// Fused Hyper-Connections pre-gated residual combine:
+/// `out[t, s, h] = x[t, s, h] + gate[t, s] * y[t, h]` in F32, rounded once to `F`.
+/// Paired with [`hyper_split_silu_inj`]. `dims = [num_tokens, n_streams, hidden]`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn hyper_combine_gated<F: Float>(
+    x: &Array<F>,
+    y: &Array<F>,
+    gate: &Array<F>,
+    out: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let num_tokens = dims[0] as usize;
+    let n_streams = dims[1] as usize;
+    let hidden = dims[2] as usize;
+    let total = num_tokens * n_streams * hidden;
+    let idx = ABSOLUTE_POS;
+    if idx < total {
+        let h = idx % hidden;
+        let ts = idx / hidden;
+        let t = ts / n_streams;
+        let gv = f32::cast_from(gate[ts]);
+        let yv = f32::cast_from(y[t * hidden + h]);
+        out[idx] = F::cast_from(gv * yv + f32::cast_from(x[idx]));
+    }
+}
+
+/// Canonical DSL Pass 1 of O(t * topk) GPU CSR MoE expert binning (`n_experts <= 512`):
+/// counts routed expert IDs in shared-memory atomics (100% `sync_cube()`-coherent across Metal,
+/// CUDA, ROCm, and Vulkan) and writes `(counts_out, offsets, cursor)` for [`moe_bin_scatter`].
+/// Grid: `(1, 1, 1)`, Block: `(256, 1, 1)`. `dims = [total_slots, n_experts]`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn moe_bin_count_prefix(
+    ids: &Array<u32>,
+    counts_out: &mut Array<u32>,
+    offsets: &mut Array<u32>,
+    cursor: &mut Array<u32>,
+    dims: &Array<u32>,
+) {
+    let total = dims[0] as usize;
+    let n_experts = dims[1] as usize;
+    let tid = UNIT_POS as usize;
+    let step = CUBE_DIM as usize;
+
+    let smem = SharedMemory::<Atomic<u32>>::new(512usize);
+    let mut e = tid;
+    while e < n_experts {
+        smem[e].store(0u32);
+        e += step;
+    }
+    sync_cube();
+
+    let mut idx = tid;
+    while idx < total {
+        let id = ids[idx] as usize;
+        if id < n_experts {
+            smem[id].fetch_add(1u32);
+        }
+        idx += step;
+    }
+    sync_cube();
+
+    if tid == 0usize {
+        let mut acc = 0u32;
+        for ex in 0..n_experts {
+            let c = smem[ex].load();
+            counts_out[ex] = c;
+            offsets[ex] = acc;
+            cursor[ex] = acc;
+            acc += c;
+        }
+        offsets[n_experts] = acc;
+    }
+}
+
+/// Canonical DSL Pass 2 of O(t * topk) GPU CSR MoE expert binning:
+/// scatters each `(slot = idx % topk, token = idx / topk)` pair into `rowids[2*pos..2*pos+2]`
+/// (interleaved `uint2(slot, token)` ABI-compatible with Metal `kernel_mul_mm_id` and grouped
+/// CUDA/ROCm/Vulkan MoE GEMMs). `dims = [total_slots, topk, n_experts]`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn moe_bin_scatter(
+    ids: &Array<u32>,
+    cursor: &mut Array<Atomic<u32>>,
+    rowids: &mut Array<u32>,
+    dims: &Array<u32>,
+) {
+    let total = dims[0] as usize;
+    let topk = dims[1] as usize;
+    let n_experts = dims[2] as usize;
+    let idx = ABSOLUTE_POS;
+    if idx < total {
+        let id = ids[idx] as usize;
+        if id < n_experts {
+            let pos = cursor[id].fetch_add(1u32) as usize;
+            let token = (idx / topk) as u32;
+            let slot = (idx % topk) as u32;
+            rowids[2usize * pos] = slot;
+            rowids[2usize * pos + 1usize] = token;
+        }
+    }
+}
+
+/// Fused MoE SwiGLU over merged `[rows, 2 * inter]` gate-up output:
+/// `out[r, i] = silu(gate_up[r, i]) * gate_up[r, inter + i]` in F32, rounded once to `F`.
+/// Eliminates two `.narrow().contiguous()` copies + separate `silu` and `mul` kernels.
+/// `dims = [rows, inter]`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn moe_swiglu_merged<F: Float>(
+    gate_up: &Array<F>,
+    out: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let rows = dims[0] as usize;
+    let inter = dims[1] as usize;
+    let total = rows * inter;
+    let idx = ABSOLUTE_POS;
+    if idx < total {
+        let r = idx / inter;
+        let i = idx % inter;
+        let base = r * (2usize * inter);
+        let gv = f32::cast_from(gate_up[base + i]);
+        let uv = f32::cast_from(gate_up[base + inter + i]);
+        let sig = 1.0f32 / (1.0f32 + (-gv).exp());
+        out[idx] = F::cast_from(gv * sig * uv);
+    }
+}
+
+/// Fused sparse MoE weighted top-k combine + optional shared-expert residual:
+/// `out[t, h] = (has_shared ? shared[t, h] : 0) + sum_{k=0..topk} scores[t, k] * experts[(t * topk + k) * hidden + h]`
+/// accumulated in F32 and rounded once to `F`. Eliminates `[T, topk, H]` broadcast-mul + sum +
+/// shared-add intermediate tensors. `dims = [num_tokens, topk, hidden, has_shared]`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn moe_weighted_combine<F: Float>(
+    experts: &Array<F>,
+    scores: &Array<f32>,
+    shared: &Array<F>,
+    out: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let num_tokens = dims[0] as usize;
+    let topk = dims[1] as usize;
+    let hidden = dims[2] as usize;
+    let has_shared = dims[3];
+    let total = num_tokens * hidden;
+    let idx = ABSOLUTE_POS;
+    if idx < total {
+        let t = idx / hidden;
+        let h = idx % hidden;
+        let mut acc = 0.0f32;
+        if has_shared != 0u32 {
+            acc = f32::cast_from(shared[idx]);
+        }
+        let s_base = t * topk;
+        let e_base = t * topk * hidden + h;
+        for k in 0..topk {
+            acc += scores[s_base + k] * f32::cast_from(experts[e_base + k * hidden]);
+        }
+        out[idx] = F::cast_from(acc);
+    }
+}
+
+pub fn hyper_split_silu_inj_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    di: &[F],
+    num_tokens: usize,
+    rank: usize,
+    n_streams: usize,
+) -> (Vec<F>, Vec<F>) {
+    let r_n = num_tokens * rank;
+    let g_n = num_tokens * n_streams;
+    let total = num_tokens * (rank + n_streams);
+    let dih = client.create_from_slice(F::as_bytes(di));
+    let rh = client.create_from_slice(&vec![0u8; r_n * std::mem::size_of::<F>()]);
+    let gh = client.create_from_slice(&vec![0u8; g_n * std::mem::size_of::<F>()]);
+    let dh = client.create_from_slice(u32::as_bytes(&[
+        num_tokens as u32,
+        rank as u32,
+        n_streams as u32,
+    ]));
+    let block = 256u32;
+    let grid = (total as u32).div_ceil(block);
+    unsafe {
+        hyper_split_silu_inj::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(grid, 1, 1),
+            Block::new_1d(block),
+            ArrayArg::from_raw_parts(dih, total),
+            ArrayArg::from_raw_parts(rh.clone(), r_n),
+            ArrayArg::from_raw_parts(gh.clone(), g_n),
+            ArrayArg::from_raw_parts(dh, 3),
+        );
+    }
+    (
+        F::from_bytes(&client.read_one_unchecked(rh)).to_vec(),
+        F::from_bytes(&client.read_one_unchecked(gh)).to_vec(),
+    )
+}
+
+pub fn hyper_combine_gated_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &[F],
+    y: &[F],
+    gate: &[F],
+    num_tokens: usize,
+    n_streams: usize,
+    hidden: usize,
+) -> Vec<F> {
+    let total = num_tokens * n_streams * hidden;
+    let xh = client.create_from_slice(F::as_bytes(x));
+    let yh = client.create_from_slice(F::as_bytes(y));
+    let gh = client.create_from_slice(F::as_bytes(gate));
+    let oh = client.create_from_slice(&vec![0u8; total * std::mem::size_of::<F>()]);
+    let dh = client.create_from_slice(u32::as_bytes(&[
+        num_tokens as u32,
+        n_streams as u32,
+        hidden as u32,
+    ]));
+    let block = 256u32;
+    let grid = (total as u32).div_ceil(block);
+    unsafe {
+        hyper_combine_gated::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(grid, 1, 1),
+            Block::new_1d(block),
+            ArrayArg::from_raw_parts(xh, total),
+            ArrayArg::from_raw_parts(yh, y.len()),
+            ArrayArg::from_raw_parts(gh, gate.len()),
+            ArrayArg::from_raw_parts(oh.clone(), total),
+            ArrayArg::from_raw_parts(dh, 3),
+        );
+    }
+    F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}
+
+pub fn moe_bin_count_prefix_run<R: Runtime>(
+    client: &ComputeClient<R>,
+    ids: &[u32],
+    n_experts: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let total = ids.len();
+    let ih = client.create_from_slice(u32::as_bytes(ids));
+    let ch = client.create_from_slice(&vec![0u8; n_experts * 4]);
+    let oh = client.create_from_slice(&vec![0u8; (n_experts + 1) * 4]);
+    let curh = client.create_from_slice(&vec![0u8; n_experts * 4]);
+    let dh = client.create_from_slice(u32::as_bytes(&[total as u32, n_experts as u32]));
+    unsafe {
+        moe_bin_count_prefix::launch_unchecked::<R>(
+            client,
+            Grid::Static(1, 1, 1),
+            Block::new_1d(256),
+            ArrayArg::from_raw_parts(ih, total),
+            ArrayArg::from_raw_parts(ch.clone(), n_experts),
+            ArrayArg::from_raw_parts(oh.clone(), n_experts + 1),
+            ArrayArg::from_raw_parts(curh.clone(), n_experts),
+            ArrayArg::from_raw_parts(dh, 2),
+        );
+    }
+    (
+        u32::from_bytes(&client.read_one_unchecked(ch)).to_vec(),
+        u32::from_bytes(&client.read_one_unchecked(oh)).to_vec(),
+        u32::from_bytes(&client.read_one_unchecked(curh)).to_vec(),
+    )
+}
+
+pub fn moe_bin_scatter_run<R: Runtime>(
+    client: &ComputeClient<R>,
+    ids: &[u32],
+    cursor_init: &[u32],
+    topk: usize,
+    n_experts: usize,
+) -> Vec<u32> {
+    let total = ids.len();
+    let ih = client.create_from_slice(u32::as_bytes(ids));
+    let curh = client.create_from_slice(u32::as_bytes(cursor_init));
+    let rh = client.create_from_slice(&vec![0u8; (total * 2).max(2) * 4]);
+    let dh = client.create_from_slice(u32::as_bytes(&[
+        total as u32,
+        topk as u32,
+        n_experts as u32,
+    ]));
+    let block = 256u32;
+    let grid = (total as u32).max(1).div_ceil(block);
+    unsafe {
+        moe_bin_scatter::launch_unchecked::<R>(
+            client,
+            Grid::Static(grid, 1, 1),
+            Block::new_1d(block),
+            ArrayArg::from_raw_parts(ih, total),
+            ArrayArg::from_raw_parts(curh, n_experts),
+            ArrayArg::from_raw_parts(rh.clone(), (total * 2).max(2)),
+            ArrayArg::from_raw_parts(dh, 3),
+        );
+    }
+    u32::from_bytes(&client.read_one_unchecked(rh)).to_vec()
+}
+
+pub fn moe_swiglu_merged_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    gate_up: &[F],
+    rows: usize,
+    inter: usize,
+) -> Vec<F> {
+    let total = rows * inter;
+    let guh = client.create_from_slice(F::as_bytes(gate_up));
+    let oh = client.create_from_slice(&vec![0u8; total * std::mem::size_of::<F>()]);
+    let dh = client.create_from_slice(u32::as_bytes(&[rows as u32, inter as u32]));
+    let block = 256u32;
+    let grid = (total as u32).div_ceil(block);
+    unsafe {
+        moe_swiglu_merged::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(grid, 1, 1),
+            Block::new_1d(block),
+            ArrayArg::from_raw_parts(guh, gate_up.len()),
+            ArrayArg::from_raw_parts(oh.clone(), total),
+            ArrayArg::from_raw_parts(dh, 2),
+        );
+    }
+    F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_weighted_combine_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    experts: &[F],
+    scores: &[f32],
+    shared: &[F],
+    num_tokens: usize,
+    topk: usize,
+    hidden: usize,
+    has_shared: bool,
+) -> Vec<F> {
+    let total = num_tokens * hidden;
+    let eh = client.create_from_slice(F::as_bytes(experts));
+    let sh = client.create_from_slice(f32::as_bytes(scores));
+    let shh = client.create_from_slice(F::as_bytes(shared));
+    let oh = client.create_from_slice(&vec![0u8; total * std::mem::size_of::<F>()]);
+    let dh = client.create_from_slice(u32::as_bytes(&[
+        num_tokens as u32,
+        topk as u32,
+        hidden as u32,
+        u32::from(has_shared),
+    ]));
+    let block = 256u32;
+    let grid = (total as u32).div_ceil(block);
+    unsafe {
+        moe_weighted_combine::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(grid, 1, 1),
+            Block::new_1d(block),
+            ArrayArg::from_raw_parts(eh, experts.len()),
+            ArrayArg::from_raw_parts(sh, scores.len()),
+            ArrayArg::from_raw_parts(shh, shared.len()),
+            ArrayArg::from_raw_parts(oh.clone(), total),
+            ArrayArg::from_raw_parts(dh, 4),
+        );
+    }
+    F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
 }

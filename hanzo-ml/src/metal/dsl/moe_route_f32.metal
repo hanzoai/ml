@@ -19,6 +19,7 @@ void moe_route_f32_dsl(
     uint3 threadgroup_pos_in_grid [[threadgroup_position_in_grid]],
     uint simd_size [[threads_per_simdgroup]]
 ) {
+uint total_thread_in_threadgroup = threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z;
 uint threadgroup_index_in_grid = (threadgroup_pos_in_grid.z * threadgroups_per_grid.y * threadgroups_per_grid.x) + (threadgroup_pos_in_grid.y * threadgroups_per_grid.x) + threadgroup_pos_in_grid.x;
 uint threads_per_simdgroup_checked = min(simd_size, threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z);
 threadgroup uchar dynamic_shared_mem[2048];
@@ -47,7 +48,7 @@ const bool l_12 = l_11 > l_mut_6;
 if (l_12) {
 l_mut_6 = l_11;
 }
-l_mut_7 = l_mut_7 + uint(32);
+l_mut_7 = l_mut_7 + total_thread_in_threadgroup;
 }
 const float l_13 = float {simd_max(l_mut_6)
 };
@@ -64,7 +65,7 @@ const float l_18 = l_17 - l_13;
 const float l_19 = exp(l_18);
 shared_memory_5[l_mut_7] = l_19;
 l_mut_6 = l_mut_6 + l_19;
-l_mut_7 = l_mut_7 + uint(32);
+l_mut_7 = l_mut_7 + total_thread_in_threadgroup;
 }
 const float l_20 = float {simd_sum(l_mut_6)
 };
@@ -78,7 +79,7 @@ break;}
 const float l_24 = shared_memory_5[l_mut_7];
 const float l_25 = l_24 * l_21;
 shared_memory_5[l_mut_7] = l_25;
-l_mut_7 = l_mut_7 + uint(32);
+l_mut_7 = l_mut_7 + total_thread_in_threadgroup;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 l_mut_6 = float(0.0);
@@ -102,7 +103,7 @@ if (l_36) {
 l_mut_27 = l_31;
 l_mut_28 = l_mut_7;
 }
-l_mut_7 = l_mut_7 + uint(32);
+l_mut_7 = l_mut_7 + total_thread_in_threadgroup;
 }
 const float l_37 = float {simd_max(l_mut_27)
 };
