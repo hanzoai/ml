@@ -367,6 +367,35 @@ pub enum StateEffect {
 // 3. Model-Architecture IR & Graph Construction
 // =================================================================================================
 
+/// Compiler package version embedded into every compiled plan digest.
+pub const COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Kernel ABI & tensor-layout version embedded into every compiled plan digest.
+/// Bump whenever canonical DSL kernel argument layouts, `info_st` metadata, or scratch alignment change.
+pub const KERNEL_ABI_VERSION: u32 = 2;
+
+/// Content-addressed 256-bit SHA-256 digest identifying a [`CompiledPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlanFingerprint(pub [u8; 32]);
+
+impl PlanFingerprint {
+    /// Lowercase 64-character hexadecimal SHA-256 digest.
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            use core::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl core::fmt::Display for PlanFingerprint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
 /// Identifier for a tensor value in [`GraphIr`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ValueId(pub usize);
@@ -376,6 +405,8 @@ pub struct ValueId(pub usize);
 pub struct ValueDesc {
     pub id: ValueId,
     pub name: String,
+    /// Exact tensor dimensions (e.g. `[batch, seq, hidden]`); product equals `elems`.
+    pub shape: Vec<usize>,
     pub elems: usize,
     pub format: QuantFormat,
     /// `true` for external inputs/weights or final graph outputs (never placed in scratch pool).
@@ -449,7 +480,7 @@ pub enum OpKind {
 }
 
 /// One node in [`GraphIr`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OpNode {
     pub op: OpKind,
     pub inputs: Vec<ValueId>,
@@ -460,17 +491,26 @@ pub struct OpNode {
 }
 
 /// Complete model-layer or execution-region graph IR.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphIr {
     pub values: Vec<ValueDesc>,
     pub nodes: Vec<OpNode>,
     pub graph_outputs: Vec<ValueId>,
     pub overlay_rev: u32,
+    /// Driver / runtime capability descriptor (e.g. `"cuda-13.4-sm121"`, `"metal-3.2"`,
+    /// `"rocm-7.1-gfx1151"`, `"vulkan-1.3-w64"`) incorporated into plan-cache identity.
+    pub driver_caps_tag: String,
 }
 
 impl GraphIr {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a backend/driver capability tag so driver or ISA changes invalidate cached plans.
+    pub fn with_driver_caps(mut self, tag: impl Into<String>) -> Self {
+        self.driver_caps_tag = tag.into();
+        self
     }
 
     pub fn add_external(
@@ -479,10 +519,21 @@ impl GraphIr {
         elems: usize,
         format: QuantFormat,
     ) -> ValueId {
+        self.add_external_shaped(name, vec![elems], format)
+    }
+
+    pub fn add_external_shaped(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        format: QuantFormat,
+    ) -> ValueId {
+        let elems = shape.iter().copied().product::<usize>();
         let id = ValueId(self.values.len());
         self.values.push(ValueDesc {
             id,
             name: name.into(),
+            shape,
             elems,
             format,
             external: true,
@@ -496,10 +547,21 @@ impl GraphIr {
         elems: usize,
         format: QuantFormat,
     ) -> ValueId {
+        self.add_temp_shaped(name, vec![elems], format)
+    }
+
+    pub fn add_temp_shaped(
+        &mut self,
+        name: impl Into<String>,
+        shape: Vec<usize>,
+        format: QuantFormat,
+    ) -> ValueId {
+        let elems = shape.iter().copied().product::<usize>();
         let id = ValueId(self.values.len());
         self.values.push(ValueDesc {
             id,
             name: name.into(),
+            shape,
             elems,
             format,
             external: false,
@@ -775,7 +837,10 @@ pub struct ScheduledStep {
 /// Compiled, immutable, content-addressed execution plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledPlan {
-    pub fingerprint: u128,
+    pub fingerprint: PlanFingerprint,
+    pub compiler_version: &'static str,
+    pub kernel_abi_version: u32,
+    pub driver_caps_tag: String,
     pub hw: HwProfile,
     pub phase: ExecPhase,
     pub overlay_rev: u32,
@@ -971,52 +1036,301 @@ fn fuse_graph(nodes: &[OpNode], values: &[ValueDesc], moe_sched: MoeSchedule) ->
     out
 }
 
-/// Deterministic 128-bit FNV-1a content fingerprint over the compilation inputs.
-fn fingerprint_plan(
-    ir: &GraphIr,
-    hw: HwProfile,
-    phase: ExecPhase,
-    placement: Option<&Place>,
-) -> u128 {
-    let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= b as u128;
-            h = h.wrapping_mul(PRIME);
-        }
-    };
-    mix(hw.caps().name.as_bytes());
-    mix(&(phase.active_tokens() as u64).to_le_bytes());
-    mix(&(phase.ctx_len() as u64).to_le_bytes());
-    mix(&[u8::from(phase.is_speculative())]);
-    mix(&ir.overlay_rev.to_le_bytes());
-    for v in &ir.values {
-        mix(&(v.elems as u64).to_le_bytes());
-        mix(&v.format.bits_per_elem().to_bits().to_le_bytes());
-        mix(&[u8::from(v.external)]);
-    }
-    for n in &ir.nodes {
-        mix(format!("{:?}", n.op).as_bytes());
-        for inp in &n.inputs {
-            mix(&(inp.0 as u64).to_le_bytes());
-        }
-        for out in &n.outputs {
-            mix(&(out.0 as u64).to_le_bytes());
-        }
-        if let (OpKind::RouteExpert(e), Some(pi)) = (&n.op, placement) {
-            if let Some(d) = pi.device(*e) {
-                mix(&(d.0 as u64).to_le_bytes());
-            }
-        }
-    }
-    h
+/// Minimal, zero-dependency FIPS 180-4 SHA-256 implementation for deterministic content-addressed
+/// plan fingerprints across every target (including `default-features = false` builds).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
 }
 
-/// Integrated Hanzo Graph Compiler with content-addressed compiled-plan cache.
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: Self::INIT,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                self.compress(&blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&data[..64]);
+            self.compress(&blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn update_lp(&mut self, bytes: &[u8]) {
+        self.update(&(bytes.len() as u64).to_le_bytes());
+        self.update(bytes);
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let blk = self.buf;
+            self.compress(&blk);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let blk = self.buf;
+        self.compress(&blk);
+        let mut out = [0u8; 32];
+        for (i, &word) in self.state.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Exact structural cache key verified on every lookup to eliminate hash-collision risk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanCacheKey {
+    compiler_version: &'static str,
+    kernel_abi_version: u32,
+    hw: HwProfile,
+    driver_caps_tag: String,
+    phase: ExecPhase,
+    overlay_rev: u32,
+    values: Vec<ValueDesc>,
+    nodes: Vec<OpNode>,
+    graph_outputs: Vec<ValueId>,
+    placements: Vec<(usize, usize)>,
+}
+
+impl PlanCacheKey {
+    fn from_inputs(
+        ir: &GraphIr,
+        hw: HwProfile,
+        phase: ExecPhase,
+        placement: Option<&Place>,
+    ) -> Self {
+        let mut placements = Vec::new();
+        if let Some(pi) = placement {
+            for node in &ir.nodes {
+                if let OpKind::RouteExpert(e) = node.op {
+                    if let Some(d) = pi.device(e) {
+                        placements.push((e.0, d.0));
+                    }
+                }
+            }
+        }
+        Self {
+            compiler_version: COMPILER_VERSION,
+            kernel_abi_version: KERNEL_ABI_VERSION,
+            hw,
+            driver_caps_tag: ir.driver_caps_tag.clone(),
+            phase,
+            overlay_rev: ir.overlay_rev,
+            values: ir.values.clone(),
+            nodes: ir.nodes.clone(),
+            graph_outputs: ir.graph_outputs.clone(),
+            placements,
+        }
+    }
+
+    /// Canonical length-prefixed SHA-256 fingerprint over compiler version, kernel ABI, hardware
+    /// architecture/capabilities, driver tag, phase, overlay revision, shapes, quantization
+    /// formats, operator graph, state contracts, and multi-device placement.
+    fn fingerprint(&self) -> PlanFingerprint {
+        let mut h = Sha256::new();
+        h.update_lp(b"hanzo.graph_compiler.plan.v2");
+        h.update_lp(self.compiler_version.as_bytes());
+        h.update(&self.kernel_abi_version.to_le_bytes());
+
+        let caps = self.hw.caps();
+        h.update_lp(caps.name.as_bytes());
+        h.update(&(caps.subgroup_size as u64).to_le_bytes());
+        h.update(&(caps.shared_mem_bytes as u64).to_le_bytes());
+        h.update(&(caps.max_splits_kv as u64).to_le_bytes());
+        h.update(&[
+            u8::from(caps.supports_fp8),
+            u8::from(caps.supports_fp4),
+            u8::from(caps.supports_graph_capture),
+            u8::from(caps.unified_memory),
+        ]);
+        h.update_lp(self.driver_caps_tag.as_bytes());
+
+        match self.phase {
+            ExecPhase::Decode { batch, ctx_len } => {
+                h.update(&[0u8]);
+                h.update(&(batch as u64).to_le_bytes());
+                h.update(&(ctx_len as u64).to_le_bytes());
+            }
+            ExecPhase::Prefill { tokens, ctx_len } => {
+                h.update(&[1u8]);
+                h.update(&(tokens as u64).to_le_bytes());
+                h.update(&(ctx_len as u64).to_le_bytes());
+            }
+            ExecPhase::SpecVerify {
+                batch,
+                draft_len,
+                ctx_len,
+            } => {
+                h.update(&[2u8]);
+                h.update(&(batch as u64).to_le_bytes());
+                h.update(&(draft_len as u64).to_le_bytes());
+                h.update(&(ctx_len as u64).to_le_bytes());
+            }
+        }
+        h.update(&self.overlay_rev.to_le_bytes());
+
+        h.update(&(self.values.len() as u64).to_le_bytes());
+        for v in &self.values {
+            h.update(&(v.id.0 as u64).to_le_bytes());
+            h.update_lp(v.name.as_bytes());
+            h.update(&(v.shape.len() as u64).to_le_bytes());
+            for &dim in &v.shape {
+                h.update(&(dim as u64).to_le_bytes());
+            }
+            h.update(&(v.elems as u64).to_le_bytes());
+            h.update_lp(format!("{:?}", v.format).as_bytes());
+            h.update(&[u8::from(v.external)]);
+        }
+
+        h.update(&(self.nodes.len() as u64).to_le_bytes());
+        for n in &self.nodes {
+            h.update_lp(format!("{:?}", n.op).as_bytes());
+            h.update(&(n.inputs.len() as u64).to_le_bytes());
+            for inp in &n.inputs {
+                h.update(&(inp.0 as u64).to_le_bytes());
+            }
+            h.update(&(n.outputs.len() as u64).to_le_bytes());
+            for out in &n.outputs {
+                h.update(&(out.0 as u64).to_le_bytes());
+            }
+            h.update(&(n.effects.len() as u64).to_le_bytes());
+            for eff in &n.effects {
+                h.update_lp(format!("{eff:?}").as_bytes());
+            }
+            h.update(&[u8::from(n.allow_inplace)]);
+        }
+
+        h.update(&(self.graph_outputs.len() as u64).to_le_bytes());
+        for out in &self.graph_outputs {
+            h.update(&(out.0 as u64).to_le_bytes());
+        }
+
+        h.update(&(self.placements.len() as u64).to_le_bytes());
+        for &(e, d) in &self.placements {
+            h.update(&(e as u64).to_le_bytes());
+            h.update(&(d as u64).to_le_bytes());
+        }
+        PlanFingerprint(h.finalize())
+    }
+}
+
+/// Telemetry counters for [`GraphCompiler`]'s SHA-256 collision-verified plan cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub hash_collisions: u64,
+}
+
+#[derive(Default)]
+struct PlanCacheInner {
+    buckets: HashMap<PlanFingerprint, Vec<(PlanCacheKey, CompiledPlan)>>,
+    hits: u64,
+    misses: u64,
+    hash_collisions: u64,
+}
+
+/// Integrated Hanzo Graph Compiler with SHA-256 content-addressed, collision-verified plan cache.
 #[derive(Default)]
 pub struct GraphCompiler {
-    cache: Mutex<HashMap<u128, CompiledPlan>>,
+    cache: Mutex<PlanCacheInner>,
 }
 
 impl GraphCompiler {
@@ -1032,9 +1346,19 @@ impl GraphCompiler {
         phase: ExecPhase,
         placement: Option<&Place>,
     ) -> Result<(CompiledPlan, bool), CompileError> {
-        let fp = fingerprint_plan(ir, hw, phase, placement);
-        if let Some(hit) = self.cache.lock().unwrap().get(&fp).cloned() {
-            return Ok((hit, true));
+        let key = PlanCacheKey::from_inputs(ir, hw, phase, placement);
+        let fp = key.fingerprint();
+        {
+            let mut inner = self.cache.lock().unwrap();
+            if let Some(bucket) = inner.buckets.get(&fp) {
+                if let Some((_, plan)) = bucket.iter().find(|(k, _)| *k == key) {
+                    let plan = plan.clone();
+                    inner.hits += 1;
+                    return Ok((plan, true));
+                }
+                inner.hash_collisions += 1;
+            }
+            inner.misses += 1;
         }
 
         // 1. Fail-closed speculative state-effect verification.
@@ -1113,6 +1437,9 @@ impl GraphCompiler {
 
         let plan = CompiledPlan {
             fingerprint: fp,
+            compiler_version: COMPILER_VERSION,
+            kernel_abi_version: KERNEL_ABI_VERSION,
+            driver_caps_tag: ir.driver_caps_tag.clone(),
             hw,
             phase,
             overlay_rev: ir.overlay_rev,
@@ -1122,12 +1449,32 @@ impl GraphCompiler {
             memory,
             graph_capture_safe: hw.caps().supports_graph_capture && distinct_devices == 1,
         };
-        self.cache.lock().unwrap().insert(fp, plan.clone());
+        let mut inner = self.cache.lock().unwrap();
+        let bucket = inner.buckets.entry(fp).or_default();
+        if !bucket.iter().any(|(k, _)| *k == key) {
+            bucket.push((key, plan.clone()));
+        }
         Ok((plan, false))
     }
 
     pub fn cached_plans(&self) -> usize {
-        self.cache.lock().unwrap().len()
+        self.cache
+            .lock()
+            .unwrap()
+            .buckets
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    pub fn stats(&self) -> PlanCacheStats {
+        let inner = self.cache.lock().unwrap();
+        PlanCacheStats {
+            hits: inner.hits,
+            misses: inner.misses,
+            entries: inner.buckets.values().map(Vec::len).sum(),
+            hash_collisions: inner.hash_collisions,
+        }
     }
 }
 
@@ -1439,5 +1786,79 @@ mod tests {
             .steps
             .iter()
             .any(|s| matches!(s.op, OpKind::MoeDown { .. })));
+    }
+
+    #[test]
+    fn sha256_plan_identity_invalidates_on_driver_shape_state_and_verifies_collisions() {
+        // 1. Verify FIPS 180-4 SHA-256 NIST KAT ("abc")
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        let digest = PlanFingerprint(h.finalize());
+        assert_eq!(
+            digest.to_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let compiler = GraphCompiler::new();
+        let phase = ExecPhase::Decode {
+            batch: 1,
+            ctx_len: 8192,
+        };
+
+        // 2. Driver/ISA capability tag change invalidates fingerprint and plan cache
+        let ir_a = build_qwen4_layer_ir(false, false, 1).with_driver_caps("cuda-13.4-sm121");
+        let ir_b = build_qwen4_layer_ir(false, false, 1).with_driver_caps("cuda-13.4-sm100");
+        let (plan_a, hit_a) = compiler
+            .compile(&ir_a, HwProfile::NvidiaGb10, phase, None)
+            .unwrap();
+        let (plan_b, hit_b) = compiler
+            .compile(&ir_b, HwProfile::NvidiaGb10, phase, None)
+            .unwrap();
+        assert!(!hit_a && !hit_b);
+        assert_ne!(plan_a.fingerprint, plan_b.fingerprint);
+        assert_eq!(plan_a.compiler_version, COMPILER_VERSION);
+        assert_eq!(plan_a.kernel_abi_version, KERNEL_ABI_VERSION);
+
+        // 3. Shape change (same total element count: [4, 4096] vs [2, 8192]) invalidates fingerprint
+        let mut ir_s1 = GraphIr::new().with_driver_caps("cuda-13.4-sm121");
+        let x1 = ir_s1.add_external_shaped("x", vec![4, 4096], QuantFormat::Bf16);
+        let y1 = ir_s1.add_temp_shaped("y", vec![4, 4096], QuantFormat::Bf16);
+        ir_s1.push_op(OpKind::RmsNorm, vec![x1], vec![y1], vec![], false);
+        ir_s1.mark_output(y1);
+
+        let mut ir_s2 = GraphIr::new().with_driver_caps("cuda-13.4-sm121");
+        let x2 = ir_s2.add_external_shaped("x", vec![2, 8192], QuantFormat::Bf16);
+        let y2 = ir_s2.add_temp_shaped("y", vec![2, 8192], QuantFormat::Bf16);
+        ir_s2.push_op(OpKind::RmsNorm, vec![x2], vec![y2], vec![], false);
+        ir_s2.mark_output(y2);
+
+        let (ps1, _) = compiler
+            .compile(&ir_s1, HwProfile::NvidiaGb10, phase, None)
+            .unwrap();
+        let (ps2, _) = compiler
+            .compile(&ir_s2, HwProfile::NvidiaGb10, phase, None)
+            .unwrap();
+        assert_ne!(ps1.fingerprint, ps2.fingerprint);
+
+        // 4. State-effect contract change invalidates fingerprint
+        let mut ir_st = ir_s1.clone();
+        ir_st.nodes[0]
+            .effects
+            .push(StateEffect::Read(StateKind::KvPages));
+        let (pst, _) = compiler
+            .compile(&ir_st, HwProfile::NvidiaGb10, phase, None)
+            .unwrap();
+        assert_ne!(ps1.fingerprint, pst.fingerprint);
+
+        // 5. Exact cache hit increments stats.hits with 0 collisions
+        let (_, hit_again) = compiler
+            .compile(&ir_a, HwProfile::NvidiaGb10, phase, None)
+            .unwrap();
+        assert!(hit_again);
+        let st = compiler.stats();
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 5);
+        assert_eq!(st.entries, 5);
+        assert_eq!(st.hash_collisions, 0);
     }
 }
