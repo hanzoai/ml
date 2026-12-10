@@ -209,6 +209,24 @@ rocm_dsl_artifacts! {
     "ple_fp8_gather_overlay_f32" => "ple_fp8_gather_overlay_f_f32",
     "ple_fp8_gather_overlay_f16" => "ple_fp8_gather_overlay_f_",
     "ple_fp8_gather_overlay_bf16" => "ple_fp8_gather_overlay_f_",
+    "moe_afq_gate_up_silu_f32" => "moe_afq_gate_up_silu_f_f32",
+    "moe_afq_gate_up_silu_f16" => "moe_afq_gate_up_silu_f_",
+    "moe_afq_gate_up_silu_bf16" => "moe_afq_gate_up_silu_f_",
+    "moe_afq_down_weighted_f32" => "moe_afq_down_weighted_f_f32",
+    "moe_afq_down_weighted_f16" => "moe_afq_down_weighted_f_",
+    "moe_afq_down_weighted_bf16" => "moe_afq_down_weighted_f_",
+    "moe_afq_grouped_proj_f32" => "moe_afq_grouped_proj_f_f32",
+    "moe_afq_grouped_proj_f16" => "moe_afq_grouped_proj_f_",
+    "moe_afq_grouped_proj_bf16" => "moe_afq_grouped_proj_f_",
+    "moe_grouped_pq2_0_f32" => "moe_grouped_pq2_0_f_f32",
+    "moe_grouped_pq2_0_f16" => "moe_grouped_pq2_0_f_",
+    "moe_grouped_pq2_0_bf16" => "moe_grouped_pq2_0_f_",
+    "moe_grouped_q4k_f32" => "moe_grouped_q4k_f_f32",
+    "moe_grouped_q4k_f16" => "moe_grouped_q4k_f_",
+    "moe_grouped_q4k_bf16" => "moe_grouped_q4k_f_",
+    "moe_mxfp4_grouped_proj_f32" => "moe_mxfp4_grouped_proj_f_f32",
+    "moe_mxfp4_grouped_proj_f16" => "moe_mxfp4_grouped_proj_f_",
+    "moe_mxfp4_grouped_proj_bf16" => "moe_mxfp4_grouped_proj_f_",
 }
 
 /// Compute exact dynamic shared memory bytes declared by cubecl's `// Shared array size: N, B bytes`
@@ -1828,6 +1846,333 @@ impl RocmDevice {
             )?;
         }
         dsl::note_dispatch(QkImpl::Dsl, artifact, width, num_lookups);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_gate_up_silu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_gate_up_silu_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        w_gate: (&RocmStorage, usize),
+        s_gate: (&RocmStorage, usize),
+        b_gate: (&RocmStorage, usize),
+        w_up: (&RocmStorage, usize),
+        s_up: (&RocmStorage, usize),
+        b_up: (&RocmStorage, usize),
+        offsets: (&RocmStorage, usize),
+        rowids: (&RocmStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        act_mode: u32,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_afq_gate_up_silu_f32",
+            DType::F16 => "moe_afq_gate_up_silu_f16",
+            DType::BF16 => "moe_afq_gate_up_silu_bf16",
+            other => crate::bail!("rocm moe_afq_gate_up_silu_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            act_mode,
+        ])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let wgp = rocm_storage_ptr(w_gate.0, w_gate.1, DType::U32)?;
+        let sgp = rocm_storage_ptr(s_gate.0, s_gate.1, dtype)?;
+        let bgp = rocm_storage_ptr(b_gate.0, b_gate.1, dtype)?;
+        let wup = rocm_storage_ptr(w_up.0, w_up.1, DType::U32)?;
+        let sup = rocm_storage_ptr(s_up.0, s_up.1, dtype)?;
+        let bup = rocm_storage_ptr(b_up.0, b_up.1, dtype)?;
+        let offp = rocm_storage_ptr(offsets.0, offsets.1, DType::U32)?;
+        let rowp = rocm_storage_ptr(rowids.0, rowids.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[
+                    xp,
+                    wgp,
+                    sgp,
+                    bgp,
+                    wup,
+                    sup,
+                    bup,
+                    offp,
+                    rowp,
+                    op,
+                    meta.as_ptr(),
+                ],
+                ((n as u32).div_ceil(4), num_experts as u32, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_down_weighted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_down_weighted_dsl(
+        &self,
+        dtype: DType,
+        act: (&RocmStorage, usize),
+        w_down: (&RocmStorage, usize),
+        s_down: (&RocmStorage, usize),
+        b_down: (&RocmStorage, usize),
+        ids: (&RocmStorage, usize),
+        weights: (&RocmStorage, usize),
+        shared: (&RocmStorage, usize),
+        num_tokens: usize,
+        n: usize,
+        k: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        has_shared: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_afq_down_weighted_f32",
+            DType::F16 => "moe_afq_down_weighted_f16",
+            DType::BF16 => "moe_afq_down_weighted_bf16",
+            other => crate::bail!("rocm moe_afq_down_weighted_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_tokens * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_tokens as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(has_shared),
+        ])?;
+        let ap = rocm_storage_ptr(act.0, act.1, dtype)?;
+        let wdp = rocm_storage_ptr(w_down.0, w_down.1, DType::U32)?;
+        let sdp = rocm_storage_ptr(s_down.0, s_down.1, dtype)?;
+        let bdp = rocm_storage_ptr(b_down.0, b_down.1, dtype)?;
+        let idp = rocm_storage_ptr(ids.0, ids.1, DType::U32)?;
+        let wp = rocm_storage_ptr(weights.0, weights.1, DType::F32)?;
+        let shp = rocm_storage_ptr(shared.0, shared.1, dtype)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[ap, wdp, sdp, bdp, idp, wp, shp, op, meta.as_ptr()],
+                ((n as u32).div_ceil(4), num_tokens as u32, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_grouped_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_grouped_proj_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        w_q: (&RocmStorage, usize),
+        scales: (&RocmStorage, usize),
+        biases: (&RocmStorage, usize),
+        offsets: (&RocmStorage, usize),
+        rowids: (&RocmStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        x_has_slot: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_afq_grouped_proj_f32",
+            DType::F16 => "moe_afq_grouped_proj_f16",
+            DType::BF16 => "moe_afq_grouped_proj_bf16",
+            other => crate::bail!("rocm moe_afq_grouped_proj_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let wp = rocm_storage_ptr(w_q.0, w_q.1, DType::U32)?;
+        let sp = rocm_storage_ptr(scales.0, scales.1, dtype)?;
+        let bp = rocm_storage_ptr(biases.0, biases.1, dtype)?;
+        let offp = rocm_storage_ptr(offsets.0, offsets.1, DType::U32)?;
+        let rowp = rocm_storage_ptr(rowids.0, rowids.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xp, wp, sp, bp, offp, rowp, op, meta.as_ptr()],
+                ((n as u32).div_ceil(4), num_experts as u32, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_grouped_pq2_0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_pq2_0_dsl(
+        &self,
+        dtype: DType,
+        wq: (&RocmStorage, usize),
+        x: (&RocmStorage, usize),
+        offsets: (&RocmStorage, usize),
+        rowids: (&RocmStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_grouped_pq2_0_f32",
+            DType::F16 => "moe_grouped_pq2_0_f16",
+            DType::BF16 => "moe_grouped_pq2_0_bf16",
+            other => crate::bail!("rocm moe_grouped_pq2_0_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let wp = rocm_storage_ptr(wq.0, wq.1, DType::U32)?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let offp = rocm_storage_ptr(offsets.0, offsets.1, DType::U32)?;
+        let rowp = rocm_storage_ptr(rowids.0, rowids.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[wp, xp, offp, rowp, op, meta.as_ptr()],
+                ((n as u32).div_ceil(4), num_experts as u32, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_grouped_q4k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_q4k_dsl(
+        &self,
+        dtype: DType,
+        wq: (&RocmStorage, usize),
+        x: (&RocmStorage, usize),
+        offsets: (&RocmStorage, usize),
+        rowids: (&RocmStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_grouped_q4k_f32",
+            DType::F16 => "moe_grouped_q4k_f16",
+            DType::BF16 => "moe_grouped_q4k_bf16",
+            other => crate::bail!("rocm moe_grouped_q4k_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let wp = rocm_storage_ptr(wq.0, wq.1, DType::U32)?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let offp = rocm_storage_ptr(offsets.0, offsets.1, DType::U32)?;
+        let rowp = rocm_storage_ptr(rowids.0, rowids.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[wp, xp, offp, rowp, op, meta.as_ptr()],
+                ((n as u32).div_ceil(4), num_experts as u32, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_mxfp4_grouped_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp4_grouped_proj_dsl(
+        &self,
+        dtype: DType,
+        w_fp4: (&RocmStorage, usize),
+        scales_e8m0: (&RocmStorage, usize),
+        x: (&RocmStorage, usize),
+        offsets: (&RocmStorage, usize),
+        rowids: (&RocmStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_mxfp4_grouped_proj_f32",
+            DType::F16 => "moe_mxfp4_grouped_proj_f16",
+            DType::BF16 => "moe_mxfp4_grouped_proj_bf16",
+            other => crate::bail!("rocm moe_mxfp4_grouped_proj_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let wfp = rocm_storage_ptr(w_fp4.0, w_fp4.1, DType::U32)?;
+        let scp = rocm_storage_ptr(scales_e8m0.0, scales_e8m0.1, DType::U32)?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let offp = rocm_storage_ptr(offsets.0, offsets.1, DType::U32)?;
+        let rowp = rocm_storage_ptr(rowids.0, rowids.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[wfp, scp, xp, offp, rowp, op, meta.as_ptr()],
+                ((n as u32).div_ceil(4), num_experts as u32, 1),
+                (128, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
         Ok(out)
     }
 }

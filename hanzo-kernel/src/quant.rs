@@ -142,7 +142,7 @@ fn byte_at(a: &Array<u32>, base: usize, i: usize) -> u32 {
 
 // get_scale_min_k4 scale component (llama.cpp), from the 12 packed scale bytes at scbase.
 #[device]
-fn q4k_sc(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
+pub fn q4k_sc(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
     let mut r = byte_at(wsc, scbase, j) & 63;
     if j >= 4 {
         r = (byte_at(wsc, scbase, j + 4) & 15) | ((byte_at(wsc, scbase, j - 4) >> 6) << 4);
@@ -151,7 +151,7 @@ fn q4k_sc(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
 }
 // get_scale_min_k4 min component.
 #[device]
-fn q4k_m(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
+pub fn q4k_m(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
     let mut r = byte_at(wsc, scbase, j + 4) & 63;
     if j >= 4 {
         r = (byte_at(wsc, scbase, j + 4) >> 4) | ((byte_at(wsc, scbase, j) >> 6) << 4);

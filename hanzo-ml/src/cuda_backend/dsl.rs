@@ -202,6 +202,24 @@ cuda_dsl_artifacts! {
     "ple_fp8_gather_overlay_f32" => "ple_fp8_gather_overlay_f_f32",
     "ple_fp8_gather_overlay_f16" => "ple_fp8_gather_overlay_f_",
     "ple_fp8_gather_overlay_bf16" => "ple_fp8_gather_overlay_f_",
+    "moe_afq_gate_up_silu_f32" => "moe_afq_gate_up_silu_f_f32",
+    "moe_afq_gate_up_silu_f16" => "moe_afq_gate_up_silu_f_",
+    "moe_afq_gate_up_silu_bf16" => "moe_afq_gate_up_silu_f_",
+    "moe_afq_down_weighted_f32" => "moe_afq_down_weighted_f_f32",
+    "moe_afq_down_weighted_f16" => "moe_afq_down_weighted_f_",
+    "moe_afq_down_weighted_bf16" => "moe_afq_down_weighted_f_",
+    "moe_afq_grouped_proj_f32" => "moe_afq_grouped_proj_f_f32",
+    "moe_afq_grouped_proj_f16" => "moe_afq_grouped_proj_f_",
+    "moe_afq_grouped_proj_bf16" => "moe_afq_grouped_proj_f_",
+    "moe_grouped_pq2_0_f32" => "moe_grouped_pq2_0_f_f32",
+    "moe_grouped_pq2_0_f16" => "moe_grouped_pq2_0_f_",
+    "moe_grouped_pq2_0_bf16" => "moe_grouped_pq2_0_f_",
+    "moe_grouped_q4k_f32" => "moe_grouped_q4k_f_f32",
+    "moe_grouped_q4k_f16" => "moe_grouped_q4k_f_",
+    "moe_grouped_q4k_bf16" => "moe_grouped_q4k_f_",
+    "moe_mxfp4_grouped_proj_f32" => "moe_mxfp4_grouped_proj_f_f32",
+    "moe_mxfp4_grouped_proj_f16" => "moe_mxfp4_grouped_proj_f_",
+    "moe_mxfp4_grouped_proj_bf16" => "moe_mxfp4_grouped_proj_f_",
 }
 
 /// Trailing `const __grid_constant__ info_st info` parameter emitted by cubecl-cpp CUDA kernels
@@ -2195,6 +2213,345 @@ impl CudaDevice {
             width,
             num_lookups,
         );
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_gate_up_silu`: persistent CSR-grouped fused AFQ gate+up+act.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_gate_up_silu_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        w_gate: (&CudaStorage, usize),
+        s_gate: (&CudaStorage, usize),
+        b_gate: (&CudaStorage, usize),
+        w_up: (&CudaStorage, usize),
+        s_up: (&CudaStorage, usize),
+        b_up: (&CudaStorage, usize),
+        offsets: (&CudaStorage, usize),
+        rowids: (&CudaStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        act_mode: u32,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_afq_gate_up_silu_f32",
+            DType::F16 => "moe_afq_gate_up_silu_f16",
+            DType::BF16 => "moe_afq_gate_up_silu_bf16",
+            other => crate::bail!("cuda moe_afq_gate_up_silu_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            act_mode,
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (wgp, _gwg) = cuda_storage_ptr(w_gate.0, w_gate.1, DType::U32, &stream)?;
+            let (sgp, _gsg) = cuda_storage_ptr(s_gate.0, s_gate.1, dtype, &stream)?;
+            let (bgp, _gbg) = cuda_storage_ptr(b_gate.0, b_gate.1, dtype, &stream)?;
+            let (wup, _gwu) = cuda_storage_ptr(w_up.0, w_up.1, DType::U32, &stream)?;
+            let (sup, _gsu) = cuda_storage_ptr(s_up.0, s_up.1, dtype, &stream)?;
+            let (bup, _gbu) = cuda_storage_ptr(b_up.0, b_up.1, dtype, &stream)?;
+            let (offp, _goff) = cuda_storage_ptr(offsets.0, offsets.1, DType::U32, &stream)?;
+            let (rowp, _grow) = cuda_storage_ptr(rowids.0, rowids.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (mp, _gm) = meta.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<22>(
+                    artifact,
+                    &[xp, wgp, sgp, bgp, wup, sup, bup, offp, rowp, op, mp],
+                    ((n as u32).div_ceil(4), num_experts as u32, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_down_weighted`: fused AFQ down + weighted reduce + optional shared.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_down_weighted_dsl(
+        &self,
+        dtype: DType,
+        act: (&CudaStorage, usize),
+        w_down: (&CudaStorage, usize),
+        s_down: (&CudaStorage, usize),
+        b_down: (&CudaStorage, usize),
+        ids: (&CudaStorage, usize),
+        weights: (&CudaStorage, usize),
+        shared: (&CudaStorage, usize),
+        num_tokens: usize,
+        n: usize,
+        k: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        has_shared: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_afq_down_weighted_f32",
+            DType::F16 => "moe_afq_down_weighted_f16",
+            DType::BF16 => "moe_afq_down_weighted_bf16",
+            other => crate::bail!("cuda moe_afq_down_weighted_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_tokens * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_tokens as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(has_shared),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (ap, _ga) = cuda_storage_ptr(act.0, act.1, dtype, &stream)?;
+            let (wdp, _gwd) = cuda_storage_ptr(w_down.0, w_down.1, DType::U32, &stream)?;
+            let (sdp, _gsd) = cuda_storage_ptr(s_down.0, s_down.1, dtype, &stream)?;
+            let (bdp, _gbd) = cuda_storage_ptr(b_down.0, b_down.1, dtype, &stream)?;
+            let (idp, _gid) = cuda_storage_ptr(ids.0, ids.1, DType::U32, &stream)?;
+            let (wp, _gw) = cuda_storage_ptr(weights.0, weights.1, DType::F32, &stream)?;
+            let (shp, _gsh) = cuda_storage_ptr(shared.0, shared.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (mp, _gm) = meta.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<18>(
+                    artifact,
+                    &[ap, wdp, sdp, bdp, idp, wp, shp, op, mp],
+                    ((n as u32).div_ceil(4), num_tokens as u32, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_grouped_proj`: persistent CSR-grouped AFQ projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_grouped_proj_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        w_q: (&CudaStorage, usize),
+        scales: (&CudaStorage, usize),
+        biases: (&CudaStorage, usize),
+        offsets: (&CudaStorage, usize),
+        rowids: (&CudaStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        x_has_slot: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_afq_grouped_proj_f32",
+            DType::F16 => "moe_afq_grouped_proj_f16",
+            DType::BF16 => "moe_afq_grouped_proj_bf16",
+            other => crate::bail!("cuda moe_afq_grouped_proj_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (wp, _gw) = cuda_storage_ptr(w_q.0, w_q.1, DType::U32, &stream)?;
+            let (sp, _gs) = cuda_storage_ptr(scales.0, scales.1, dtype, &stream)?;
+            let (bp, _gb) = cuda_storage_ptr(biases.0, biases.1, dtype, &stream)?;
+            let (offp, _goff) = cuda_storage_ptr(offsets.0, offsets.1, DType::U32, &stream)?;
+            let (rowp, _grow) = cuda_storage_ptr(rowids.0, rowids.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (mp, _gm) = meta.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<16>(
+                    artifact,
+                    &[xp, wp, sp, bp, offp, rowp, op, mp],
+                    ((n as u32).div_ceil(4), num_experts as u32, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_grouped_pq2_0`: persistent CSR-grouped ternary PQ2_0 MoE projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_pq2_0_dsl(
+        &self,
+        dtype: DType,
+        wq: (&CudaStorage, usize),
+        x: (&CudaStorage, usize),
+        offsets: (&CudaStorage, usize),
+        rowids: (&CudaStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_grouped_pq2_0_f32",
+            DType::F16 => "moe_grouped_pq2_0_f16",
+            DType::BF16 => "moe_grouped_pq2_0_bf16",
+            other => crate::bail!("cuda moe_grouped_pq2_0_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (wp, _gw) = cuda_storage_ptr(wq.0, wq.1, DType::U32, &stream)?;
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (offp, _goff) = cuda_storage_ptr(offsets.0, offsets.1, DType::U32, &stream)?;
+            let (rowp, _grow) = cuda_storage_ptr(rowids.0, rowids.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (mp, _gm) = meta.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<12>(
+                    artifact,
+                    &[wp, xp, offp, rowp, op, mp],
+                    ((n as u32).div_ceil(4), num_experts as u32, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_grouped_q4k`: persistent CSR-grouped GGUF Q4_K MoE projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_q4k_dsl(
+        &self,
+        dtype: DType,
+        wq: (&CudaStorage, usize),
+        x: (&CudaStorage, usize),
+        offsets: (&CudaStorage, usize),
+        rowids: (&CudaStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_grouped_q4k_f32",
+            DType::F16 => "moe_grouped_q4k_f16",
+            DType::BF16 => "moe_grouped_q4k_bf16",
+            other => crate::bail!("cuda moe_grouped_q4k_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (wp, _gw) = cuda_storage_ptr(wq.0, wq.1, DType::U32, &stream)?;
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (offp, _goff) = cuda_storage_ptr(offsets.0, offsets.1, DType::U32, &stream)?;
+            let (rowp, _grow) = cuda_storage_ptr(rowids.0, rowids.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (mp, _gm) = meta.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<12>(
+                    artifact,
+                    &[wp, xp, offp, rowp, op, mp],
+                    ((n as u32).div_ceil(4), num_experts as u32, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, n, k);
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_mxfp4_grouped_proj`: persistent CSR-grouped OCP MXFP4 MoE projection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp4_grouped_proj_dsl(
+        &self,
+        dtype: DType,
+        w_fp4: (&CudaStorage, usize),
+        scales_e8m0: (&CudaStorage, usize),
+        x: (&CudaStorage, usize),
+        offsets: (&CudaStorage, usize),
+        rowids: (&CudaStorage, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "moe_mxfp4_grouped_proj_f32",
+            DType::F16 => "moe_mxfp4_grouped_proj_f16",
+            DType::BF16 => "moe_mxfp4_grouped_proj_bf16",
+            other => crate::bail!("cuda moe_mxfp4_grouped_proj_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(num_tokens * topk * n, dtype)?;
+        let meta = self.dsl_const_u32_slice(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (wfp, _gwf) = cuda_storage_ptr(w_fp4.0, w_fp4.1, DType::U32, &stream)?;
+            let (scp, _gsc) = cuda_storage_ptr(scales_e8m0.0, scales_e8m0.1, DType::U32, &stream)?;
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (offp, _goff) = cuda_storage_ptr(offsets.0, offsets.1, DType::U32, &stream)?;
+            let (rowp, _grow) = cuda_storage_ptr(rowids.0, rowids.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (mp, _gm) = meta.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<14>(
+                    artifact,
+                    &[wfp, scp, xp, offp, rowp, op, mp],
+                    ((n as u32).div_ceil(4), num_experts as u32, 1),
+                    (128, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, n, k);
         Ok(out)
     }
 }
