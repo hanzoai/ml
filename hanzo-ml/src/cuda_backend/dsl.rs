@@ -1087,7 +1087,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, total, 1);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            total,
+            1,
+        );
         Ok(out)
     }
 
@@ -1110,7 +1115,8 @@ impl CudaDevice {
         };
         let total = num_tokens * hidden;
         let mut out = self.alloc_dsl_float(total, dtype)?;
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
         let stream = self.cuda_stream();
         {
             let (xnp, _gx) = cuda_storage_ptr(xn.0, xn.1, dtype, &stream)?;
@@ -1126,7 +1132,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            num_tokens,
+        );
         Ok(out)
     }
 
@@ -1150,7 +1161,8 @@ impl CudaDevice {
         };
         let total = num_tokens * n_streams * hidden;
         let mut out = self.alloc_dsl_float(total, dtype)?;
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
         let stream = self.cuda_stream();
         {
             let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
@@ -1167,7 +1179,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            num_tokens,
+        );
         Ok(out)
     }
 
@@ -1191,7 +1208,8 @@ impl CudaDevice {
         };
         let total = num_tokens * n_streams * hidden;
         let mut out = self.alloc_dsl_float(total, dtype)?;
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
         let stream = self.cuda_stream();
         {
             let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
@@ -1208,7 +1226,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            num_tokens,
+        );
         Ok(out)
     }
 
@@ -1244,7 +1267,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, total, 1);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            total,
+            1,
+        );
         Ok(out)
     }
 
@@ -1282,7 +1310,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, rank + n_streams, num_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            rank + n_streams,
+            num_tokens,
+        );
         Ok((r_act, inj_gate))
     }
 
@@ -1324,7 +1357,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, rows);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            rows,
+        );
         Ok(out)
     }
 
@@ -1339,7 +1377,8 @@ impl CudaDevice {
     ) -> Result<(CudaStorage, CudaStorage)> {
         let mut out_idx = self.alloc_dsl_u32(num_tokens * topk)?;
         let mut out_sc = self.alloc_dsl_float(num_tokens * topk, DType::F32)?;
-        let dims = self.dsl_const_u32_slice(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
         let stream = self.cuda_stream();
         {
             let (lp, _gl) = cuda_storage_ptr(logits.0, logits.1, DType::F32, &stream)?;
@@ -1355,7 +1394,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "moe_route_f32", num_experts, num_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            "moe_route_f32",
+            num_experts,
+            num_tokens,
+        );
         Ok((out_idx, out_sc))
     }
 
@@ -1398,8 +1442,18 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "moe_bin_count_prefix_u32", num_experts, total);
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "moe_bin_scatter_u32", num_experts, total);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            "moe_bin_count_prefix_u32",
+            num_experts,
+            total,
+        );
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            "moe_bin_scatter_u32",
+            num_experts,
+            total,
+        );
         Ok((counts, offsets, cursor, rowids))
     }
 
@@ -1434,7 +1488,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, inter, rows);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            inter,
+            rows,
+        );
         Ok(out)
     }
 
@@ -1459,7 +1518,8 @@ impl CudaDevice {
         let total = num_tokens * hidden;
         let mut out = self.alloc_dsl_float(total, dtype)?;
         let has_shared = u32::from(shared.is_some());
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
         let stream = self.cuda_stream();
         {
             let (ep, _ge) = cuda_storage_ptr(experts.0, experts.1, dtype, &stream)?;
@@ -1482,7 +1542,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, num_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            num_tokens,
+        );
         Ok(out)
     }
 
@@ -1535,7 +1600,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, head_dim, rows);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            head_dim,
+            rows,
+        );
         Ok(out)
     }
 
@@ -1588,7 +1658,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, num_v_heads, 128);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            num_v_heads,
+            128,
+        );
         Ok(out)
     }
 }

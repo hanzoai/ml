@@ -4957,7 +4957,13 @@ impl VulkanDevice {
         let art2 = self.vk_dsl_name("moe_bin_scatter_u32", "moe_bin_scatter_u32_p64");
         self.dispatch_dsl_tracked(
             art1,
-            &[ids.buffer, counts.buffer, offsets.buffer, cursor.buffer, dims1.buffer],
+            &[
+                ids.buffer,
+                counts.buffer,
+                offsets.buffer,
+                cursor.buffer,
+                dims1.buffer,
+            ],
             &[1, 2, 3],
             (1, 1, 1),
             num_experts,
@@ -5016,7 +5022,13 @@ impl VulkanDevice {
         let artifact = self.vk_dsl_name("moe_weighted_combine_f32", "moe_weighted_combine_f32_p64");
         self.dispatch_dsl_tracked(
             artifact,
-            &[experts.buffer, scores.buffer, sh_buf, out.buffer, dims.buffer],
+            &[
+                experts.buffer,
+                scores.buffer,
+                sh_buf,
+                out.buffer,
+                dims.buffer,
+            ],
             &[3],
             ((total as u32).div_ceil(256), 1, 1),
             hidden,

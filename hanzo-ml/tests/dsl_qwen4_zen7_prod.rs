@@ -28,17 +28,15 @@ fn supported_dtypes(dev: &Device) -> Vec<(DType, f32)> {
     if dev.is_vulkan() {
         vec![(DType::F32, 1e-4)]
     } else {
-        vec![
-            (DType::F32, 1e-4),
-            (DType::F16, 5e-3),
-            (DType::BF16, 2e-2),
-        ]
+        vec![(DType::F32, 1e-4), (DType::F16, 5e-3), (DType::BF16, 2e-2)]
     }
 }
 
 fn det_vec(n: usize, seed: f32) -> Vec<f32> {
     (0..n)
-        .map(|i| (i as f32 * 0.3713 + seed).sin() * 0.8 + (i as f32 * 0.113 + seed * 2.0).cos() * 0.4)
+        .map(|i| {
+            (i as f32 * 0.3713 + seed).sin() * 0.8 + (i as f32 * 0.113 + seed * 2.0).cos() * 0.4
+        })
         .collect()
 }
 
@@ -61,18 +59,48 @@ fn qwen4_zen7_mul_sigmoid_parity() {
         let a_v = det_vec(1024, 1.0);
         let b_v = det_vec(1024, 2.0);
         // Test with nonzero narrow() offset (slice 256..1024)
-        let a_full = Tensor::from_vec(a_v.clone(), (4, 256), &dev).unwrap().to_dtype(dtype).unwrap();
-        let b_full = Tensor::from_vec(b_v.clone(), (4, 256), &dev).unwrap().to_dtype(dtype).unwrap();
+        let a_full = Tensor::from_vec(a_v.clone(), (4, 256), &dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let b_full = Tensor::from_vec(b_v.clone(), (4, 256), &dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
         let a = a_full.narrow(0, 1, 3).unwrap();
         let b = b_full.narrow(0, 1, 3).unwrap();
         assert_ne!(a.layout().start_offset(), 0);
-        let out = zen6::try_mul_sigmoid(&a, &b).unwrap().expect("expected GPU DSL");
+        let out = zen6::try_mul_sigmoid(&a, &b)
+            .unwrap()
+            .expect("expected GPU DSL");
         assert_eq!(out.dtype(), dtype);
         assert_eq!(out.dims(), &[3, 256]);
-        let got: Vec<f32> = out.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
-        let a_ref: Vec<f32> = a.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
-        let b_ref: Vec<f32> = b.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
-        let exp: Vec<f32> = a_ref.iter().zip(&b_ref).map(|(&x, &y)| (x as f64 * sigmoid_f64(y as f64)) as f32).collect();
+        let got: Vec<f32> = out
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        let a_ref: Vec<f32> = a
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        let b_ref: Vec<f32> = b
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        let exp: Vec<f32> = a_ref
+            .iter()
+            .zip(&b_ref)
+            .map(|(&x, &y)| (x as f64 * sigmoid_f64(y as f64)) as f32)
+            .collect();
         let diff = max_abs_diff(&got, &exp);
         assert!(diff <= tol, "mul_sigmoid {dtype:?} diff={diff} > {tol}");
     }
@@ -91,19 +119,38 @@ fn qwen4_zen7_hyper_connection_suite_parity() {
             .unwrap();
         let x = x_pad.narrow(0, 1, t).unwrap();
         let w = Tensor::from_vec(det_vec(s * h, 4.0), (s, h), &dev).unwrap();
-        let xn = zen6::try_hyper_rms_norm(&x, &w, eps).unwrap().expect("expected GPU DSL");
+        let xn = zen6::try_hyper_rms_norm(&x, &w, eps)
+            .unwrap()
+            .expect("expected GPU DSL");
         assert_eq!(xn.dims(), &[t, s, h]);
-        let xn_got = xn.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let x_ref = x.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let xn_got = xn
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let x_ref = x
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let w_ref = w.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         let mut xn_exp = vec![0.0f32; t * s * h];
         for tok in 0..t {
             for st in 0..s {
                 let row = (tok * s + st) * h;
-                let ms: f64 = x_ref[row..row + h].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / h as f64;
+                let ms: f64 = x_ref[row..row + h]
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    / h as f64;
                 let inv = 1.0 / (ms + eps as f64).sqrt();
                 for j in 0..h {
-                    xn_exp[row + j] = (x_ref[row + j] as f64 * inv * w_ref[st * h + j] as f64) as f32;
+                    xn_exp[row + j] =
+                        (x_ref[row + j] as f64 * inv * w_ref[st * h + j] as f64) as f32;
                 }
             }
         }
@@ -116,12 +163,32 @@ fn qwen4_zen7_hyper_connection_suite_parity() {
             .to_dtype(dtype)
             .unwrap();
         let di = di_pad.narrow(0, 1, t).unwrap();
-        let (r_act, inj_gate) = zen6::try_hyper_split_silu_inj(&di, rank, s).unwrap().expect("expected GPU DSL");
+        let (r_act, inj_gate) = zen6::try_hyper_split_silu_inj(&di, rank, s)
+            .unwrap()
+            .expect("expected GPU DSL");
         assert_eq!(r_act.dims(), &[t, rank]);
         assert_eq!(inj_gate.dims(), &[t, s]);
-        let di_ref = di.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let r_got = r_act.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let ig_got = inj_gate.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let di_ref = di
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let r_got = r_act
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let ig_got = inj_gate
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let mut r_exp = vec![0.0f32; t * rank];
         let mut ig_exp = vec![0.0f32; t * s];
         for tok in 0..t {
@@ -134,21 +201,55 @@ fn qwen4_zen7_hyper_connection_suite_parity() {
                 ig_exp[tok * s + st] = (2.0 * sigmoid_f64(v)) as f32;
             }
         }
-        assert!(max_abs_diff(&r_got, &r_exp) <= tol, "hyper_split_silu_inj r_act {dtype:?}");
-        assert!(max_abs_diff(&ig_got, &ig_exp) <= tol, "hyper_split_silu_inj inj_gate {dtype:?}");
+        assert!(
+            max_abs_diff(&r_got, &r_exp) <= tol,
+            "hyper_split_silu_inj r_act {dtype:?}"
+        );
+        assert!(
+            max_abs_diff(&ig_got, &ig_exp) <= tol,
+            "hyper_split_silu_inj inj_gate {dtype:?}"
+        );
 
         // 3. hyper_silu_div
         let r_only = di.narrow(1, 0, rank).unwrap().contiguous().unwrap();
-        let r_sd = zen6::try_hyper_silu_div(&r_only, s).unwrap().expect("expected GPU DSL");
-        let r_sd_got = r_sd.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        assert!(max_abs_diff(&r_sd_got, &r_exp) <= tol, "hyper_silu_div {dtype:?}");
+        let r_sd = zen6::try_hyper_silu_div(&r_only, s)
+            .unwrap()
+            .expect("expected GPU DSL");
+        let r_sd_got = r_sd
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(
+            max_abs_diff(&r_sd_got, &r_exp) <= tol,
+            "hyper_silu_div {dtype:?}"
+        );
 
         // 4. hyper_mean
-        let g = Tensor::from_vec(det_vec(t * s * h, 6.0), (t, s, h), &dev).unwrap().to_dtype(dtype).unwrap();
-        let u = zen6::try_hyper_mean(&xn, &g).unwrap().expect("expected GPU DSL");
+        let g = Tensor::from_vec(det_vec(t * s * h, 6.0), (t, s, h), &dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let u = zen6::try_hyper_mean(&xn, &g)
+            .unwrap()
+            .expect("expected GPU DSL");
         assert_eq!(u.dims(), &[t, h]);
-        let g_ref = g.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let u_got = u.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let g_ref = g
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let u_got = u
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let mut u_exp = vec![0.0f32; t * h];
         for tok in 0..t {
             for j in 0..h {
@@ -160,16 +261,44 @@ fn qwen4_zen7_hyper_connection_suite_parity() {
                 u_exp[tok * h + j] = (acc / s as f64) as f32;
             }
         }
-        assert!(max_abs_diff(&u_got, &u_exp) <= tol * 2.0, "hyper_mean {dtype:?}");
+        assert!(
+            max_abs_diff(&u_got, &u_exp) <= tol * 2.0,
+            "hyper_mean {dtype:?}"
+        );
 
         // 5. hyper_combine & hyper_combine_gated
-        let y = Tensor::from_vec(det_vec(t * h, 7.0), (t, h), &dev).unwrap().to_dtype(dtype).unwrap();
+        let y = Tensor::from_vec(det_vec(t * h, 7.0), (t, h), &dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
         let inj_raw = di.narrow(1, rank, s).unwrap().contiguous().unwrap();
-        let comb_raw = zen6::try_hyper_combine(&x, &y, &inj_raw).unwrap().expect("expected GPU DSL");
-        let comb_gated = zen6::try_hyper_combine_gated(&x, &y, &inj_gate).unwrap().expect("expected GPU DSL");
-        let c1 = comb_raw.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let c2 = comb_gated.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let y_ref = y.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let comb_raw = zen6::try_hyper_combine(&x, &y, &inj_raw)
+            .unwrap()
+            .expect("expected GPU DSL");
+        let comb_gated = zen6::try_hyper_combine_gated(&x, &y, &inj_gate)
+            .unwrap()
+            .expect("expected GPU DSL");
+        let c1 = comb_raw
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let c2 = comb_gated
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let y_ref = y
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let mut c_exp = vec![0.0f32; t * s * h];
         for tok in 0..t {
             for st in 0..s {
@@ -180,8 +309,14 @@ fn qwen4_zen7_hyper_connection_suite_parity() {
                 }
             }
         }
-        assert!(max_abs_diff(&c1, &c_exp) <= tol * 2.0, "hyper_combine {dtype:?}");
-        assert!(max_abs_diff(&c2, &c_exp) <= tol * 2.0, "hyper_combine_gated {dtype:?}");
+        assert!(
+            max_abs_diff(&c1, &c_exp) <= tol * 2.0,
+            "hyper_combine {dtype:?}"
+        );
+        assert!(
+            max_abs_diff(&c2, &c_exp) <= tol * 2.0,
+            "hyper_combine_gated {dtype:?}"
+        );
     }
 }
 
@@ -205,8 +340,20 @@ fn qwen4_zen7_qk_norm_partial_rope_parity() {
         let out = zen6::try_qk_norm_partial_rope(&x, &w, &cos, &sin, eps)
             .unwrap()
             .expect("expected GPU DSL");
-        let got = out.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let x_ref = x.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let got = out
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let x_ref = x
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let w_ref = w.to_vec1::<f32>().unwrap();
         let mut exp = vec![0.0f32; b * nh * seq * hd];
         for row in 0..(b * nh * seq) {
@@ -214,9 +361,15 @@ fn qwen4_zen7_qk_norm_partial_rope_parity() {
             let bi = (row / seq) / nh;
             let cs_base = (bi * seq + t) * half_rot;
             let base = row * hd;
-            let ms: f64 = x_ref[base..base + hd].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / hd as f64;
+            let ms: f64 = x_ref[base..base + hd]
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                / hd as f64;
             let inv = 1.0 / (ms + eps as f64).sqrt();
-            let normed: Vec<f64> = (0..hd).map(|j| x_ref[base + j] as f64 * inv * w_ref[j] as f64).collect();
+            let normed: Vec<f64> = (0..hd)
+                .map(|j| x_ref[base + j] as f64 * inv * w_ref[j] as f64)
+                .collect();
             for j in 0..half_rot {
                 let c = cos_v[cs_base + j] as f64;
                 let s = sin_v[cs_base + j] as f64;
@@ -230,7 +383,10 @@ fn qwen4_zen7_qk_norm_partial_rope_parity() {
             }
         }
         let diff = max_abs_diff(&got, &exp);
-        assert!(diff <= tol * 3.0, "qk_norm_partial_rope {dtype:?} diff={diff}");
+        assert!(
+            diff <= tol * 3.0,
+            "qk_norm_partial_rope {dtype:?} diff={diff}"
+        );
     }
 }
 
@@ -250,7 +406,8 @@ fn qwen4_zen7_gdn_decode_mixer_128_parity() {
 
     for (out_dtype, tol) in supported_dtypes(&dev) {
         for use_sigmoid in [false, true] {
-            let mixed_qkv = Tensor::from_vec(qkv_v.clone(), (1, 1, (2 * nk + nv) * d), &dev).unwrap();
+            let mixed_qkv =
+                Tensor::from_vec(qkv_v.clone(), (1, 1, (2 * nk + nv) * d), &dev).unwrap();
             let a = Tensor::from_vec(a_v.clone(), (1, 1, nv), &dev).unwrap();
             let b = Tensor::from_vec(b_v.clone(), (1, 1, nv), &dev).unwrap();
             let z = Tensor::from_vec(z_v.clone(), (1, 1, nv * d), &dev).unwrap();
@@ -279,7 +436,13 @@ fn qwen4_zen7_gdn_decode_mixer_128_parity() {
             assert_eq!(out.dtype(), out_dtype);
             assert_eq!(out.dims(), &[1, 1, nv * d]);
 
-            let got = out.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let got = out
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
             let st_got = state.flatten_all().unwrap().to_vec1::<f32>().unwrap();
 
             // Independent CPU f64 reference
@@ -291,8 +454,14 @@ fn qwen4_zen7_gdn_decode_mixer_128_parity() {
                 let q_off = kh * d;
                 let k_off = nk * d + kh * d;
                 let v_off = 2 * nk * d + vh * d;
-                let q_ss: f64 = qkv_v[q_off..q_off + d].iter().map(|&x| (x as f64).powi(2)).sum();
-                let k_ss: f64 = qkv_v[k_off..k_off + d].iter().map(|&x| (x as f64).powi(2)).sum();
+                let q_ss: f64 = qkv_v[q_off..q_off + d]
+                    .iter()
+                    .map(|&x| (x as f64).powi(2))
+                    .sum();
+                let k_ss: f64 = qkv_v[k_off..k_off + d]
+                    .iter()
+                    .map(|&x| (x as f64).powi(2))
+                    .sum();
                 let q_inv = scale / (q_ss + 1e-6).sqrt();
                 let k_inv = 1.0 / (k_ss + 1e-6).sqrt();
                 let q_n: Vec<f64> = (0..d).map(|i| qkv_v[q_off + i] as f64 * q_inv).collect();
@@ -366,14 +535,29 @@ fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
             let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
             let exps: Vec<f64> = row.iter().map(|&v| ((v as f64) - m).exp()).collect();
             let sum: f64 = exps.iter().sum();
-            let mut probs: Vec<(usize, f64)> = exps.iter().enumerate().map(|(i, &e)| (i, e / sum)).collect();
+            let mut probs: Vec<(usize, f64)> = exps
+                .iter()
+                .enumerate()
+                .map(|(i, &e)| (i, e / sum))
+                .collect();
             probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let top = &probs[..topk];
-            let renorm: f64 = if norm_topk { top.iter().map(|p| p.1).sum() } else { 1.0 };
+            let renorm: f64 = if norm_topk {
+                top.iter().map(|p| p.1).sum()
+            } else {
+                1.0
+            };
             for k in 0..topk {
-                assert_eq!(ids_v[tok * topk + k] as usize, top[k].0, "route idx tok={tok} k={k}");
+                assert_eq!(
+                    ids_v[tok * topk + k] as usize,
+                    top[k].0,
+                    "route idx tok={tok} k={k}"
+                );
                 let exp_sc = (top[k].1 / renorm) as f32;
-                assert!((sc_v[tok * topk + k] - exp_sc).abs() <= 1e-5, "route score tok={tok} k={k}");
+                assert!(
+                    (sc_v[tok * topk + k] - exp_sc).abs() <= 1e-5,
+                    "route score tok={tok} k={k}"
+                );
             }
         }
     }
@@ -400,7 +584,10 @@ fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
     for e in 0..bexp {
         assert_eq!(offsets_v[e], acc);
         acc += exp_counts[e];
-        assert_eq!(cursor_v[e], acc, "cursor[{e}] must equal end offset after scatter");
+        assert_eq!(
+            cursor_v[e], acc,
+            "cursor[{e}] must equal end offset after scatter"
+        );
     }
     assert_eq!(offsets_v[bexp], (bt * btopk) as u32);
     // Verify every (slot, token) pair appears exactly once and belongs to its bucket's expert
@@ -422,15 +609,33 @@ fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
     // 3. moe_swiglu_merged & moe_weighted_combine across all dtypes
     let (rows, inter, hidden) = (24usize, 128usize, 192usize);
     for (dtype, tol) in supported_dtypes(&dev) {
-        let gu_pad = Tensor::from_vec(det_vec((rows + 1) * 2 * inter, 19.0), (rows + 1, 2 * inter), &dev)
-            .unwrap()
-            .to_dtype(dtype)
-            .unwrap();
+        let gu_pad = Tensor::from_vec(
+            det_vec((rows + 1) * 2 * inter, 19.0),
+            (rows + 1, 2 * inter),
+            &dev,
+        )
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap();
         let gu = gu_pad.narrow(0, 1, rows).unwrap();
-        let sw = zen6::try_moe_swiglu_merged(&gu).unwrap().expect("expected GPU DSL");
+        let sw = zen6::try_moe_swiglu_merged(&gu)
+            .unwrap()
+            .expect("expected GPU DSL");
         assert_eq!(sw.dims(), &[rows, inter]);
-        let gu_ref = gu.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let sw_got = sw.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let gu_ref = gu
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let sw_got = sw
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let mut sw_exp = vec![0.0f32; rows * inter];
         for r in 0..rows {
             for i in 0..inter {
@@ -439,7 +644,10 @@ fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
                 sw_exp[r * inter + i] = (gv * sigmoid_f64(gv) * uv) as f32;
             }
         }
-        assert!(max_abs_diff(&sw_got, &sw_exp) <= tol * 2.0, "moe_swiglu_merged {dtype:?}");
+        assert!(
+            max_abs_diff(&sw_got, &sw_exp) <= tol * 2.0,
+            "moe_swiglu_merged {dtype:?}"
+        );
 
         let (ct, ck) = (6usize, 8usize);
         let exps = Tensor::from_vec(det_vec(ct * ck * hidden, 20.0), (ct, ck, hidden), &dev)
@@ -451,9 +659,21 @@ fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
             .unwrap()
             .to_dtype(dtype)
             .unwrap();
-        let exps_ref = exps.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let exps_ref = exps
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         let scs_ref = scs.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let sh_ref = sh.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let sh_ref = sh
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
 
         for with_shared in [false, true] {
             let out = zen6::try_moe_weighted_combine(&exps, &scs, with_shared.then_some(&sh))
@@ -461,13 +681,24 @@ fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
                 .expect("expected GPU DSL");
             assert_eq!(out.dtype(), dtype);
             assert_eq!(out.dims(), &[ct, hidden]);
-            let got = out.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let got = out
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
             let mut exp = vec![0.0f32; ct * hidden];
             for tok in 0..ct {
                 for h in 0..hidden {
-                    let mut acc = if with_shared { sh_ref[tok * hidden + h] as f64 } else { 0.0 };
+                    let mut acc = if with_shared {
+                        sh_ref[tok * hidden + h] as f64
+                    } else {
+                        0.0
+                    };
                     for k in 0..ck {
-                        acc += scs_ref[tok * ck + k] as f64 * exps_ref[(tok * ck + k) * hidden + h] as f64;
+                        acc += scs_ref[tok * ck + k] as f64
+                            * exps_ref[(tok * ck + k) * hidden + h] as f64;
                     }
                     exp[tok * hidden + h] = acc as f32;
                 }

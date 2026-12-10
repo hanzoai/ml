@@ -10,12 +10,7 @@ use crate::prelude::*;
 /// Fused gated-attention output: `out[i] = a[i] * sigmoid(b[i])` in F32, rounded once to `F`.
 /// `dims = [total_elements]`.
 #[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
-pub fn mul_sigmoid<F: Float>(
-    a: &Array<F>,
-    b: &Array<F>,
-    out: &mut Array<F>,
-    dims: &Array<u32>,
-) {
+pub fn mul_sigmoid<F: Float>(a: &Array<F>, b: &Array<F>, out: &mut Array<F>, dims: &Array<u32>) {
     let idx = ABSOLUTE_POS;
     if idx < dims[0] as usize {
         let bv = f32::cast_from(b[idx]);
@@ -28,12 +23,7 @@ pub fn mul_sigmoid<F: Float>(
 /// `out[t, h] = (1 / n_streams) * sum_{s=0..n_streams} sigmoid(g[t, s, h]) * xn[t, s, h]`.
 /// `dims = [num_tokens, n_streams, hidden]`.
 #[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
-pub fn hyper_mean<F: Float>(
-    xn: &Array<F>,
-    g: &Array<F>,
-    out: &mut Array<F>,
-    dims: &Array<u32>,
-) {
+pub fn hyper_mean<F: Float>(xn: &Array<F>, g: &Array<F>, out: &mut Array<F>, dims: &Array<u32>) {
     let num_tokens = dims[0] as usize;
     let n_streams = dims[1] as usize;
     let hidden = dims[2] as usize;
@@ -421,7 +411,11 @@ pub fn gdn_decode_mixer_128<F: Float>(
     let inv_rms = 1.0f32 / (y_tot / 128.0f32 + eps).sqrt();
 
     let z_sig = 1.0f32 / (1.0f32 + (-zv).exp());
-    let gate = if use_sigmoid != 0u32 { z_sig } else { zv * z_sig };
+    let gate = if use_sigmoid != 0u32 {
+        z_sig
+    } else {
+        zv * z_sig
+    };
     out[vh * 128usize + tid] = F::cast_from(y_val * inv_rms * norm_w[tid] * gate);
 }
 
@@ -686,10 +680,7 @@ pub fn gdn_decode_mixer_128_run<Out: Float + CubeElement, R: Runtime>(
     let out_n = num_v_heads * 128;
     let oh = client.create_from_slice(&vec![0u8; out_n * std::mem::size_of::<Out>()]);
     let ch = client.create_from_slice(f32::as_bytes(&[eps]));
-    let dh = client.create_from_slice(u32::as_bytes(&[
-        num_k_heads as u32,
-        u32::from(use_sigmoid),
-    ]));
+    let dh = client.create_from_slice(u32::as_bytes(&[num_k_heads as u32, u32::from(use_sigmoid)]));
     unsafe {
         gdn_decode_mixer_128::launch_unchecked::<Out, R>(
             client,
@@ -855,11 +846,7 @@ pub fn moe_bin_scatter(
 /// Eliminates two `.narrow().contiguous()` copies + separate `silu` and `mul` kernels.
 /// `dims = [rows, inter]`.
 #[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
-pub fn moe_swiglu_merged<F: Float>(
-    gate_up: &Array<F>,
-    out: &mut Array<F>,
-    dims: &Array<u32>,
-) {
+pub fn moe_swiglu_merged<F: Float>(gate_up: &Array<F>, out: &mut Array<F>, dims: &Array<u32>) {
     let rows = dims[0] as usize;
     let inter = dims[1] as usize;
     let total = rows * inter;

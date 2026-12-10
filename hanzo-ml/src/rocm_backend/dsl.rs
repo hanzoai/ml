@@ -923,7 +923,8 @@ impl RocmDevice {
         };
         let total = num_tokens * hidden;
         let out = self.alloc_dsl_float(total, dtype)?;
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
         let xnp = rocm_storage_ptr(xn.0, xn.1, dtype)?;
         let gp = rocm_storage_ptr(g.0, g.1, dtype)?;
         let op = rocm_storage_ptr(&out, 0, dtype)?;
@@ -960,7 +961,8 @@ impl RocmDevice {
         };
         let total = num_tokens * n_streams * hidden;
         let out = self.alloc_dsl_float(total, dtype)?;
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
         let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
         let yp = rocm_storage_ptr(y.0, y.1, dtype)?;
         let ip = rocm_storage_ptr(inj.0, inj.1, dtype)?;
@@ -998,7 +1000,8 @@ impl RocmDevice {
         };
         let total = num_tokens * n_streams * hidden;
         let out = self.alloc_dsl_float(total, dtype)?;
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
         let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
         let yp = rocm_storage_ptr(y.0, y.1, dtype)?;
         let gp = rocm_storage_ptr(gate.0, gate.1, dtype)?;
@@ -1134,7 +1137,8 @@ impl RocmDevice {
     ) -> Result<(RocmStorage, RocmStorage)> {
         let out_idx = self.alloc_dsl_u32(num_tokens * topk)?;
         let out_sc = self.alloc_dsl_float(num_tokens * topk, DType::F32)?;
-        let dims = self.dsl_const_u32_slice(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
         let art = kernel_hip("moe_route_f32")?;
         let block_x = parse_launch_bounds_x(art.hip).unwrap_or(32);
         let lp = rocm_storage_ptr(logits.0, logits.1, DType::F32)?;
@@ -1244,7 +1248,8 @@ impl RocmDevice {
         let total = num_tokens * hidden;
         let out = self.alloc_dsl_float(total, dtype)?;
         let has_shared = u32::from(shared.is_some());
-        let dims = self.dsl_const_u32_slice(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
+        let dims =
+            self.dsl_const_u32_slice(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
         let ep = rocm_storage_ptr(experts.0, experts.1, dtype)?;
         let scp = rocm_storage_ptr(scores.0, scores.1, DType::F32)?;
         let shp = match shared {

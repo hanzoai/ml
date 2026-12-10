@@ -83,8 +83,18 @@ pub fn try_mul_sigmoid(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
             let (Storage::Cuda(as_), Storage::Cuda(bs)) = (&*as_, &*bs) else {
                 return Ok(None);
             };
-            let out = dev.mul_sigmoid_dsl(dtype, (as_, al.start_offset()), (bs, bl.start_offset()), total)?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), shape, BackpropOp::none(), false)))
+            let out = dev.mul_sigmoid_dsl(
+                dtype,
+                (as_, al.start_offset()),
+                (bs, bl.start_offset()),
+                total,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -95,8 +105,18 @@ pub fn try_mul_sigmoid(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
             let (Storage::Rocm(as_), Storage::Rocm(bs)) = (&*as_, &*bs) else {
                 return Ok(None);
             };
-            let out = dev.mul_sigmoid_dsl(dtype, (as_, al.start_offset()), (bs, bl.start_offset()), total)?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), shape, BackpropOp::none(), false)))
+            let out = dev.mul_sigmoid_dsl(
+                dtype,
+                (as_, al.start_offset()),
+                (bs, bl.start_offset()),
+                total,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -119,7 +139,12 @@ pub fn try_mul_sigmoid(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -134,7 +159,12 @@ pub fn try_mul_sigmoid(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
                 return Ok(None);
             };
             let out = dev.mul_sigmoid_dsl(as_, bs, total)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -187,7 +217,12 @@ pub fn try_hyper_rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Optio
                 hidden,
                 eps,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -207,7 +242,12 @@ pub fn try_hyper_rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Optio
                 hidden,
                 eps,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -233,7 +273,12 @@ pub fn try_hyper_rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Optio
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -248,7 +293,12 @@ pub fn try_hyper_rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Optio
                 return Ok(None);
             };
             let out = dev.hyper_rms_norm_dsl(xs, ws, num_tokens, n_streams, hidden, eps)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -299,7 +349,12 @@ pub fn try_hyper_mean(xn: &Tensor, g: &Tensor) -> Result<Option<Tensor>> {
                 n_streams,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -318,7 +373,12 @@ pub fn try_hyper_mean(xn: &Tensor, g: &Tensor) -> Result<Option<Tensor>> {
                 n_streams,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -343,7 +403,12 @@ pub fn try_hyper_mean(xn: &Tensor, g: &Tensor) -> Result<Option<Tensor>> {
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -358,7 +423,12 @@ pub fn try_hyper_mean(xn: &Tensor, g: &Tensor) -> Result<Option<Tensor>> {
                 return Ok(None);
             };
             let out = dev.hyper_mean_dsl(xns, gs, num_tokens, n_streams, hidden)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -388,7 +458,12 @@ pub fn try_hyper_silu_div(r: &Tensor, n_streams: usize) -> Result<Option<Tensor>
                 return Ok(None);
             };
             let out = dev.hyper_silu_div_dsl(dtype, (rs, rl.start_offset()), total, inv_n)?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -398,7 +473,12 @@ pub fn try_hyper_silu_div(r: &Tensor, n_streams: usize) -> Result<Option<Tensor>
                 return Ok(None);
             };
             let out = dev.hyper_silu_div_dsl(dtype, (rs, rl.start_offset()), total, inv_n)?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -410,10 +490,21 @@ pub fn try_hyper_silu_div(r: &Tensor, n_streams: usize) -> Result<Option<Tensor>
                 let Storage::Metal(rs) = &*rs else {
                     return Ok(None);
                 };
-                dev.hyper_silu_div_dsl(dtype, (rs.buffer(), rl.start_offset() * eb), (&out_buf, 0), total, inv_n)?;
+                dev.hyper_silu_div_dsl(
+                    dtype,
+                    (rs.buffer(), rl.start_offset() * eb),
+                    (&out_buf, 0),
+                    total,
+                    inv_n,
+                )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -426,7 +517,12 @@ pub fn try_hyper_silu_div(r: &Tensor, n_streams: usize) -> Result<Option<Tensor>
                 return Ok(None);
             };
             let out = dev.hyper_silu_div_dsl(rs, total, inv_n)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -470,7 +566,13 @@ pub fn try_hyper_split_silu_inj(
             let Storage::Cuda(dis) = &*dis else {
                 return Ok(None);
             };
-            let (rs, gs) = dev.hyper_split_silu_inj_dsl(dtype, (dis, dil.start_offset()), num_tokens, rank, n_streams)?;
+            let (rs, gs) = dev.hyper_split_silu_inj_dsl(
+                dtype,
+                (dis, dil.start_offset()),
+                num_tokens,
+                rank,
+                n_streams,
+            )?;
             Ok(Some((
                 Tensor::from_storage(Storage::Cuda(rs), r_shape, BackpropOp::none(), false),
                 Tensor::from_storage(Storage::Cuda(gs), g_shape, BackpropOp::none(), false),
@@ -483,7 +585,13 @@ pub fn try_hyper_split_silu_inj(
             let Storage::Rocm(dis) = &*dis else {
                 return Ok(None);
             };
-            let (rs, gs) = dev.hyper_split_silu_inj_dsl(dtype, (dis, dil.start_offset()), num_tokens, rank, n_streams)?;
+            let (rs, gs) = dev.hyper_split_silu_inj_dsl(
+                dtype,
+                (dis, dil.start_offset()),
+                num_tokens,
+                rank,
+                n_streams,
+            )?;
             Ok(Some((
                 Tensor::from_storage(Storage::Rocm(rs), r_shape, BackpropOp::none(), false),
                 Tensor::from_storage(Storage::Rocm(gs), g_shape, BackpropOp::none(), false),
@@ -574,7 +682,8 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
             let (xs, xl) = xc.storage_and_layout();
             let (ys, yl) = yc.storage_and_layout();
             let (is_, il) = ic.storage_and_layout();
-            let (Storage::Cuda(xs), Storage::Cuda(ys), Storage::Cuda(is_)) = (&*xs, &*ys, &*is_) else {
+            let (Storage::Cuda(xs), Storage::Cuda(ys), Storage::Cuda(is_)) = (&*xs, &*ys, &*is_)
+            else {
                 return Ok(None);
             };
             let out = dev.hyper_combine_dsl(
@@ -586,7 +695,12 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
                 n_streams,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -596,7 +710,8 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
             let (xs, xl) = xc.storage_and_layout();
             let (ys, yl) = yc.storage_and_layout();
             let (is_, il) = ic.storage_and_layout();
-            let (Storage::Rocm(xs), Storage::Rocm(ys), Storage::Rocm(is_)) = (&*xs, &*ys, &*is_) else {
+            let (Storage::Rocm(xs), Storage::Rocm(ys), Storage::Rocm(is_)) = (&*xs, &*ys, &*is_)
+            else {
                 return Ok(None);
             };
             let out = dev.hyper_combine_dsl(
@@ -608,7 +723,12 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
                 n_streams,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -621,7 +741,9 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
                 let (xs, xl) = xc.storage_and_layout();
                 let (ys, yl) = yc.storage_and_layout();
                 let (is_, il) = ic.storage_and_layout();
-                let (Storage::Metal(xs), Storage::Metal(ys), Storage::Metal(is_)) = (&*xs, &*ys, &*is_) else {
+                let (Storage::Metal(xs), Storage::Metal(ys), Storage::Metal(is_)) =
+                    (&*xs, &*ys, &*is_)
+                else {
                     return Ok(None);
                 };
                 dev.hyper_combine_dsl(
@@ -636,7 +758,12 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -649,11 +776,18 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
             let (xs, _) = xc.storage_and_layout();
             let (ys, _) = yc.storage_and_layout();
             let (is_, _) = ic.storage_and_layout();
-            let (Storage::Vulkan(xs), Storage::Vulkan(ys), Storage::Vulkan(is_)) = (&*xs, &*ys, &*is_) else {
+            let (Storage::Vulkan(xs), Storage::Vulkan(ys), Storage::Vulkan(is_)) =
+                (&*xs, &*ys, &*is_)
+            else {
                 return Ok(None);
             };
             let out = dev.hyper_combine_dsl(xs, ys, is_, num_tokens, n_streams, hidden)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -696,7 +830,8 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
             let (xs, xl) = xc.storage_and_layout();
             let (ys, yl) = yc.storage_and_layout();
             let (gs, gl) = gc.storage_and_layout();
-            let (Storage::Cuda(xs), Storage::Cuda(ys), Storage::Cuda(gs)) = (&*xs, &*ys, &*gs) else {
+            let (Storage::Cuda(xs), Storage::Cuda(ys), Storage::Cuda(gs)) = (&*xs, &*ys, &*gs)
+            else {
                 return Ok(None);
             };
             let out = dev.hyper_combine_gated_dsl(
@@ -708,7 +843,12 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
                 n_streams,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -718,7 +858,8 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
             let (xs, xl) = xc.storage_and_layout();
             let (ys, yl) = yc.storage_and_layout();
             let (gs, gl) = gc.storage_and_layout();
-            let (Storage::Rocm(xs), Storage::Rocm(ys), Storage::Rocm(gs)) = (&*xs, &*ys, &*gs) else {
+            let (Storage::Rocm(xs), Storage::Rocm(ys), Storage::Rocm(gs)) = (&*xs, &*ys, &*gs)
+            else {
                 return Ok(None);
             };
             let out = dev.hyper_combine_gated_dsl(
@@ -730,7 +871,12 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
                 n_streams,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -743,7 +889,9 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
                 let (xs, xl) = xc.storage_and_layout();
                 let (ys, yl) = yc.storage_and_layout();
                 let (gs, gl) = gc.storage_and_layout();
-                let (Storage::Metal(xs), Storage::Metal(ys), Storage::Metal(gs)) = (&*xs, &*ys, &*gs) else {
+                let (Storage::Metal(xs), Storage::Metal(ys), Storage::Metal(gs)) =
+                    (&*xs, &*ys, &*gs)
+                else {
                     return Ok(None);
                 };
                 dev.hyper_combine_gated_dsl(
@@ -758,7 +906,12 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -771,11 +924,18 @@ pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
             let (xs, _) = xc.storage_and_layout();
             let (ys, _) = yc.storage_and_layout();
             let (gs, _) = gc.storage_and_layout();
-            let (Storage::Vulkan(xs), Storage::Vulkan(ys), Storage::Vulkan(gs)) = (&*xs, &*ys, &*gs) else {
+            let (Storage::Vulkan(xs), Storage::Vulkan(ys), Storage::Vulkan(gs)) =
+                (&*xs, &*ys, &*gs)
+            else {
                 return Ok(None);
             };
             let out = dev.hyper_combine_gated_dsl(xs, ys, gs, num_tokens, n_streams, hidden)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -850,7 +1010,12 @@ pub fn try_qk_norm_partial_rope(
                 half_rot,
                 eps,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -880,7 +1045,12 @@ pub fn try_qk_norm_partial_rope(
                 half_rot,
                 eps,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -895,8 +1065,12 @@ pub fn try_qk_norm_partial_rope(
                 let (ws, wl) = wc.storage_and_layout();
                 let (cs, cl) = cc.storage_and_layout();
                 let (ss, sl) = sc.storage_and_layout();
-                let (Storage::Metal(xs), Storage::Metal(ws), Storage::Metal(cs), Storage::Metal(ss)) =
-                    (&*xs, &*ws, &*cs, &*ss)
+                let (
+                    Storage::Metal(xs),
+                    Storage::Metal(ws),
+                    Storage::Metal(cs),
+                    Storage::Metal(ss),
+                ) = (&*xs, &*ws, &*cs, &*ss)
                 else {
                     return Ok(None);
                 };
@@ -916,7 +1090,12 @@ pub fn try_qk_norm_partial_rope(
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -931,15 +1110,24 @@ pub fn try_qk_norm_partial_rope(
             let (ws, _) = wc.storage_and_layout();
             let (cs, _) = cc.storage_and_layout();
             let (ss, _) = sc.storage_and_layout();
-            let (Storage::Vulkan(xs), Storage::Vulkan(ws), Storage::Vulkan(cs), Storage::Vulkan(ss)) =
-                (&*xs, &*ws, &*cs, &*ss)
+            let (
+                Storage::Vulkan(xs),
+                Storage::Vulkan(ws),
+                Storage::Vulkan(cs),
+                Storage::Vulkan(ss),
+            ) = (&*xs, &*ws, &*cs, &*ss)
             else {
                 return Ok(None);
             };
             let out = dev.qk_norm_partial_rope_dsl(
                 xs, ws, cs, ss, batch, n_heads, seq_len, head_dim, half_rot, eps,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -1035,7 +1223,12 @@ pub fn try_gdn_decode_mixer_128(
                 eps,
                 use_sigmoid,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -1085,7 +1278,12 @@ pub fn try_gdn_decode_mixer_128(
                 eps,
                 use_sigmoid,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -1141,7 +1339,12 @@ pub fn try_gdn_decode_mixer_128(
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), out_elems, out_dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -1180,9 +1383,25 @@ pub fn try_gdn_decode_mixer_128(
                 return Ok(None);
             };
             let out = dev.gdn_decode_mixer_128_dsl(
-                qkvs, as_, bs, zs, neas, dts, nws, sts, num_k_heads, num_v_heads, eps, use_sigmoid,
+                qkvs,
+                as_,
+                bs,
+                zs,
+                neas,
+                dts,
+                nws,
+                sts,
+                num_k_heads,
+                num_v_heads,
+                eps,
+                use_sigmoid,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -1217,7 +1436,13 @@ pub fn try_moe_route(
             let Storage::Cuda(ls) = &*ls else {
                 return Ok(None);
             };
-            let (idx_s, sc_s) = dev.moe_route_dsl((ls, ll.start_offset()), num_tokens, num_experts, topk, norm_topk)?;
+            let (idx_s, sc_s) = dev.moe_route_dsl(
+                (ls, ll.start_offset()),
+                num_tokens,
+                num_experts,
+                topk,
+                norm_topk,
+            )?;
             Ok(Some((
                 Tensor::from_storage(Storage::Cuda(idx_s), out_shape, BackpropOp::none(), false),
                 Tensor::from_storage(Storage::Cuda(sc_s), out_shape, BackpropOp::none(), false),
@@ -1230,7 +1455,13 @@ pub fn try_moe_route(
             let Storage::Rocm(ls) = &*ls else {
                 return Ok(None);
             };
-            let (idx_s, sc_s) = dev.moe_route_dsl((ls, ll.start_offset()), num_tokens, num_experts, topk, norm_topk)?;
+            let (idx_s, sc_s) = dev.moe_route_dsl(
+                (ls, ll.start_offset()),
+                num_tokens,
+                num_experts,
+                topk,
+                norm_topk,
+            )?;
             Ok(Some((
                 Tensor::from_storage(Storage::Rocm(idx_s), out_shape, BackpropOp::none(), false),
                 Tensor::from_storage(Storage::Rocm(sc_s), out_shape, BackpropOp::none(), false),
@@ -1256,7 +1487,8 @@ pub fn try_moe_route(
                     norm_topk,
                 )?;
             }
-            let idx_s = crate::MetalStorage::new(idx_buf, dev.clone(), num_tokens * topk, DType::U32);
+            let idx_s =
+                crate::MetalStorage::new(idx_buf, dev.clone(), num_tokens * topk, DType::U32);
             let sc_s = crate::MetalStorage::new(sc_buf, dev.clone(), num_tokens * topk, DType::F32);
             Ok(Some((
                 Tensor::from_storage(Storage::Metal(idx_s), out_shape, BackpropOp::none(), false),
@@ -1296,7 +1528,12 @@ pub fn try_moe_bin_ids(
         [t, k] => (*t, *k),
         _ => return Ok(None),
     };
-    if num_tokens == 0 || topk == 0 || num_experts == 0 || num_experts > 512 || ids.dtype() != DType::U32 {
+    if num_tokens == 0
+        || topk == 0
+        || num_experts == 0
+        || num_experts > 512
+        || ids.dtype() != DType::U32
+    {
         return Ok(None);
     }
     let total = num_tokens * topk;
@@ -1311,9 +1548,24 @@ pub fn try_moe_bin_ids(
             let (counts, offsets, cursor, rowids) =
                 dev.moe_bin_ids_dsl((is_, il.start_offset()), num_tokens, topk, num_experts)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Cuda(counts), num_experts, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Cuda(offsets), num_experts + 1, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Cuda(cursor), num_experts, BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Cuda(counts),
+                    num_experts,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Cuda(offsets),
+                    num_experts + 1,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Cuda(cursor),
+                    num_experts,
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Cuda(rowids), (total, 2), BackpropOp::none(), false),
             )))
         }
@@ -1327,9 +1579,24 @@ pub fn try_moe_bin_ids(
             let (counts, offsets, cursor, rowids) =
                 dev.moe_bin_ids_dsl((is_, il.start_offset()), num_tokens, topk, num_experts)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Rocm(counts), num_experts, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Rocm(offsets), num_experts + 1, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Rocm(cursor), num_experts, BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Rocm(counts),
+                    num_experts,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Rocm(offsets),
+                    num_experts + 1,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Rocm(cursor),
+                    num_experts,
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Rocm(rowids), (total, 2), BackpropOp::none(), false),
             )))
         }
@@ -1358,25 +1625,45 @@ pub fn try_moe_bin_ids(
             }
             Ok(Some((
                 Tensor::from_storage(
-                    Storage::Metal(crate::MetalStorage::new(counts_b, dev.clone(), num_experts, DType::U32)),
+                    Storage::Metal(crate::MetalStorage::new(
+                        counts_b,
+                        dev.clone(),
+                        num_experts,
+                        DType::U32,
+                    )),
                     num_experts,
                     BackpropOp::none(),
                     false,
                 ),
                 Tensor::from_storage(
-                    Storage::Metal(crate::MetalStorage::new(offsets_b, dev.clone(), num_experts + 1, DType::U32)),
+                    Storage::Metal(crate::MetalStorage::new(
+                        offsets_b,
+                        dev.clone(),
+                        num_experts + 1,
+                        DType::U32,
+                    )),
                     num_experts + 1,
                     BackpropOp::none(),
                     false,
                 ),
                 Tensor::from_storage(
-                    Storage::Metal(crate::MetalStorage::new(cursor_b, dev.clone(), num_experts, DType::U32)),
+                    Storage::Metal(crate::MetalStorage::new(
+                        cursor_b,
+                        dev.clone(),
+                        num_experts,
+                        DType::U32,
+                    )),
                     num_experts,
                     BackpropOp::none(),
                     false,
                 ),
                 Tensor::from_storage(
-                    Storage::Metal(crate::MetalStorage::new(rowids_b, dev.clone(), total * 2, DType::U32)),
+                    Storage::Metal(crate::MetalStorage::new(
+                        rowids_b,
+                        dev.clone(),
+                        total * 2,
+                        DType::U32,
+                    )),
                     (total, 2),
                     BackpropOp::none(),
                     false,
@@ -1393,10 +1680,30 @@ pub fn try_moe_bin_ids(
             let (counts, offsets, cursor, rowids) =
                 dev.moe_bin_ids_dsl(is_, num_tokens, topk, num_experts)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Vulkan(counts), num_experts, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Vulkan(offsets), num_experts + 1, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Vulkan(cursor), num_experts, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Vulkan(rowids), (total, 2), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Vulkan(counts),
+                    num_experts,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Vulkan(offsets),
+                    num_experts + 1,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Vulkan(cursor),
+                    num_experts,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Vulkan(rowids),
+                    (total, 2),
+                    BackpropOp::none(),
+                    false,
+                ),
             )))
         }
         _ => Ok(None),
@@ -1414,7 +1721,7 @@ pub fn try_moe_swiglu_merged(gate_up: &Tensor) -> Result<Option<Tensor>> {
         return Ok(None);
     }
     let dims = gate_up.dims();
-    if dims.is_empty() || dims[dims.len() - 1] == 0 || dims[dims.len() - 1] % 2 != 0 {
+    if dims.is_empty() || dims[dims.len() - 1] == 0 || !dims[dims.len() - 1].is_multiple_of(2) {
         return Ok(None);
     }
     let inter = dims[dims.len() - 1] / 2;
@@ -1435,7 +1742,12 @@ pub fn try_moe_swiglu_merged(gate_up: &Tensor) -> Result<Option<Tensor>> {
                 return Ok(None);
             };
             let out = dev.moe_swiglu_merged_dsl(dtype, (gs, gl.start_offset()), rows, inter)?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -1445,7 +1757,12 @@ pub fn try_moe_swiglu_merged(gate_up: &Tensor) -> Result<Option<Tensor>> {
                 return Ok(None);
             };
             let out = dev.moe_swiglu_merged_dsl(dtype, (gs, gl.start_offset()), rows, inter)?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -1466,7 +1783,12 @@ pub fn try_moe_swiglu_merged(gate_up: &Tensor) -> Result<Option<Tensor>> {
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), total, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -1479,7 +1801,12 @@ pub fn try_moe_swiglu_merged(gate_up: &Tensor) -> Result<Option<Tensor>> {
                 return Ok(None);
             };
             let out = dev.moe_swiglu_merged_dsl(gs, rows, inter)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
@@ -1547,7 +1874,12 @@ pub fn try_moe_weighted_combine(
                 topk,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Cuda(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "rocm")]
         crate::Device::Rocm(dev) => {
@@ -1579,7 +1911,12 @@ pub fn try_moe_weighted_combine(
                 topk,
                 hidden,
             )?;
-            Ok(Some(Tensor::from_storage(Storage::Rocm(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
@@ -1590,7 +1927,8 @@ pub fn try_moe_weighted_combine(
                 None => None,
             };
             let eb = dtype.size_in_bytes();
-            let out_buf = dev.new_buffer(num_tokens * hidden, dtype, "moe_weighted_combine_dsl_out")?;
+            let out_buf =
+                dev.new_buffer(num_tokens * hidden, dtype, "moe_weighted_combine_dsl_out")?;
             {
                 let (es, el) = ec.storage_and_layout();
                 let (scs, scl) = scc.storage_and_layout();
@@ -1617,7 +1955,12 @@ pub fn try_moe_weighted_combine(
                 )?;
             }
             let out_s = crate::MetalStorage::new(out_buf, dev.clone(), num_tokens * hidden, dtype);
-            Ok(Some(Tensor::from_storage(Storage::Metal(out_s), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
@@ -1644,7 +1987,12 @@ pub fn try_moe_weighted_combine(
                 None => None,
             };
             let out = dev.moe_weighted_combine_dsl(es, scs, sh_arg, num_tokens, topk, hidden)?;
-            Ok(Some(Tensor::from_storage(Storage::Vulkan(out), out_shape, BackpropOp::none(), false)))
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
         }
         _ => Ok(None),
     }
