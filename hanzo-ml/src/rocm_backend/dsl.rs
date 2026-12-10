@@ -199,6 +199,16 @@ rocm_dsl_artifacts! {
     "gdn_scan_trail_io_k64_v64_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k64_v64_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k64_v64_bf16" => "gdn_scan_trail_io_f_",
+    "ple_ngram_hash_u32" => "ple_ngram_hash",
+    "ple_gate_norm_f32" => "ple_gate_norm_f_f32",
+    "ple_gate_norm_f16" => "ple_gate_norm_f_",
+    "ple_gate_norm_bf16" => "ple_gate_norm_f_",
+    "ple_dilated_conv_silu_add_f32" => "ple_dilated_conv_silu_add_f_f32",
+    "ple_dilated_conv_silu_add_f16" => "ple_dilated_conv_silu_add_f_",
+    "ple_dilated_conv_silu_add_bf16" => "ple_dilated_conv_silu_add_f_",
+    "ple_fp8_gather_overlay_f32" => "ple_fp8_gather_overlay_f_f32",
+    "ple_fp8_gather_overlay_f16" => "ple_fp8_gather_overlay_f_",
+    "ple_fp8_gather_overlay_bf16" => "ple_fp8_gather_overlay_f_",
 }
 
 /// Compute exact dynamic shared memory bytes declared by cubecl's `// Shared array size: N, B bytes`
@@ -1604,6 +1614,208 @@ impl RocmDevice {
         }
         dsl::note_dispatch(QkImpl::Dsl, artifact, bh_total, seq_len);
         Ok((out, trail))
+    }
+
+    /// Canonical DSL `ple_ngram_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_ngram_hash_dsl(
+        &self,
+        seq: (&RocmStorage, usize),
+        mult_lo: (&RocmStorage, usize),
+        mult_hi: (&RocmStorage, usize),
+        sizes: (&RocmStorage, usize),
+        offsets: (&RocmStorage, usize),
+        batch: usize,
+        seq_len: usize,
+        order: usize,
+        heads: usize,
+        eos: u32,
+    ) -> Result<RocmStorage> {
+        let total_tokens = batch * seq_len;
+        let total_heads = (order - 1) * heads;
+        let out = self.alloc_dsl_u32(total_tokens * total_heads)?;
+        let dims = self.dsl_const_u32_slice(&[
+            batch as u32,
+            seq_len as u32,
+            order as u32,
+            heads as u32,
+            eos,
+        ])?;
+        let sp = rocm_storage_ptr(seq.0, seq.1, DType::U32)?;
+        let mlp = rocm_storage_ptr(mult_lo.0, mult_lo.1, DType::U32)?;
+        let mhp = rocm_storage_ptr(mult_hi.0, mult_hi.1, DType::U32)?;
+        let szp = rocm_storage_ptr(sizes.0, sizes.1, DType::U32)?;
+        let offp = rocm_storage_ptr(offsets.0, offsets.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, DType::U32)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                "ple_ngram_hash_u32",
+                &[sp, mlp, mhp, szp, offp, op, dims.as_ptr()],
+                ((total_tokens as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, "ple_ngram_hash_u32", total_heads, total_tokens);
+        Ok(out)
+    }
+
+    /// Canonical DSL `ple_gate_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm_dsl(
+        &self,
+        dtype: DType,
+        x: (&RocmStorage, usize),
+        key: (&RocmStorage, usize),
+        value: (&RocmStorage, usize),
+        norm_query: (&RocmStorage, usize),
+        norm_key: (&RocmStorage, usize),
+        norm_conv: (&RocmStorage, usize),
+        tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(RocmStorage, RocmStorage)> {
+        let artifact = match dtype {
+            DType::F32 => "ple_gate_norm_f32",
+            DType::F16 => "ple_gate_norm_f16",
+            DType::BF16 => "ple_gate_norm_bf16",
+            other => crate::bail!("rocm ple_gate_norm_dsl: unsupported dtype {other:?}"),
+        };
+        let total = tokens * n_streams * hidden;
+        let gv = self.alloc_dsl_float(total, dtype)?;
+        let u = self.alloc_dsl_float(total, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[tokens as u32, n_streams as u32, hidden as u32])?;
+        let xp = rocm_storage_ptr(x.0, x.1, dtype)?;
+        let kp = rocm_storage_ptr(key.0, key.1, dtype)?;
+        let vp = rocm_storage_ptr(value.0, value.1, dtype)?;
+        let nqp = rocm_storage_ptr(norm_query.0, norm_query.1, DType::F32)?;
+        let nkp = rocm_storage_ptr(norm_key.0, norm_key.1, DType::F32)?;
+        let ncp = rocm_storage_ptr(norm_conv.0, norm_conv.1, DType::F32)?;
+        let gvp = rocm_storage_ptr(&gv, 0, dtype)?;
+        let up = rocm_storage_ptr(&u, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[xp, kp, vp, nqp, nkp, ncp, gvp, up, cfg.as_ptr(), dims.as_ptr()],
+                ((tokens * n_streams) as u32, 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, hidden, tokens * n_streams);
+        Ok((gv, u))
+    }
+
+    /// Canonical DSL `ple_dilated_conv_silu_add`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_add_dsl(
+        &self,
+        dtype: DType,
+        u: (&RocmStorage, usize),
+        gv: (&RocmStorage, usize),
+        conv_w: (&RocmStorage, usize),
+        state_in: (&RocmStorage, usize),
+        batch: usize,
+        seq_len: usize,
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+        has_state: bool,
+        record_trail: bool,
+    ) -> Result<(RocmStorage, RocmStorage, Option<RocmStorage>)> {
+        let artifact = match dtype {
+            DType::F32 => "ple_dilated_conv_silu_add_f32",
+            DType::F16 => "ple_dilated_conv_silu_add_f16",
+            DType::BF16 => "ple_dilated_conv_silu_add_bf16",
+            other => crate::bail!("rocm ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}"),
+        };
+        let total = batch * seq_len * channels;
+        let rows = (kernel - 1) * dilation;
+        let state_out = self.alloc_dsl_float(batch * channels * rows, dtype)?;
+        let delta = self.alloc_dsl_float(total, DType::F32)?;
+        let trail_elems = if record_trail {
+            seq_len * batch * channels * rows
+        } else {
+            1
+        };
+        let trail = self.alloc_dsl_float(trail_elems, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[
+            batch as u32,
+            seq_len as u32,
+            channels as u32,
+            kernel as u32,
+            dilation as u32,
+            u32::from(has_state),
+            u32::from(record_trail),
+        ])?;
+        let up = rocm_storage_ptr(u.0, u.1, dtype)?;
+        let gvp = rocm_storage_ptr(gv.0, gv.1, dtype)?;
+        let wp = rocm_storage_ptr(conv_w.0, conv_w.1, dtype)?;
+        let sip = rocm_storage_ptr(state_in.0, state_in.1, dtype)?;
+        let sop = rocm_storage_ptr(&state_out, 0, dtype)?;
+        let dop = rocm_storage_ptr(&delta, 0, DType::F32)?;
+        let top = rocm_storage_ptr(&trail, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[up, gvp, wp, sip, sop, dop, top, dims.as_ptr()],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, channels, batch * seq_len);
+        Ok((delta, state_out, record_trail.then_some(trail)))
+    }
+
+    /// Canonical DSL `ple_fp8_gather_overlay`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_fp8_gather_overlay_dsl(
+        &self,
+        out_dtype: DType,
+        row_ids: (&RocmStorage, usize),
+        base_fp8_u32: (&RocmStorage, usize),
+        overlay_keys: (&RocmStorage, usize),
+        overlay_revs: (&RocmStorage, usize),
+        overlay_vals: (&RocmStorage, usize),
+        num_lookups: usize,
+        width: usize,
+        scale: f32,
+        overlay_mask: u32,
+        pinned_rev: u32,
+        has_overlay: bool,
+    ) -> Result<RocmStorage> {
+        let artifact = match out_dtype {
+            DType::F32 => "ple_fp8_gather_overlay_f32",
+            DType::F16 => "ple_fp8_gather_overlay_f16",
+            DType::BF16 => "ple_fp8_gather_overlay_bf16",
+            other => crate::bail!("rocm ple_fp8_gather_overlay_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_lookups * width;
+        let out = self.alloc_dsl_float(total, out_dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[scale])?;
+        let dims = self.dsl_const_u32_slice(&[
+            num_lookups as u32,
+            width as u32,
+            overlay_mask,
+            pinned_rev,
+            u32::from(has_overlay),
+        ])?;
+        let rp = rocm_storage_ptr(row_ids.0, row_ids.1, DType::U32)?;
+        let bp = rocm_storage_ptr(base_fp8_u32.0, base_fp8_u32.1, DType::U32)?;
+        let okp = rocm_storage_ptr(overlay_keys.0, overlay_keys.1, DType::U32)?;
+        let orp = rocm_storage_ptr(overlay_revs.0, overlay_revs.1, DType::U32)?;
+        let ovp = rocm_storage_ptr(overlay_vals.0, overlay_vals.1, out_dtype)?;
+        let op = rocm_storage_ptr(&out, 0, out_dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[rp, bp, okp, orp, ovp, op, cfg.as_ptr(), dims.as_ptr()],
+                ((total as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, width, num_lookups);
+        Ok(out)
     }
 }
 

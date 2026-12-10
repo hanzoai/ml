@@ -106,6 +106,7 @@ mod variable;
 pub mod vulkan_backend;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
+pub mod ple_ngram;
 pub mod zen6;
 
 #[cfg(feature = "cudnn")]

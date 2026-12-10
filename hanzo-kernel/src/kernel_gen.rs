@@ -1335,6 +1335,7 @@ fn metal_specs() -> Vec<Spec<cubecl::wgpu::WgpuRuntime>> {
     specs.extend(gdn_and_flash_prod_specs::<R>(true));
     specs.extend(zen6_specs::<R>());
     specs.extend(dflash2_qsa_specs::<R>());
+    specs.extend(ple_ngram_specs::<R>());
     specs
 }
 
@@ -1909,6 +1910,115 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
     ]
 }
 
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    all(feature = "vulkan", feature = "spirv-dump")
+))]
+fn ple_ngram_specs<R: Runtime>() -> Vec<Spec<R>> {
+    use hanzo_kernel::ple_ngram::*;
+    macro_rules! ple_gate_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = ple_gate_norm_run::<$ty, R>(
+                        c,
+                        &[$z; 32],
+                        &[$z; 32],
+                        &[$z; 16],
+                        &[1.0f32; 32],
+                        &[1.0f32; 32],
+                        &[1.0f32; 32],
+                        1,
+                        2,
+                        16,
+                        1e-6,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! ple_conv_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = ple_dilated_conv_silu_add_run::<$ty, R>(
+                        c,
+                        &[$z; 32],
+                        &[$z; 32],
+                        &[$z; 32],
+                        &[$z; 64],
+                        1,
+                        2,
+                        16,
+                        2,
+                        2,
+                        true,
+                        true,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! ple_fp8_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = ple_fp8_gather_overlay_run::<$ty, R>(
+                        c,
+                        &[0u32; 4],
+                        &[0u32; 16],
+                        &[0xffff_ffffu32; 4],
+                        &[0u32; 4],
+                        &[$z; 64],
+                        16,
+                        1.0,
+                        1,
+                        true,
+                    );
+                },
+            }
+        };
+    }
+    vec![
+        Spec {
+            artifact: "ple_ngram_hash_u32",
+            entry: "ple_ngram_hash",
+            launch: |c| {
+                let _ = ple_ngram_hash_run::<R>(
+                    c,
+                    &[1u32, 2, 3, 4],
+                    &[3u32, 5, 7],
+                    &[0u32, 0, 0],
+                    &[17u32, 19, 23, 29],
+                    &[0u32, 17, 36, 59],
+                    1,
+                    2,
+                    3,
+                    2,
+                    0,
+                );
+            },
+        },
+        ple_gate_spec!("ple_gate_norm_f32", "ple_gate_norm_f_f32", f32, 0.0f32),
+        ple_gate_spec!("ple_gate_norm_f16", "ple_gate_norm_f_", half::f16, half::f16::from_f32(0.0)),
+        ple_gate_spec!("ple_gate_norm_bf16", "ple_gate_norm_f_", half::bf16, half::bf16::from_f32(0.0)),
+        ple_conv_spec!("ple_dilated_conv_silu_add_f32", "ple_dilated_conv_silu_add_f_f32", f32, 0.0f32),
+        ple_conv_spec!("ple_dilated_conv_silu_add_f16", "ple_dilated_conv_silu_add_f_", half::f16, half::f16::from_f32(0.0)),
+        ple_conv_spec!("ple_dilated_conv_silu_add_bf16", "ple_dilated_conv_silu_add_f_", half::bf16, half::bf16::from_f32(0.0)),
+        ple_fp8_spec!("ple_fp8_gather_overlay_f32", "ple_fp8_gather_overlay_f_f32", f32, 0.0f32),
+        ple_fp8_spec!("ple_fp8_gather_overlay_f16", "ple_fp8_gather_overlay_f_", half::f16, half::f16::from_f32(0.0)),
+        ple_fp8_spec!("ple_fp8_gather_overlay_bf16", "ple_fp8_gather_overlay_f_", half::bf16, half::bf16::from_f32(0.0)),
+    ]
+}
+
 #[cfg(any(feature = "metal", feature = "cuda", feature = "rocm"))]
 fn write_or_check(dir: &Path, check: bool, ext: &str, items: &[(&str, String)]) -> bool {
     let mut ok = true;
@@ -2199,6 +2309,7 @@ fn main() {
             specs.extend(gdn_and_flash_prod_specs::<CudaRuntime>(false));
             specs.extend(zen6_specs::<CudaRuntime>());
             specs.extend(dflash2_qsa_specs::<CudaRuntime>());
+            specs.extend(ple_ngram_specs::<CudaRuntime>());
             let got = capture(&client, &specs, &log).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
@@ -2217,6 +2328,7 @@ fn main() {
             specs.extend(gdn_and_flash_prod_specs::<HipRuntime>(false));
             specs.extend(zen6_specs::<HipRuntime>());
             specs.extend(dflash2_qsa_specs::<HipRuntime>());
+            specs.extend(ple_ngram_specs::<HipRuntime>());
             specs.push(Spec {
                 artifact: "moe_grouped_q4k_gfx1201",
                 entry: "moe_grouped_q4k_gfx1201",
@@ -2263,6 +2375,7 @@ fn main() {
             all_specs.extend(gdn_and_flash_prod_specs::<WgpuRuntime>(false));
             all_specs.extend(zen6_specs::<WgpuRuntime>());
             all_specs.extend(dflash2_qsa_specs::<WgpuRuntime>());
+            all_specs.extend(ple_ngram_specs::<WgpuRuntime>());
             let specs: Vec<_> = all_specs
                 .into_iter()
                 .filter(|s| {
@@ -2277,7 +2390,8 @@ fn main() {
                             || s.artifact.starts_with("gdn_decode_mixer_128_")
                             || s.artifact.starts_with("dflash2_")
                             || s.artifact.starts_with("qsa_index_score_")
-                            || s.artifact.starts_with("gdn_scan_trail_io_"));
+                            || s.artifact.starts_with("gdn_scan_trail_io_")
+                            || s.artifact.starts_with("ple_"));
                     if force_p64 && hw_plane != 64 {
                         return (s.artifact.ends_with("_f32")
                             && (s.artifact.starts_with("flash_attn_paged_split_kv_")
