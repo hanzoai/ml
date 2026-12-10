@@ -448,6 +448,22 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "gdn_scan_trail_io_k64_v64_f32_p64" => {
             include_bytes!("vulkan/dsl/gdn_scan_trail_io_k64_v64_f32_p64.spv")
         }
+        "ple_ngram_hash_u32" => include_bytes!("vulkan/dsl/ple_ngram_hash_u32.spv"),
+        "ple_gate_norm_f32" => include_bytes!("vulkan/dsl/ple_gate_norm_f32.spv"),
+        "ple_dilated_conv_silu_add_f32" => {
+            include_bytes!("vulkan/dsl/ple_dilated_conv_silu_add_f32.spv")
+        }
+        "ple_fp8_gather_overlay_f32" => {
+            include_bytes!("vulkan/dsl/ple_fp8_gather_overlay_f32.spv")
+        }
+        "ple_ngram_hash_u32_p64" => include_bytes!("vulkan/dsl/ple_ngram_hash_u32_p64.spv"),
+        "ple_gate_norm_f32_p64" => include_bytes!("vulkan/dsl/ple_gate_norm_f32_p64.spv"),
+        "ple_dilated_conv_silu_add_f32_p64" => {
+            include_bytes!("vulkan/dsl/ple_dilated_conv_silu_add_f32_p64.spv")
+        }
+        "ple_fp8_gather_overlay_f32_p64" => {
+            include_bytes!("vulkan/dsl/ple_fp8_gather_overlay_f32_p64.spv")
+        }
         _ => crate::bail!("vulkan: no SPIR-V kernel for `{name}`"),
     };
     Ok(b)
@@ -5326,6 +5342,203 @@ impl VulkanDevice {
             seq_len,
         )?;
         Ok((out, trail))
+    }
+
+    /// Canonical DSL `ple_ngram_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_ngram_hash_dsl(
+        &self,
+        seq: &VulkanStorage,
+        mult_lo: &VulkanStorage,
+        mult_hi: &VulkanStorage,
+        sizes: &VulkanStorage,
+        offsets: &VulkanStorage,
+        batch: usize,
+        seq_len: usize,
+        order: usize,
+        heads: usize,
+        eos: u32,
+    ) -> Result<VulkanStorage> {
+        let total_tokens = batch * seq_len;
+        let total_heads = (order - 1) * heads;
+        let out = self.alloc_u32(total_tokens * total_heads)?;
+        let dims = self.upload_u32(&[
+            batch as u32,
+            seq_len as u32,
+            order as u32,
+            heads as u32,
+            eos,
+        ])?;
+        let artifact = self.vk_dsl_name("ple_ngram_hash_u32", "ple_ngram_hash_u32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                seq.buffer,
+                mult_lo.buffer,
+                mult_hi.buffer,
+                sizes.buffer,
+                offsets.buffer,
+                out.buffer,
+                dims.buffer,
+            ],
+            &[5],
+            ((total_tokens as u32).div_ceil(256), 1, 1),
+            total_heads,
+            total_tokens,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `ple_gate_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm_dsl(
+        &self,
+        x: &VulkanStorage,
+        key: &VulkanStorage,
+        value: &VulkanStorage,
+        norm_query: &VulkanStorage,
+        norm_key: &VulkanStorage,
+        norm_conv: &VulkanStorage,
+        tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(VulkanStorage, VulkanStorage)> {
+        let total = tokens * n_streams * hidden;
+        let gv = self.alloc_f32(total)?;
+        let u = self.alloc_f32(total)?;
+        let cfg = self.upload_f32(&[eps])?;
+        let dims = self.upload_u32(&[tokens as u32, n_streams as u32, hidden as u32])?;
+        let artifact = self.vk_dsl_name("ple_gate_norm_f32", "ple_gate_norm_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                x.buffer,
+                key.buffer,
+                value.buffer,
+                norm_query.buffer,
+                norm_key.buffer,
+                norm_conv.buffer,
+                gv.buffer,
+                u.buffer,
+                cfg.buffer,
+                dims.buffer,
+            ],
+            &[6, 7],
+            ((tokens * n_streams) as u32, 1, 1),
+            hidden,
+            tokens * n_streams,
+        )?;
+        Ok((gv, u))
+    }
+
+    /// Canonical DSL `ple_dilated_conv_silu_add`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_add_dsl(
+        &self,
+        u: &VulkanStorage,
+        gv: &VulkanStorage,
+        conv_w: &VulkanStorage,
+        state_in: &VulkanStorage,
+        batch: usize,
+        seq_len: usize,
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+        has_state: bool,
+        record_trail: bool,
+    ) -> Result<(VulkanStorage, VulkanStorage, Option<VulkanStorage>)> {
+        let total = batch * seq_len * channels;
+        let rows = (kernel - 1) * dilation;
+        let state_out = self.alloc_f32(batch * channels * rows)?;
+        let delta = self.alloc_f32(total)?;
+        let trail_elems = if record_trail {
+            seq_len * batch * channels * rows
+        } else {
+            1
+        };
+        let trail = self.alloc_f32(trail_elems)?;
+        let dims = self.upload_u32(&[
+            batch as u32,
+            seq_len as u32,
+            channels as u32,
+            kernel as u32,
+            dilation as u32,
+            u32::from(has_state),
+            u32::from(record_trail),
+        ])?;
+        let artifact = self.vk_dsl_name(
+            "ple_dilated_conv_silu_add_f32",
+            "ple_dilated_conv_silu_add_f32_p64",
+        );
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                u.buffer,
+                gv.buffer,
+                conv_w.buffer,
+                state_in.buffer,
+                state_out.buffer,
+                delta.buffer,
+                trail.buffer,
+                dims.buffer,
+            ],
+            &[4, 5, 6],
+            ((total as u32).div_ceil(256), 1, 1),
+            channels,
+            batch * seq_len,
+        )?;
+        Ok((delta, state_out, record_trail.then_some(trail)))
+    }
+
+    /// Canonical DSL `ple_fp8_gather_overlay`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_fp8_gather_overlay_dsl(
+        &self,
+        row_ids: &VulkanStorage,
+        base_fp8_u32: &VulkanStorage,
+        overlay_keys: &VulkanStorage,
+        overlay_revs: &VulkanStorage,
+        overlay_vals: &VulkanStorage,
+        num_lookups: usize,
+        width: usize,
+        scale: f32,
+        overlay_mask: u32,
+        pinned_rev: u32,
+        has_overlay: bool,
+    ) -> Result<VulkanStorage> {
+        let total = num_lookups * width;
+        let out = self.alloc_f32(total)?;
+        let cfg = self.upload_f32(&[scale])?;
+        let dims = self.upload_u32(&[
+            num_lookups as u32,
+            width as u32,
+            overlay_mask,
+            pinned_rev,
+            u32::from(has_overlay),
+        ])?;
+        let artifact = self.vk_dsl_name(
+            "ple_fp8_gather_overlay_f32",
+            "ple_fp8_gather_overlay_f32_p64",
+        );
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                row_ids.buffer,
+                base_fp8_u32.buffer,
+                overlay_keys.buffer,
+                overlay_revs.buffer,
+                overlay_vals.buffer,
+                out.buffer,
+                cfg.buffer,
+                dims.buffer,
+            ],
+            &[5],
+            ((total as u32).div_ceil(256), 1, 1),
+            width,
+            num_lookups,
+        )?;
+        Ok(out)
     }
 
     /// TQ2_0 matvec with the activation supplied as a host f32 slice (`x.len() == k`).

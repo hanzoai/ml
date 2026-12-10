@@ -2692,6 +2692,16 @@ dsl_artifacts! {
     "gdn_scan_trail_io_k64_v64_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k64_v64_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k64_v64_bf16" => "gdn_scan_trail_io_f_",
+    "ple_ngram_hash_u32" => "ple_ngram_hash",
+    "ple_gate_norm_f32" => "ple_gate_norm_f_f32",
+    "ple_gate_norm_f16" => "ple_gate_norm_f_",
+    "ple_gate_norm_bf16" => "ple_gate_norm_f_",
+    "ple_dilated_conv_silu_add_f32" => "ple_dilated_conv_silu_add_f_f32",
+    "ple_dilated_conv_silu_add_f16" => "ple_dilated_conv_silu_add_f_",
+    "ple_dilated_conv_silu_add_bf16" => "ple_dilated_conv_silu_add_f_",
+    "ple_fp8_gather_overlay_f32" => "ple_fp8_gather_overlay_f_f32",
+    "ple_fp8_gather_overlay_f16" => "ple_fp8_gather_overlay_f_",
+    "ple_fp8_gather_overlay_bf16" => "ple_fp8_gather_overlay_f_",
 }
 
 /// Resource binding kind for DSL kernel dispatch via [`MetalDevice::dispatch_dsl_bindings`].
@@ -4467,6 +4477,242 @@ impl MetalDevice {
             },
             objc2_metal::MTLSize {
                 width: 64,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `ple_ngram_hash`: batched 64-bit rolling N-gram hash in pure `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_ngram_hash_dsl(
+        &self,
+        seq: (&Buffer, usize),
+        mult_lo: (&Buffer, usize),
+        mult_hi: (&Buffer, usize),
+        sizes: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        rows_out: (&Buffer, usize),
+        batch: usize,
+        seq_len: usize,
+        order: usize,
+        heads: usize,
+        eos: u32,
+    ) -> Result<()> {
+        let total_tokens = batch * seq_len;
+        if total_tokens == 0 {
+            return Ok(());
+        }
+        let dims = [
+            batch as u32,
+            seq_len as u32,
+            order as u32,
+            heads as u32,
+            eos,
+        ];
+        self.dispatch_dsl_bindings(
+            "ple_ngram_hash_u32",
+            &[
+                DslBinding::In(seq.0, seq.1),
+                DslBinding::In(mult_lo.0, mult_lo.1),
+                DslBinding::In(mult_hi.0, mult_hi.1),
+                DslBinding::In(sizes.0, sizes.1),
+                DslBinding::In(offsets.0, offsets.1),
+                DslBinding::Out(rows_out.0, rows_out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 14],
+            objc2_metal::MTLSize {
+                width: total_tokens.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `ple_gate_norm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        key: (&Buffer, usize),
+        value: (&Buffer, usize),
+        norm_query: (&Buffer, usize),
+        norm_key: (&Buffer, usize),
+        norm_conv: (&Buffer, usize),
+        gv_out: (&Buffer, usize),
+        u_out: (&Buffer, usize),
+        tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "ple_gate_norm_f32",
+            crate::DType::F16 => "ple_gate_norm_f16",
+            crate::DType::BF16 => "ple_gate_norm_bf16",
+            other => crate::bail!("ple_gate_norm_dsl: unsupported dtype {other:?}"),
+        };
+        if tokens == 0 || n_streams == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let cfg = [eps];
+        let dims = [tokens as u32, n_streams as u32, hidden as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(key.0, key.1),
+                DslBinding::In(value.0, value.1),
+                DslBinding::In(norm_query.0, norm_query.1),
+                DslBinding::In(norm_key.0, norm_key.1),
+                DslBinding::In(norm_conv.0, norm_conv.1),
+                DslBinding::Out(gv_out.0, gv_out.1),
+                DslBinding::Out(u_out.0, u_out.1),
+                DslBinding::Bytes(slice_as_bytes(&cfg)),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 20],
+            objc2_metal::MTLSize {
+                width: tokens * n_streams,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `ple_dilated_conv_silu_add`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_add_dsl(
+        &self,
+        dtype: crate::DType,
+        u: (&Buffer, usize),
+        gv: (&Buffer, usize),
+        conv_w: (&Buffer, usize),
+        state_in: (&Buffer, usize),
+        state_out: (&Buffer, usize),
+        delta_out: (&Buffer, usize),
+        trail_out: (&Buffer, usize),
+        batch: usize,
+        seq_len: usize,
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+        has_state: bool,
+        record_trail: bool,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "ple_dilated_conv_silu_add_f32",
+            crate::DType::F16 => "ple_dilated_conv_silu_add_f16",
+            crate::DType::BF16 => "ple_dilated_conv_silu_add_bf16",
+            other => crate::bail!("ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}"),
+        };
+        let total = batch * seq_len * channels;
+        if total == 0 {
+            return Ok(());
+        }
+        let dims = [
+            batch as u32,
+            seq_len as u32,
+            channels as u32,
+            kernel as u32,
+            dilation as u32,
+            u32::from(has_state),
+            u32::from(record_trail),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(u.0, u.1),
+                DslBinding::In(gv.0, gv.1),
+                DslBinding::In(conv_w.0, conv_w.1),
+                DslBinding::In(state_in.0, state_in.1),
+                DslBinding::Out(state_out.0, state_out.1),
+                DslBinding::Out(delta_out.0, delta_out.1),
+                DslBinding::Out(trail_out.0, trail_out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 16],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `ple_fp8_gather_overlay`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_fp8_gather_overlay_dsl(
+        &self,
+        out_dtype: crate::DType,
+        row_ids: (&Buffer, usize),
+        base_fp8_u32: (&Buffer, usize),
+        overlay_keys: (&Buffer, usize),
+        overlay_revs: (&Buffer, usize),
+        overlay_vals: (&Buffer, usize),
+        out: (&Buffer, usize),
+        num_lookups: usize,
+        width: usize,
+        scale: f32,
+        overlay_mask: u32,
+        pinned_rev: u32,
+        has_overlay: bool,
+    ) -> Result<()> {
+        let artifact = match out_dtype {
+            crate::DType::F32 => "ple_fp8_gather_overlay_f32",
+            crate::DType::F16 => "ple_fp8_gather_overlay_f16",
+            crate::DType::BF16 => "ple_fp8_gather_overlay_bf16",
+            other => crate::bail!("ple_fp8_gather_overlay_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_lookups * width;
+        if total == 0 {
+            return Ok(());
+        }
+        let cfg = [scale];
+        let dims = [
+            num_lookups as u32,
+            width as u32,
+            overlay_mask,
+            pinned_rev,
+            u32::from(has_overlay),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(row_ids.0, row_ids.1),
+                DslBinding::In(base_fp8_u32.0, base_fp8_u32.1),
+                DslBinding::In(overlay_keys.0, overlay_keys.1),
+                DslBinding::In(overlay_revs.0, overlay_revs.1),
+                DslBinding::In(overlay_vals.0, overlay_vals.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&cfg)),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 16],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
                 height: 1,
                 depth: 1,
             },

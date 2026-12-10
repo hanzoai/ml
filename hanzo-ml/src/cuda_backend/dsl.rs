@@ -192,6 +192,16 @@ cuda_dsl_artifacts! {
     "gdn_scan_trail_io_k64_v64_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k64_v64_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k64_v64_bf16" => "gdn_scan_trail_io_f_",
+    "ple_ngram_hash_u32" => "ple_ngram_hash",
+    "ple_gate_norm_f32" => "ple_gate_norm_f_f32",
+    "ple_gate_norm_f16" => "ple_gate_norm_f_",
+    "ple_gate_norm_bf16" => "ple_gate_norm_f_",
+    "ple_dilated_conv_silu_add_f32" => "ple_dilated_conv_silu_add_f_f32",
+    "ple_dilated_conv_silu_add_f16" => "ple_dilated_conv_silu_add_f_",
+    "ple_dilated_conv_silu_add_bf16" => "ple_dilated_conv_silu_add_f_",
+    "ple_fp8_gather_overlay_f32" => "ple_fp8_gather_overlay_f_f32",
+    "ple_fp8_gather_overlay_f16" => "ple_fp8_gather_overlay_f_",
+    "ple_fp8_gather_overlay_bf16" => "ple_fp8_gather_overlay_f_",
 }
 
 /// Trailing `const __grid_constant__ info_st info` parameter emitted by cubecl-cpp CUDA kernels
@@ -1942,6 +1952,250 @@ impl CudaDevice {
             seq_len,
         );
         Ok((out, trail))
+    }
+
+    /// Canonical DSL `ple_ngram_hash`: batched 64-bit rolling N-gram hash in pure `u32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_ngram_hash_dsl(
+        &self,
+        seq: (&CudaStorage, usize),
+        mult_lo: (&CudaStorage, usize),
+        mult_hi: (&CudaStorage, usize),
+        sizes: (&CudaStorage, usize),
+        offsets: (&CudaStorage, usize),
+        batch: usize,
+        seq_len: usize,
+        order: usize,
+        heads: usize,
+        eos: u32,
+    ) -> Result<CudaStorage> {
+        let total_tokens = batch * seq_len;
+        let total_heads = (order - 1) * heads;
+        let mut out = self.alloc_dsl_u32(total_tokens * total_heads)?;
+        let dims = self.dsl_const_u32_slice(&[
+            batch as u32,
+            seq_len as u32,
+            order as u32,
+            heads as u32,
+            eos,
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (sp, _gs) = cuda_storage_ptr(seq.0, seq.1, DType::U32, &stream)?;
+            let (mlp, _gml) = cuda_storage_ptr(mult_lo.0, mult_lo.1, DType::U32, &stream)?;
+            let (mhp, _gmh) = cuda_storage_ptr(mult_hi.0, mult_hi.1, DType::U32, &stream)?;
+            let (szp, _gsz) = cuda_storage_ptr(sizes.0, sizes.1, DType::U32, &stream)?;
+            let (offp, _goff) = cuda_storage_ptr(offsets.0, offsets.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, DType::U32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<14>(
+                    "ple_ngram_hash_u32",
+                    &[sp, mlp, mhp, szp, offp, op, dp],
+                    ((total_tokens as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            "ple_ngram_hash_u32",
+            total_heads,
+            total_tokens,
+        );
+        Ok(out)
+    }
+
+    /// Canonical DSL `ple_gate_norm`: fused per-stream RMSNorm + signed-sqrt gate + post-gate RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        key: (&CudaStorage, usize),
+        value: (&CudaStorage, usize),
+        norm_query: (&CudaStorage, usize),
+        norm_key: (&CudaStorage, usize),
+        norm_conv: (&CudaStorage, usize),
+        tokens: usize,
+        n_streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(CudaStorage, CudaStorage)> {
+        let artifact = match dtype {
+            DType::F32 => "ple_gate_norm_f32",
+            DType::F16 => "ple_gate_norm_f16",
+            DType::BF16 => "ple_gate_norm_bf16",
+            other => crate::bail!("cuda ple_gate_norm_dsl: unsupported dtype {other:?}"),
+        };
+        let total = tokens * n_streams * hidden;
+        let mut gv = self.alloc_dsl_float(total, dtype)?;
+        let mut u = self.alloc_dsl_float(total, dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[eps])?;
+        let dims = self.dsl_const_u32_slice(&[tokens as u32, n_streams as u32, hidden as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (kp, _gk) = cuda_storage_ptr(key.0, key.1, dtype, &stream)?;
+            let (vp, _gv) = cuda_storage_ptr(value.0, value.1, dtype, &stream)?;
+            let (nqp, _gnq) = cuda_storage_ptr(norm_query.0, norm_query.1, DType::F32, &stream)?;
+            let (nkp, _gnk) = cuda_storage_ptr(norm_key.0, norm_key.1, DType::F32, &stream)?;
+            let (ncp, _gnc) = cuda_storage_ptr(norm_conv.0, norm_conv.1, DType::F32, &stream)?;
+            let (gvp, _ggv) = cuda_storage_ptr_mut(&mut gv, 0, dtype, &stream)?;
+            let (up, _gu) = cuda_storage_ptr_mut(&mut u, 0, dtype, &stream)?;
+            let (cfgp, _gcfg) = cfg.device_ptr(&stream);
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<20>(
+                    artifact,
+                    &[xp, kp, vp, nqp, nkp, ncp, gvp, up, cfgp, dp],
+                    ((tokens * n_streams) as u32, 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            tokens * n_streams,
+        );
+        Ok((gv, u))
+    }
+
+    /// Canonical DSL `ple_dilated_conv_silu_add`: fused dilated depthwise conv1d + SiLU + residual + trail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_dilated_conv_silu_add_dsl(
+        &self,
+        dtype: DType,
+        u: (&CudaStorage, usize),
+        gv: (&CudaStorage, usize),
+        conv_w: (&CudaStorage, usize),
+        state_in: (&CudaStorage, usize),
+        batch: usize,
+        seq_len: usize,
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+        has_state: bool,
+        record_trail: bool,
+    ) -> Result<(CudaStorage, CudaStorage, Option<CudaStorage>)> {
+        let artifact = match dtype {
+            DType::F32 => "ple_dilated_conv_silu_add_f32",
+            DType::F16 => "ple_dilated_conv_silu_add_f16",
+            DType::BF16 => "ple_dilated_conv_silu_add_bf16",
+            other => {
+                crate::bail!("cuda ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}")
+            }
+        };
+        let total = batch * seq_len * channels;
+        let rows = (kernel - 1) * dilation;
+        let mut state_out = self.alloc_dsl_float(batch * channels * rows, dtype)?;
+        let mut delta = self.alloc_dsl_float(total, DType::F32)?;
+        let trail_elems = if record_trail {
+            seq_len * batch * channels * rows
+        } else {
+            1
+        };
+        let mut trail = self.alloc_dsl_float(trail_elems, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[
+            batch as u32,
+            seq_len as u32,
+            channels as u32,
+            kernel as u32,
+            dilation as u32,
+            u32::from(has_state),
+            u32::from(record_trail),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (up, _gu) = cuda_storage_ptr(u.0, u.1, dtype, &stream)?;
+            let (gvp, _ggv) = cuda_storage_ptr(gv.0, gv.1, dtype, &stream)?;
+            let (wp, _gw) = cuda_storage_ptr(conv_w.0, conv_w.1, dtype, &stream)?;
+            let (sip, _gsi) = cuda_storage_ptr(state_in.0, state_in.1, dtype, &stream)?;
+            let (sop, _gso) = cuda_storage_ptr_mut(&mut state_out, 0, dtype, &stream)?;
+            let (dop, _gdo) = cuda_storage_ptr_mut(&mut delta, 0, DType::F32, &stream)?;
+            let (top, _gto) = cuda_storage_ptr_mut(&mut trail, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<16>(
+                    artifact,
+                    &[up, gvp, wp, sip, sop, dop, top, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            channels,
+            batch * seq_len,
+        );
+        Ok((delta, state_out, record_trail.then_some(trail)))
+    }
+
+    /// Canonical DSL `ple_fp8_gather_overlay`: FP8 E4M3 gather + EngramEdit/MoDE MVCC overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_fp8_gather_overlay_dsl(
+        &self,
+        out_dtype: DType,
+        row_ids: (&CudaStorage, usize),
+        base_fp8_u32: (&CudaStorage, usize),
+        overlay_keys: (&CudaStorage, usize),
+        overlay_revs: (&CudaStorage, usize),
+        overlay_vals: (&CudaStorage, usize),
+        num_lookups: usize,
+        width: usize,
+        scale: f32,
+        overlay_mask: u32,
+        pinned_rev: u32,
+        has_overlay: bool,
+    ) -> Result<CudaStorage> {
+        let artifact = match out_dtype {
+            DType::F32 => "ple_fp8_gather_overlay_f32",
+            DType::F16 => "ple_fp8_gather_overlay_f16",
+            DType::BF16 => "ple_fp8_gather_overlay_bf16",
+            other => crate::bail!("cuda ple_fp8_gather_overlay_dsl: unsupported dtype {other:?}"),
+        };
+        let total = num_lookups * width;
+        let mut out = self.alloc_dsl_float(total, out_dtype)?;
+        let cfg = self.dsl_const_f32_slice(&[scale])?;
+        let dims = self.dsl_const_u32_slice(&[
+            num_lookups as u32,
+            width as u32,
+            overlay_mask,
+            pinned_rev,
+            u32::from(has_overlay),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (rp, _gr) = cuda_storage_ptr(row_ids.0, row_ids.1, DType::U32, &stream)?;
+            let (bp, _gb) = cuda_storage_ptr(base_fp8_u32.0, base_fp8_u32.1, DType::U32, &stream)?;
+            let (okp, _gok) =
+                cuda_storage_ptr(overlay_keys.0, overlay_keys.1, DType::U32, &stream)?;
+            let (orp, _gor) =
+                cuda_storage_ptr(overlay_revs.0, overlay_revs.1, DType::U32, &stream)?;
+            let (ovp, _gov) = cuda_storage_ptr(overlay_vals.0, overlay_vals.1, out_dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, out_dtype, &stream)?;
+            let (cfgp, _gcfg) = cfg.device_ptr(&stream);
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<16>(
+                    artifact,
+                    &[rp, bp, okp, orp, ovp, op, cfgp, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            width,
+            num_lookups,
+        );
+        Ok(out)
     }
 }
 
