@@ -193,8 +193,7 @@ pub fn dflash2_topk<F: Float>(
     while col2 < ncols {
         let v = f32::cast_from(logits[row_base + col2]);
         let c_u = col2 as u32;
-        if v == v
-            && (topk_better(v, c_u, thresh_v, thresh_i) || (v == thresh_v && c_u == thresh_i))
+        if v == v && (topk_better(v, c_u, thresh_v, thresh_i) || (v == thresh_v && c_u == thresh_i))
         {
             let pos = atomics[0].fetch_add(1u32) as usize;
             if pos < DFLASH2_TOPK_BUF {
@@ -379,8 +378,8 @@ pub fn dflash2_greedy_walk<F: Float>(
             let gh_base = slot * rank;
             let mut r = tid;
             while r < rank {
-                s_gate[r] =
-                    f32::cast_from(pred_codebook[pred_base + r]) * f32::cast_from(gate_hidden[gh_base + r]);
+                s_gate[r] = f32::cast_from(pred_codebook[pred_base + r])
+                    * f32::cast_from(gate_hidden[gh_base + r]);
                 r += CUBE_DIM as usize;
             }
             sync_cube();

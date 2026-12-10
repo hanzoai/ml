@@ -6,7 +6,12 @@
 //! - `gdn_scan_trail` (`k=128/64, v=128/64`, verifying output, final state, full state trail,
 //!   and transactional rollback parity against independent CPU `f64` reference).
 
-#![cfg(any(feature = "cuda", feature = "metal", feature = "rocm", feature = "vulkan"))]
+#![cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 
 use hanzo_ml::dflash2_qsa::{
     try_dflash2_block_conv, try_dflash2_greedy_walk, try_dflash2_topk, try_gdn_scan_trail,
@@ -50,7 +55,9 @@ fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((s >> 33) as u32) as f32 / (u32::MAX as f32);
             (u * 2.0 - 1.0) * scale
         })
@@ -386,8 +393,7 @@ fn dsl_qsa_index_score_and_chained_topk_parity() {
                 for h in 0..heads {
                     let mut dot = 0.0f64;
                     for d in 0..dim {
-                        dot += (q_q[(r * heads + h) * dim + d] as f64)
-                            * (kc_q[g * dim + d] as f64);
+                        dot += (q_q[(r * heads + h) * dim + d] as f64) * (kc_q[g * dim + d] as f64);
                     }
                     if dot > 0.0 {
                         sum += dot;
@@ -467,8 +473,8 @@ fn dsl_gdn_scan_trail_parity_and_rollback() {
             let beta_t = prep_offset_1d(&beta_raw, 3, DType::F32, &dev)
                 .reshape((batch, heads, seq_len))
                 .unwrap();
-            let mut state_t = Tensor::from_vec(init_state.clone(), (batch, heads, k_dim, v_dim), &dev)
-                .unwrap();
+            let mut state_t =
+                Tensor::from_vec(init_state.clone(), (batch, heads, k_dim, v_dim), &dev).unwrap();
 
             let q_q = round_trip_f32(&q_t);
             let k_q = round_trip_f32(&k_t);
@@ -538,12 +544,22 @@ fn dsl_gdn_scan_trail_parity_and_rollback() {
 
             // Transactional rollback check: roll back to step 2 (`accept = 3` tokens: steps 0,1,2)
             // and verify resuming from trail[2] for steps 3..seq_len reproduces final state bit-for-bit!
-            let mut rolled = trail_t.narrow(0, 2, 1).unwrap().squeeze(0).unwrap().force_contiguous().unwrap();
+            let mut rolled = trail_t
+                .narrow(0, 2, 1)
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .force_contiguous()
+                .unwrap();
             let q_tail = q_t.narrow(2, 3, seq_len - 3).unwrap().contiguous().unwrap();
             let k_tail = k_t.narrow(2, 3, seq_len - 3).unwrap().contiguous().unwrap();
             let v_tail = v_t.narrow(2, 3, seq_len - 3).unwrap().contiguous().unwrap();
             let g_tail = g_t.narrow(2, 3, seq_len - 3).unwrap().contiguous().unwrap();
-            let b_tail = beta_t.narrow(2, 3, seq_len - 3).unwrap().contiguous().unwrap();
+            let b_tail = beta_t
+                .narrow(2, 3, seq_len - 3)
+                .unwrap()
+                .contiguous()
+                .unwrap();
             let (out_tail, _trail_tail) =
                 try_gdn_scan_trail(&q_tail, &k_tail, &v_tail, &g_tail, &b_tail, &mut rolled)
                     .unwrap()
@@ -554,7 +570,13 @@ fn dsl_gdn_scan_trail_parity_and_rollback() {
                 mr_r < 1e-6,
                 "gdn_scan_trail rollback resume diverged k={k_dim} dtype={dtype:?} max_abs={ma_r:.2e} rel={mr_r:.2e}"
             );
-            let orig_tail_out = round_trip_f32(&out_t.narrow(2, 3, seq_len - 3).unwrap().contiguous().unwrap());
+            let orig_tail_out = round_trip_f32(
+                &out_t
+                    .narrow(2, 3, seq_len - 3)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap(),
+            );
             let resumed_out = round_trip_f32(&out_tail);
             let (ma_ro, mr_ro) = scale_rel(&orig_tail_out, &resumed_out);
             assert!(

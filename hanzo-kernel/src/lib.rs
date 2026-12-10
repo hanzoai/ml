@@ -62,6 +62,7 @@ pub mod quant;
 
 pub mod attn;
 pub mod dag;
+pub mod dflash2_qsa;
 pub mod fuse;
 pub mod gdn;
 pub mod glu;
@@ -74,5 +75,4 @@ pub mod packed;
 pub mod place;
 pub mod rope;
 pub mod route;
-pub mod dflash2_qsa;
 pub mod zen6;

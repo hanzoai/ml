@@ -1721,17 +1721,7 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
                 entry: $entry,
                 launch: |c| {
                     let _ = dflash2_block_conv_run::<$ty, R>(
-                        c,
-                        &[$z; 32],
-                        &[$z; 16],
-                        &[$z; 32],
-                        &[$z; 32],
-                        4,
-                        8,
-                        2,
-                        4,
-                        0,
-                        true,
+                        c, &[$z; 32], &[$z; 16], &[$z; 32], &[$z; 32], 4, 8, 2, 4, 0, true,
                     );
                 },
             }
@@ -1797,31 +1787,125 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
                     let g = vec![0.0f32; 1];
                     let beta = vec![0.0f32; 1];
                     let st = vec![0.0f32; $kd * $vd];
-                    let _ = gdn_scan_trail_io_run::<$ty, R>(c, &q, &k, &v, &g, &beta, &st, 1, 1, $kd, $vd);
+                    let _ = gdn_scan_trail_io_run::<$ty, R>(
+                        c, &q, &k, &v, &g, &beta, &st, 1, 1, $kd, $vd,
+                    );
                 },
             }
         };
     }
 
     vec![
-        bconv_spec!("dflash2_block_conv_f32", "dflash2_block_conv_f_f32", f32, 0.0f32),
-        bconv_spec!("dflash2_block_conv_f16", "dflash2_block_conv_f_", half::f16, half::f16::from_f32(0.0)),
-        bconv_spec!("dflash2_block_conv_bf16", "dflash2_block_conv_f_", half::bf16, half::bf16::from_f32(0.0)),
+        bconv_spec!(
+            "dflash2_block_conv_f32",
+            "dflash2_block_conv_f_f32",
+            f32,
+            0.0f32
+        ),
+        bconv_spec!(
+            "dflash2_block_conv_f16",
+            "dflash2_block_conv_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        bconv_spec!(
+            "dflash2_block_conv_bf16",
+            "dflash2_block_conv_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         topk_spec!("dflash2_topk_f32", "dflash2_topk_f_f32", f32, 0.0f32),
-        topk_spec!("dflash2_topk_f16", "dflash2_topk_f_", half::f16, half::f16::from_f32(0.0)),
-        topk_spec!("dflash2_topk_bf16", "dflash2_topk_f_", half::bf16, half::bf16::from_f32(0.0)),
-        walk_spec!("dflash2_greedy_walk_f32", "dflash2_greedy_walk_f_f32", f32, 0.0f32),
-        walk_spec!("dflash2_greedy_walk_f16", "dflash2_greedy_walk_f_", half::f16, half::f16::from_f32(0.0)),
-        walk_spec!("dflash2_greedy_walk_bf16", "dflash2_greedy_walk_f_", half::bf16, half::bf16::from_f32(0.0)),
+        topk_spec!(
+            "dflash2_topk_f16",
+            "dflash2_topk_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        topk_spec!(
+            "dflash2_topk_bf16",
+            "dflash2_topk_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        walk_spec!(
+            "dflash2_greedy_walk_f32",
+            "dflash2_greedy_walk_f_f32",
+            f32,
+            0.0f32
+        ),
+        walk_spec!(
+            "dflash2_greedy_walk_f16",
+            "dflash2_greedy_walk_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        walk_spec!(
+            "dflash2_greedy_walk_bf16",
+            "dflash2_greedy_walk_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
         qsa_score_spec!("qsa_index_score_f32", "qsa_index_score_f_f32", f32, 0.0f32),
-        qsa_score_spec!("qsa_index_score_f16", "qsa_index_score_f_", half::f16, half::f16::from_f32(0.0)),
-        qsa_score_spec!("qsa_index_score_bf16", "qsa_index_score_f_", half::bf16, half::bf16::from_f32(0.0)),
-        gdn_trail_spec!("gdn_scan_trail_io_k128_v128_f32", "gdn_scan_trail_io_f_f32", f32, 0.0f32, 128, 128),
-        gdn_trail_spec!("gdn_scan_trail_io_k128_v128_f16", "gdn_scan_trail_io_f_", half::f16, half::f16::from_f32(0.0), 128, 128),
-        gdn_trail_spec!("gdn_scan_trail_io_k128_v128_bf16", "gdn_scan_trail_io_f_", half::bf16, half::bf16::from_f32(0.0), 128, 128),
-        gdn_trail_spec!("gdn_scan_trail_io_k64_v64_f32", "gdn_scan_trail_io_f_f32", f32, 0.0f32, 64, 64),
-        gdn_trail_spec!("gdn_scan_trail_io_k64_v64_f16", "gdn_scan_trail_io_f_", half::f16, half::f16::from_f32(0.0), 64, 64),
-        gdn_trail_spec!("gdn_scan_trail_io_k64_v64_bf16", "gdn_scan_trail_io_f_", half::bf16, half::bf16::from_f32(0.0), 64, 64),
+        qsa_score_spec!(
+            "qsa_index_score_f16",
+            "qsa_index_score_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        qsa_score_spec!(
+            "qsa_index_score_bf16",
+            "qsa_index_score_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k128_v128_f32",
+            "gdn_scan_trail_io_f_f32",
+            f32,
+            0.0f32,
+            128,
+            128
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k128_v128_f16",
+            "gdn_scan_trail_io_f_",
+            half::f16,
+            half::f16::from_f32(0.0),
+            128,
+            128
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k128_v128_bf16",
+            "gdn_scan_trail_io_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0),
+            128,
+            128
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k64_v64_f32",
+            "gdn_scan_trail_io_f_f32",
+            f32,
+            0.0f32,
+            64,
+            64
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k64_v64_f16",
+            "gdn_scan_trail_io_f_",
+            half::f16,
+            half::f16::from_f32(0.0),
+            64,
+            64
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k64_v64_bf16",
+            "gdn_scan_trail_io_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0),
+            64,
+            64
+        ),
     ]
 }
 

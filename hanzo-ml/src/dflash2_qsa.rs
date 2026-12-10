@@ -11,9 +11,9 @@
 
 #[allow(unused_imports)]
 use crate::op::BackpropOp;
+use crate::zen6::zen6_dsl_enabled;
 #[allow(unused_imports)]
 use crate::{DType, Result, Storage, Tensor};
-use crate::zen6::zen6_dsl_enabled;
 
 fn ensure_contiguous_offset_zero(t: &Tensor) -> Result<Tensor> {
     if t.is_contiguous() && t.layout().start_offset() == 0 {
@@ -104,8 +104,7 @@ pub fn try_dflash2_block_conv(
             let (dks, dkl) = dkc.storage_and_layout();
             let (bks, bkl) = bkc.storage_and_layout();
             let r_guard = rc.as_ref().map(|t| t.storage_and_layout());
-            let (Storage::Cuda(xs), Storage::Cuda(dks), Storage::Cuda(bks)) =
-                (&*xs, &*dks, &*bks)
+            let (Storage::Cuda(xs), Storage::Cuda(dks), Storage::Cuda(bks)) = (&*xs, &*dks, &*bks)
             else {
                 return Ok(None);
             };
@@ -148,8 +147,7 @@ pub fn try_dflash2_block_conv(
             let (dks, dkl) = dkc.storage_and_layout();
             let (bks, bkl) = bkc.storage_and_layout();
             let r_guard = rc.as_ref().map(|t| t.storage_and_layout());
-            let (Storage::Rocm(xs), Storage::Rocm(dks), Storage::Rocm(bks)) =
-                (&*xs, &*dks, &*bks)
+            let (Storage::Rocm(xs), Storage::Rocm(dks), Storage::Rocm(bks)) = (&*xs, &*dks, &*bks)
             else {
                 return Ok(None);
             };
@@ -295,9 +293,9 @@ pub fn try_dflash2_topk(logits: &Tensor, k: usize) -> Result<Option<(Tensor, Ten
     if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
         return Ok(None);
     }
-    let (nrows, ncols, is_1d) = match logits.dims() {
-        &[c] => (1usize, c, true),
-        &[r, c] => (r, c, false),
+    let (nrows, ncols, is_1d) = match *logits.dims() {
+        [c] => (1usize, c, true),
+        [r, c] => (r, c, false),
         _ => return Ok(None),
     };
     if nrows == 0 || ncols == 0 || k == 0 || k > 128 || k > ncols {
@@ -319,7 +317,12 @@ pub fn try_dflash2_topk(logits: &Tensor, k: usize) -> Result<Option<(Tensor, Ten
             let (vals, idxs) =
                 dev.dflash2_topk_dsl(dtype, (ls, ll.start_offset()), nrows, ncols, k)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Cuda(vals), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Cuda(vals),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Cuda(idxs), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -333,7 +336,12 @@ pub fn try_dflash2_topk(logits: &Tensor, k: usize) -> Result<Option<(Tensor, Ten
             let (vals, idxs) =
                 dev.dflash2_topk_dsl(dtype, (ls, ll.start_offset()), nrows, ncols, k)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Rocm(vals), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Rocm(vals),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Rocm(idxs), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -362,7 +370,12 @@ pub fn try_dflash2_topk(logits: &Tensor, k: usize) -> Result<Option<(Tensor, Ten
             let vs = crate::MetalStorage::new(vals_buf, dev.clone(), out_elems, DType::F32);
             let is = crate::MetalStorage::new(idxs_buf, dev.clone(), out_elems, DType::U32);
             Ok(Some((
-                Tensor::from_storage(Storage::Metal(vs), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Metal(vs),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Metal(is), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -378,7 +391,12 @@ pub fn try_dflash2_topk(logits: &Tensor, k: usize) -> Result<Option<(Tensor, Ten
             };
             let (vals, idxs) = dev.dflash2_topk_dsl(ls, nrows, ncols, k)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Vulkan(vals), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Vulkan(vals),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Vulkan(idxs), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -592,17 +610,8 @@ pub fn try_dflash2_greedy_walk(
             else {
                 return Ok(None);
             };
-            let out = dev.dflash2_greedy_walk_dsl(
-                vs,
-                is,
-                gs,
-                ps,
-                ss,
-                anchor_token,
-                slots,
-                top_k,
-                rank,
-            )?;
+            let out =
+                dev.dflash2_greedy_walk_dsl(vs, is, gs, ps, ss, anchor_token, slots, top_k, rank)?;
             Ok(Some(Tensor::from_storage(
                 Storage::Vulkan(out),
                 out_shape,

@@ -1740,7 +1740,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, slots);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            slots,
+        );
         Ok(out)
     }
 
@@ -1777,7 +1782,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, ncols, nrows);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            ncols,
+            nrows,
+        );
         Ok((vals, idxs))
     }
 
@@ -1803,7 +1813,8 @@ impl CudaDevice {
             other => crate::bail!("cuda dflash2_greedy_walk_dsl: unsupported dtype {other:?}"),
         };
         let mut out = self.alloc_dsl_u32(slots)?;
-        let dims = self.dsl_const_u32_slice(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
         let stream = self.cuda_stream();
         {
             let (vp, _gv) = cuda_storage_ptr(topk_vals.0, topk_vals.1, DType::F32, &stream)?;
@@ -1822,7 +1833,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, rank, slots);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            rank,
+            slots,
+        );
         Ok(out)
     }
 
@@ -1845,7 +1861,8 @@ impl CudaDevice {
             other => crate::bail!("cuda qsa_index_score_dsl: unsupported dtype {other:?}"),
         };
         let mut out = self.alloc_dsl_float(rows * groups, DType::F32)?;
-        let dims = self.dsl_const_u32_slice(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
         let stream = self.cuda_stream();
         {
             let (qp, _gq) = cuda_storage_ptr(q.0, q.1, dtype, &stream)?;
@@ -1861,7 +1878,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, groups, rows);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            groups,
+            rows,
+        );
         Ok(out)
     }
 
@@ -1913,7 +1935,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, bh_total, seq_len);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            bh_total,
+            seq_len,
+        );
         Ok((out, trail))
     }
 }

@@ -1502,7 +1502,8 @@ impl RocmDevice {
             other => crate::bail!("rocm dflash2_greedy_walk_dsl: unsupported dtype {other:?}"),
         };
         let out = self.alloc_dsl_u32(slots)?;
-        let dims = self.dsl_const_u32_slice(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
         let vp = rocm_storage_ptr(topk_vals.0, topk_vals.1, DType::F32)?;
         let ip = rocm_storage_ptr(topk_ids.0, topk_ids.1, DType::U32)?;
         let gp = rocm_storage_ptr(gate_hidden.0, gate_hidden.1, dtype)?;
@@ -1540,7 +1541,8 @@ impl RocmDevice {
             other => crate::bail!("rocm qsa_index_score_dsl: unsupported dtype {other:?}"),
         };
         let out = self.alloc_dsl_float(rows * groups, DType::F32)?;
-        let dims = self.dsl_const_u32_slice(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
+        let dims =
+            self.dsl_const_u32_slice(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
         let qp = rocm_storage_ptr(q.0, q.1, dtype)?;
         let kp = rocm_storage_ptr(kc.0, kc.1, dtype)?;
         let op = rocm_storage_ptr(&out, 0, DType::F32)?;
