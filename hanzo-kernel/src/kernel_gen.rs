@@ -1334,6 +1334,7 @@ fn metal_specs() -> Vec<Spec<cubecl::wgpu::WgpuRuntime>> {
     ]);
     specs.extend(gdn_and_flash_prod_specs::<R>(true));
     specs.extend(zen6_specs::<R>());
+    specs.extend(dflash2_qsa_specs::<R>());
     specs
 }
 
@@ -1706,6 +1707,208 @@ fn zen6_specs<R: Runtime>() -> Vec<Spec<R>> {
     ]
 }
 
+#[allow(dead_code)]
+fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
+    use hanzo_kernel::dflash2_qsa::{
+        dflash2_block_conv_run, dflash2_greedy_walk_run, dflash2_topk_run, gdn_scan_trail_io_run,
+        qsa_index_score_run,
+    };
+
+    macro_rules! bconv_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = dflash2_block_conv_run::<$ty, R>(
+                        c, &[$z; 32], &[$z; 16], &[$z; 32], &[$z; 32], 4, 8, 2, 4, 0, true,
+                    );
+                },
+            }
+        };
+    }
+
+    macro_rules! topk_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = dflash2_topk_run::<$ty, R>(c, &[$z; 64], 1, 64, 4);
+                },
+            }
+        };
+    }
+
+    macro_rules! walk_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = dflash2_greedy_walk_run::<$ty, R>(
+                        c,
+                        &[0.0f32; 8],
+                        &[0u32; 8],
+                        &[$z; 16],
+                        &[$z; 16],
+                        &[$z; 16],
+                        0,
+                        2,
+                        4,
+                        8,
+                    );
+                },
+            }
+        };
+    }
+
+    macro_rules! qsa_score_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = qsa_index_score_run::<$ty, R>(c, &[$z; 32], &[$z; 32], 1, 2, 2, 16);
+                },
+            }
+        };
+    }
+
+    macro_rules! gdn_trail_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr, $kd:expr, $vd:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let q = vec![$z; $kd];
+                    let k = vec![$z; $kd];
+                    let v = vec![$z; $vd];
+                    let g = vec![0.0f32; 1];
+                    let beta = vec![0.0f32; 1];
+                    let st = vec![0.0f32; $kd * $vd];
+                    let _ = gdn_scan_trail_io_run::<$ty, R>(
+                        c, &q, &k, &v, &g, &beta, &st, 1, 1, $kd, $vd,
+                    );
+                },
+            }
+        };
+    }
+
+    vec![
+        bconv_spec!(
+            "dflash2_block_conv_f32",
+            "dflash2_block_conv_f_f32",
+            f32,
+            0.0f32
+        ),
+        bconv_spec!(
+            "dflash2_block_conv_f16",
+            "dflash2_block_conv_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        bconv_spec!(
+            "dflash2_block_conv_bf16",
+            "dflash2_block_conv_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        topk_spec!("dflash2_topk_f32", "dflash2_topk_f_f32", f32, 0.0f32),
+        topk_spec!(
+            "dflash2_topk_f16",
+            "dflash2_topk_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        topk_spec!(
+            "dflash2_topk_bf16",
+            "dflash2_topk_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        walk_spec!(
+            "dflash2_greedy_walk_f32",
+            "dflash2_greedy_walk_f_f32",
+            f32,
+            0.0f32
+        ),
+        walk_spec!(
+            "dflash2_greedy_walk_f16",
+            "dflash2_greedy_walk_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        walk_spec!(
+            "dflash2_greedy_walk_bf16",
+            "dflash2_greedy_walk_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        qsa_score_spec!("qsa_index_score_f32", "qsa_index_score_f_f32", f32, 0.0f32),
+        qsa_score_spec!(
+            "qsa_index_score_f16",
+            "qsa_index_score_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        qsa_score_spec!(
+            "qsa_index_score_bf16",
+            "qsa_index_score_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k128_v128_f32",
+            "gdn_scan_trail_io_f_f32",
+            f32,
+            0.0f32,
+            128,
+            128
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k128_v128_f16",
+            "gdn_scan_trail_io_f_",
+            half::f16,
+            half::f16::from_f32(0.0),
+            128,
+            128
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k128_v128_bf16",
+            "gdn_scan_trail_io_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0),
+            128,
+            128
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k64_v64_f32",
+            "gdn_scan_trail_io_f_f32",
+            f32,
+            0.0f32,
+            64,
+            64
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k64_v64_f16",
+            "gdn_scan_trail_io_f_",
+            half::f16,
+            half::f16::from_f32(0.0),
+            64,
+            64
+        ),
+        gdn_trail_spec!(
+            "gdn_scan_trail_io_k64_v64_bf16",
+            "gdn_scan_trail_io_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0),
+            64,
+            64
+        ),
+    ]
+}
+
 #[cfg(any(feature = "metal", feature = "cuda", feature = "rocm"))]
 fn write_or_check(dir: &Path, check: bool, ext: &str, items: &[(&str, String)]) -> bool {
     let mut ok = true;
@@ -1995,6 +2198,7 @@ fn main() {
             let mut specs = ternary_specs::<CudaRuntime>();
             specs.extend(gdn_and_flash_prod_specs::<CudaRuntime>(false));
             specs.extend(zen6_specs::<CudaRuntime>());
+            specs.extend(dflash2_qsa_specs::<CudaRuntime>());
             let got = capture(&client, &specs, &log).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
@@ -2012,6 +2216,7 @@ fn main() {
             let mut specs = ternary_specs::<HipRuntime>();
             specs.extend(gdn_and_flash_prod_specs::<HipRuntime>(false));
             specs.extend(zen6_specs::<HipRuntime>());
+            specs.extend(dflash2_qsa_specs::<HipRuntime>());
             specs.push(Spec {
                 artifact: "moe_grouped_q4k_gfx1201",
                 entry: "moe_grouped_q4k_gfx1201",
@@ -2057,6 +2262,7 @@ fn main() {
             let mut all_specs = ternary_specs::<WgpuRuntime>();
             all_specs.extend(gdn_and_flash_prod_specs::<WgpuRuntime>(false));
             all_specs.extend(zen6_specs::<WgpuRuntime>());
+            all_specs.extend(dflash2_qsa_specs::<WgpuRuntime>());
             let specs: Vec<_> = all_specs
                 .into_iter()
                 .filter(|s| {
@@ -2068,7 +2274,10 @@ fn main() {
                             || s.artifact.starts_with("moe_swiglu_")
                             || s.artifact.starts_with("moe_weighted_")
                             || s.artifact.starts_with("qk_norm_partial_rope_")
-                            || s.artifact.starts_with("gdn_decode_mixer_128_"));
+                            || s.artifact.starts_with("gdn_decode_mixer_128_")
+                            || s.artifact.starts_with("dflash2_")
+                            || s.artifact.starts_with("qsa_index_score_")
+                            || s.artifact.starts_with("gdn_scan_trail_io_"));
                     if force_p64 && hw_plane != 64 {
                         return (s.artifact.ends_with("_f32")
                             && (s.artifact.starts_with("flash_attn_paged_split_kv_")

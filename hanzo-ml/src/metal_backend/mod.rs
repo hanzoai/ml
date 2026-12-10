@@ -2673,6 +2673,25 @@ dsl_artifacts! {
     "moe_weighted_combine_f32" => "moe_weighted_combine_f_f32",
     "moe_weighted_combine_f16" => "moe_weighted_combine_f_",
     "moe_weighted_combine_bf16" => "moe_weighted_combine_f_",
+    // Production DFlash 2 speculative decoding, QSA/LSA sparse scoring, GDN state-trail recurrence
+    "dflash2_block_conv_f32" => "dflash2_block_conv_f_f32",
+    "dflash2_block_conv_f16" => "dflash2_block_conv_f_",
+    "dflash2_block_conv_bf16" => "dflash2_block_conv_f_",
+    "dflash2_topk_f32" => "dflash2_topk_f_f32",
+    "dflash2_topk_f16" => "dflash2_topk_f_",
+    "dflash2_topk_bf16" => "dflash2_topk_f_",
+    "dflash2_greedy_walk_f32" => "dflash2_greedy_walk_f_f32",
+    "dflash2_greedy_walk_f16" => "dflash2_greedy_walk_f_",
+    "dflash2_greedy_walk_bf16" => "dflash2_greedy_walk_f_",
+    "qsa_index_score_f32" => "qsa_index_score_f_f32",
+    "qsa_index_score_f16" => "qsa_index_score_f_",
+    "qsa_index_score_bf16" => "qsa_index_score_f_",
+    "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
+    "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
+    "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
+    "gdn_scan_trail_io_k64_v64_f32" => "gdn_scan_trail_io_f_f32",
+    "gdn_scan_trail_io_k64_v64_f16" => "gdn_scan_trail_io_f_",
+    "gdn_scan_trail_io_k64_v64_bf16" => "gdn_scan_trail_io_f_",
 }
 
 /// Resource binding kind for DSL kernel dispatch via [`MetalDevice::dispatch_dsl_bindings`].
@@ -4188,6 +4207,266 @@ impl MetalDevice {
             },
             objc2_metal::MTLSize {
                 width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `dflash2_block_conv`: fused dynamic 2-tap block conv + optional residual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_block_conv_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        dynamic_k: (&Buffer, usize),
+        base_kernel: (&Buffer, usize),
+        residual: Option<(&Buffer, usize)>,
+        out: (&Buffer, usize),
+        slots: usize,
+        hidden: usize,
+        kernel_size: usize,
+        group_size: usize,
+        half_idx: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "dflash2_block_conv_f32",
+            crate::DType::F16 => "dflash2_block_conv_f16",
+            crate::DType::BF16 => "dflash2_block_conv_bf16",
+            other => crate::bail!("dflash2_block_conv_dsl: unsupported dtype {other:?}"),
+        };
+        let total = slots * hidden;
+        if total == 0 {
+            return Ok(());
+        }
+        let (r_buf, r_off, has_res) = match residual {
+            Some((b, o)) => (b, o, 1u32),
+            None => (x.0, x.1, 0u32),
+        };
+        let dims = [
+            slots as u32,
+            hidden as u32,
+            kernel_size as u32,
+            group_size as u32,
+            half_idx as u32,
+            has_res,
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(dynamic_k.0, dynamic_k.1),
+                DslBinding::In(base_kernel.0, base_kernel.1),
+                DslBinding::In(r_buf, r_off),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 12],
+            objc2_metal::MTLSize {
+                width: total.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `dflash2_topk`: single-dispatch deterministic streaming top-k (`k <= 128`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_topk_dsl(
+        &self,
+        dtype: crate::DType,
+        logits: (&Buffer, usize),
+        values_out: (&Buffer, usize),
+        indices_out: (&Buffer, usize),
+        nrows: usize,
+        ncols: usize,
+        k: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "dflash2_topk_f32",
+            crate::DType::F16 => "dflash2_topk_f16",
+            crate::DType::BF16 => "dflash2_topk_bf16",
+            other => crate::bail!("dflash2_topk_dsl: unsupported dtype {other:?}"),
+        };
+        if nrows == 0 || ncols == 0 || k == 0 {
+            return Ok(());
+        }
+        let dims = [nrows as u32, ncols as u32, k as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(logits.0, logits.1),
+                DslBinding::Out(values_out.0, values_out.1),
+                DslBinding::Out(indices_out.0, indices_out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: nrows,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `dflash2_greedy_walk`: single-dispatch pairwise candidate path walk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_greedy_walk_dsl(
+        &self,
+        dtype: crate::DType,
+        topk_vals: (&Buffer, usize),
+        topk_ids: (&Buffer, usize),
+        gate_hidden: (&Buffer, usize),
+        pred_codebook: (&Buffer, usize),
+        succ_codebook: (&Buffer, usize),
+        out_tokens: (&Buffer, usize),
+        anchor_token: u32,
+        slots: usize,
+        top_k: usize,
+        rank: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "dflash2_greedy_walk_f32",
+            crate::DType::F16 => "dflash2_greedy_walk_f16",
+            crate::DType::BF16 => "dflash2_greedy_walk_bf16",
+            other => crate::bail!("dflash2_greedy_walk_dsl: unsupported dtype {other:?}"),
+        };
+        if slots == 0 {
+            return Ok(());
+        }
+        let dims = [anchor_token, slots as u32, top_k as u32, rank as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(topk_vals.0, topk_vals.1),
+                DslBinding::In(topk_ids.0, topk_ids.1),
+                DslBinding::In(gate_hidden.0, gate_hidden.1),
+                DslBinding::In(pred_codebook.0, pred_codebook.1),
+                DslBinding::In(succ_codebook.0, succ_codebook.1),
+                DslBinding::Out(out_tokens.0, out_tokens.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 14],
+            objc2_metal::MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `qsa_index_score`: fused QSA/LSA compressed-key scoring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_index_score_dsl(
+        &self,
+        dtype: crate::DType,
+        q: (&Buffer, usize),
+        kc: (&Buffer, usize),
+        scores: (&Buffer, usize),
+        rows: usize,
+        heads: usize,
+        groups: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "qsa_index_score_f32",
+            crate::DType::F16 => "qsa_index_score_f16",
+            crate::DType::BF16 => "qsa_index_score_bf16",
+            other => crate::bail!("qsa_index_score_dsl: unsupported dtype {other:?}"),
+        };
+        if rows == 0 || groups == 0 {
+            return Ok(());
+        }
+        let dims = [rows as u32, heads as u32, groups as u32, dim as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(q.0, q.1),
+                DslBinding::In(kc.0, kc.1),
+                DslBinding::Out(scores.0, scores.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: groups,
+                height: rows,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `gdn_scan_trail_io`: GDN scan with per-step state-trail recording.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_scan_trail_dsl(
+        &self,
+        dtype: crate::DType,
+        q: (&Buffer, usize),
+        k: (&Buffer, usize),
+        v: (&Buffer, usize),
+        g: (&Buffer, usize),
+        beta: (&Buffer, usize),
+        state: (&Buffer, usize),
+        out: (&Buffer, usize),
+        trail_states: (&Buffer, usize),
+        bh_total: usize,
+        seq_len: usize,
+        k_dim: usize,
+        v_dim: usize,
+    ) -> Result<()> {
+        let artifact = match (k_dim, v_dim, dtype) {
+            (128, 128, crate::DType::F32) => "gdn_scan_trail_io_k128_v128_f32",
+            (128, 128, crate::DType::F16) => "gdn_scan_trail_io_k128_v128_f16",
+            (128, 128, crate::DType::BF16) => "gdn_scan_trail_io_k128_v128_bf16",
+            (64, 64, crate::DType::F32) => "gdn_scan_trail_io_k64_v64_f32",
+            (64, 64, crate::DType::F16) => "gdn_scan_trail_io_k64_v64_f16",
+            (64, 64, crate::DType::BF16) => "gdn_scan_trail_io_k64_v64_bf16",
+            _ => crate::bail!("gdn_scan_trail_dsl: unsupported ({k_dim}, {v_dim}, {dtype:?})"),
+        };
+        if bh_total == 0 || seq_len == 0 {
+            return Ok(());
+        }
+        let dims = [bh_total as u32, seq_len as u32];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(q.0, q.1),
+                DslBinding::In(k.0, k.1),
+                DslBinding::In(v.0, v.1),
+                DslBinding::In(g.0, g.1),
+                DslBinding::In(beta.0, beta.1),
+                DslBinding::Out(state.0, state.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Out(trail_states.0, trail_states.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 18],
+            objc2_metal::MTLSize {
+                width: v_dim / 64,
+                height: bh_total,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 64,
                 height: 1,
                 depth: 1,
             },

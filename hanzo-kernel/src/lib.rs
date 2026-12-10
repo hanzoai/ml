@@ -62,6 +62,7 @@ pub mod quant;
 
 pub mod attn;
 pub mod dag;
+pub mod dflash2_qsa;
 pub mod fuse;
 pub mod gdn;
 pub mod glu;

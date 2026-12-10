@@ -100,6 +100,7 @@ pub mod test_utils;
 pub mod utils;
 #[allow(unused_imports)]
 pub(crate) use utils::{ml_env_os, ml_env_var};
+pub mod dflash2_qsa;
 mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
