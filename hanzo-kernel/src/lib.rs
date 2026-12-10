@@ -61,6 +61,7 @@ pub mod mmq;
 pub mod quant;
 
 pub mod attn;
+pub mod compiler;
 pub mod dag;
 pub mod dflash2_qsa;
 pub mod fuse;
