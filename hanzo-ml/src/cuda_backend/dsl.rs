@@ -1997,7 +1997,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, "ple_ngram_hash_u32", total_heads, total_tokens);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            "ple_ngram_hash_u32",
+            total_heads,
+            total_tokens,
+        );
         Ok(out)
     }
 
@@ -2049,7 +2054,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, tokens * n_streams);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            hidden,
+            tokens * n_streams,
+        );
         Ok((gv, u))
     }
 
@@ -2074,7 +2084,9 @@ impl CudaDevice {
             DType::F32 => "ple_dilated_conv_silu_add_f32",
             DType::F16 => "ple_dilated_conv_silu_add_f16",
             DType::BF16 => "ple_dilated_conv_silu_add_bf16",
-            other => crate::bail!("cuda ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}"),
+            other => {
+                crate::bail!("cuda ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}")
+            }
         };
         let total = batch * seq_len * channels;
         let rows = (kernel - 1) * dilation;
@@ -2114,7 +2126,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, channels, batch * seq_len);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            channels,
+            batch * seq_len,
+        );
         Ok((delta, state_out, record_trail.then_some(trail)))
     }
 
@@ -2155,8 +2172,10 @@ impl CudaDevice {
         {
             let (rp, _gr) = cuda_storage_ptr(row_ids.0, row_ids.1, DType::U32, &stream)?;
             let (bp, _gb) = cuda_storage_ptr(base_fp8_u32.0, base_fp8_u32.1, DType::U32, &stream)?;
-            let (okp, _gok) = cuda_storage_ptr(overlay_keys.0, overlay_keys.1, DType::U32, &stream)?;
-            let (orp, _gor) = cuda_storage_ptr(overlay_revs.0, overlay_revs.1, DType::U32, &stream)?;
+            let (okp, _gok) =
+                cuda_storage_ptr(overlay_keys.0, overlay_keys.1, DType::U32, &stream)?;
+            let (orp, _gor) =
+                cuda_storage_ptr(overlay_revs.0, overlay_revs.1, DType::U32, &stream)?;
             let (ovp, _gov) = cuda_storage_ptr(overlay_vals.0, overlay_vals.1, out_dtype, &stream)?;
             let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, out_dtype, &stream)?;
             let (cfgp, _gcfg) = cfg.device_ptr(&stream);
@@ -2170,7 +2189,12 @@ impl CudaDevice {
                 )?;
             }
         }
-        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, width, num_lookups);
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            width,
+            num_lookups,
+        );
         Ok(out)
     }
 }

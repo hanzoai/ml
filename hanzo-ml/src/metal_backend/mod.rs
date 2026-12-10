@@ -4503,7 +4503,13 @@ impl MetalDevice {
         if total_tokens == 0 {
             return Ok(());
         }
-        let dims = [batch as u32, seq_len as u32, order as u32, heads as u32, eos];
+        let dims = [
+            batch as u32,
+            seq_len as u32,
+            order as u32,
+            heads as u32,
+            eos,
+        ];
         self.dispatch_dsl_bindings(
             "ple_ngram_hash_u32",
             &[

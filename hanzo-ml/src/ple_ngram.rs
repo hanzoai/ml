@@ -386,9 +386,8 @@ pub fn try_ple_ngram_hash(
             else {
                 return Ok(None);
             };
-            let out = dev.ple_ngram_hash_dsl(
-                ss, mls, mhs, szs, offs, batch, seq_len, order, heads, eos,
-            )?;
+            let out =
+                dev.ple_ngram_hash_dsl(ss, mls, mhs, szs, offs, batch, seq_len, order, heads, eos)?;
             Ok(Some(Tensor::from_storage(
                 Storage::Vulkan(out),
                 out_shape,
@@ -489,7 +488,12 @@ pub fn try_ple_gate_norm(
                 eps,
             )?;
             Ok(Some((
-                Tensor::from_storage(Storage::Cuda(gv), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Cuda(gv),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Cuda(u), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -532,7 +536,12 @@ pub fn try_ple_gate_norm(
                 eps,
             )?;
             Ok(Some((
-                Tensor::from_storage(Storage::Rocm(gv), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Rocm(gv),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Rocm(u), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -585,7 +594,12 @@ pub fn try_ple_gate_norm(
             let gv_s = crate::MetalStorage::new(gv_buf, dev.clone(), total, dtype);
             let u_s = crate::MetalStorage::new(u_buf, dev.clone(), total, dtype);
             Ok(Some((
-                Tensor::from_storage(Storage::Metal(gv_s), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Metal(gv_s),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Metal(u_s), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -617,11 +631,15 @@ pub fn try_ple_gate_norm(
             else {
                 return Ok(None);
             };
-            let (gv, u) = dev.ple_gate_norm_dsl(
-                xs, ks, vs, nqs, nks, ncs, tokens, n_streams, hidden, eps,
-            )?;
+            let (gv, u) =
+                dev.ple_gate_norm_dsl(xs, ks, vs, nqs, nks, ncs, tokens, n_streams, hidden, eps)?;
             Ok(Some((
-                Tensor::from_storage(Storage::Vulkan(gv), out_shape.clone(), BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Vulkan(gv),
+                    out_shape.clone(),
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(Storage::Vulkan(u), out_shape, BackpropOp::none(), false),
             )))
         }
@@ -691,12 +709,8 @@ pub fn try_ple_dilated_conv_silu_add(
             let (gvs, gvl) = gvc.storage_and_layout();
             let (ws, wl) = wc.storage_and_layout();
             let (ss, sl) = sc.storage_and_layout();
-            let (
-                Storage::Cuda(us),
-                Storage::Cuda(gvs),
-                Storage::Cuda(ws),
-                Storage::Cuda(ss),
-            ) = (&*us, &*gvs, &*ws, &*ss)
+            let (Storage::Cuda(us), Storage::Cuda(gvs), Storage::Cuda(ws), Storage::Cuda(ss)) =
+                (&*us, &*gvs, &*ws, &*ss)
             else {
                 return Ok(None);
             };
@@ -738,12 +752,8 @@ pub fn try_ple_dilated_conv_silu_add(
             let (gvs, gvl) = gvc.storage_and_layout();
             let (ws, wl) = wc.storage_and_layout();
             let (ss, sl) = sc.storage_and_layout();
-            let (
-                Storage::Rocm(us),
-                Storage::Rocm(gvs),
-                Storage::Rocm(ws),
-                Storage::Rocm(ss),
-            ) = (&*us, &*gvs, &*ws, &*ss)
+            let (Storage::Rocm(us), Storage::Rocm(gvs), Storage::Rocm(ws), Storage::Rocm(ss)) =
+                (&*us, &*gvs, &*ws, &*ss)
             else {
                 return Ok(None);
             };
@@ -838,8 +848,18 @@ pub fn try_ple_dilated_conv_silu_add(
                 None
             };
             Ok(Some((
-                Tensor::from_storage(Storage::Metal(delta_s), delta_shape, BackpropOp::none(), false),
-                Tensor::from_storage(Storage::Metal(state_s), state_shape, BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Metal(delta_s),
+                    delta_shape,
+                    BackpropOp::none(),
+                    false,
+                ),
+                Tensor::from_storage(
+                    Storage::Metal(state_s),
+                    state_shape,
+                    BackpropOp::none(),
+                    false,
+                ),
                 trail_t,
             )))
         }
@@ -882,7 +902,12 @@ pub fn try_ple_dilated_conv_silu_add(
                 Tensor::from_storage(Storage::Vulkan(tr), trail_shape, BackpropOp::none(), false)
             });
             Ok(Some((
-                Tensor::from_storage(Storage::Vulkan(delta), delta_shape, BackpropOp::none(), false),
+                Tensor::from_storage(
+                    Storage::Vulkan(delta),
+                    delta_shape,
+                    BackpropOp::none(),
+                    false,
+                ),
                 Tensor::from_storage(
                     Storage::Vulkan(state_out),
                     state_shape,

@@ -1697,7 +1697,18 @@ impl RocmDevice {
         unsafe {
             self.dispatch_dsl_raw(
                 artifact,
-                &[xp, kp, vp, nqp, nkp, ncp, gvp, up, cfg.as_ptr(), dims.as_ptr()],
+                &[
+                    xp,
+                    kp,
+                    vp,
+                    nqp,
+                    nkp,
+                    ncp,
+                    gvp,
+                    up,
+                    cfg.as_ptr(),
+                    dims.as_ptr(),
+                ],
                 ((tokens * n_streams) as u32, 1, 1),
                 (256, 1, 1),
             )?;
@@ -1727,7 +1738,9 @@ impl RocmDevice {
             DType::F32 => "ple_dilated_conv_silu_add_f32",
             DType::F16 => "ple_dilated_conv_silu_add_f16",
             DType::BF16 => "ple_dilated_conv_silu_add_bf16",
-            other => crate::bail!("rocm ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}"),
+            other => {
+                crate::bail!("rocm ple_dilated_conv_silu_add_dsl: unsupported dtype {other:?}")
+            }
         };
         let total = batch * seq_len * channels;
         let rows = (kernel - 1) * dilation;

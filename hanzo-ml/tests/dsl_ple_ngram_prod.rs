@@ -5,7 +5,12 @@
 //! - `ple_fp8_gather_overlay` + `SparseMemoryOverlay`: all 254 OCP FP8 E4M3FN byte values +
 //!   EngramEdit/MoDE MVCC revision pinning & selective invalidation.
 
-#![cfg(any(feature = "cuda", feature = "metal", feature = "rocm", feature = "vulkan"))]
+#![cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 
 use hanzo_ml::ple_ngram::{
     try_ple_dilated_conv_silu_add, try_ple_fp8_gather_overlay, try_ple_gate_norm,
@@ -49,7 +54,9 @@ fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((s >> 33) as u32) as f32 / (u32::MAX as f32);
             (u * 2.0 - 1.0) * scale
         })
@@ -182,7 +189,10 @@ fn dsl_ple_ngram_hash_bit_exact() {
     assert_eq!(got_t.dtype(), DType::U32);
     assert_eq!(got_t.dims(), &[batch, seq_len, total_heads]);
     let got = got_t.flatten_all().unwrap().to_vec1::<u32>().unwrap();
-    assert_eq!(got, want, "ple_ngram_hash must be bit-exact against u64 Hash::rows");
+    assert_eq!(
+        got, want,
+        "ple_ngram_hash must be bit-exact against u64 Hash::rows"
+    );
 }
 
 #[test]
@@ -201,9 +211,18 @@ fn dsl_ple_gate_norm_and_dilated_conv_parity_and_trail() {
     let x_raw = det_vec(batch * seq_len * n_streams * hidden, 601, 0.8);
     let k_raw = det_vec(batch * seq_len * n_streams * hidden, 602, 0.8);
     let v_raw = det_vec(batch * seq_len * hidden, 603, 0.8);
-    let nq_raw: Vec<f32> = det_vec(channels, 604, 0.2).into_iter().map(|v| 1.0 + v).collect();
-    let nk_raw: Vec<f32> = det_vec(channels, 605, 0.2).into_iter().map(|v| 1.0 + v).collect();
-    let nc_raw: Vec<f32> = det_vec(channels, 606, 0.2).into_iter().map(|v| 1.0 + v).collect();
+    let nq_raw: Vec<f32> = det_vec(channels, 604, 0.2)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect();
+    let nk_raw: Vec<f32> = det_vec(channels, 605, 0.2)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect();
+    let nc_raw: Vec<f32> = det_vec(channels, 606, 0.2)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect();
     let cw_raw = det_vec(channels * kernel, 607, 0.4);
     let st_raw = det_vec(batch * channels * rows, 608, 0.5);
 
@@ -401,13 +420,22 @@ fn dsl_ple_fp8_gather_and_engram_mvcc_overlay() {
         let v_row3_r3 = vec![4.75f32; width];
 
         let r1 = overlay
-            .write_row(3, &Tensor::from_vec(v_row3_r1.clone(), (width,), &dev).unwrap())
+            .write_row(
+                3,
+                &Tensor::from_vec(v_row3_r1.clone(), (width,), &dev).unwrap(),
+            )
             .unwrap();
         let r2 = overlay
-            .write_row(7, &Tensor::from_vec(v_row7_r2.clone(), (width,), &dev).unwrap())
+            .write_row(
+                7,
+                &Tensor::from_vec(v_row7_r2.clone(), (width,), &dev).unwrap(),
+            )
             .unwrap();
         let r3 = overlay
-            .write_row(3, &Tensor::from_vec(v_row3_r3.clone(), (width,), &dev).unwrap())
+            .write_row(
+                3,
+                &Tensor::from_vec(v_row3_r3.clone(), (width,), &dev).unwrap(),
+            )
             .unwrap();
         assert_eq!((r1, r2, r3), (1, 2, 3));
         assert_eq!(overlay.invalidated_rows_since(0), vec![3, 7]);
@@ -434,7 +462,9 @@ fn dsl_ple_fp8_gather_and_engram_mvcc_overlay() {
                 .unwrap()
                 .expect("overlay rev 3 should dispatch");
         let v3 = round_trip_f32(&out_r3);
-        assert!(v3[width..2 * width].iter().all(|&x| (x - 4.75).abs() < 1e-2));
+        assert!(v3[width..2 * width]
+            .iter()
+            .all(|&x| (x - 4.75).abs() < 1e-2));
         assert!(v3[2 * width..3 * width]
             .iter()
             .all(|&x| (x - (-2.25)).abs() < 1e-2));

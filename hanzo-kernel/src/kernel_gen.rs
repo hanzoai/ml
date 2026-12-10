@@ -1948,18 +1948,7 @@ fn ple_ngram_specs<R: Runtime>() -> Vec<Spec<R>> {
                 entry: $entry,
                 launch: |c| {
                     let _ = ple_dilated_conv_silu_add_run::<$ty, R>(
-                        c,
-                        &[$z; 32],
-                        &[$z; 32],
-                        &[$z; 32],
-                        &[$z; 64],
-                        1,
-                        2,
-                        16,
-                        2,
-                        2,
-                        true,
-                        true,
+                        c, &[$z; 32], &[$z; 32], &[$z; 32], &[$z; 64], 1, 2, 16, 2, 2, true, true,
                     );
                 },
             }
@@ -2008,14 +1997,54 @@ fn ple_ngram_specs<R: Runtime>() -> Vec<Spec<R>> {
             },
         },
         ple_gate_spec!("ple_gate_norm_f32", "ple_gate_norm_f_f32", f32, 0.0f32),
-        ple_gate_spec!("ple_gate_norm_f16", "ple_gate_norm_f_", half::f16, half::f16::from_f32(0.0)),
-        ple_gate_spec!("ple_gate_norm_bf16", "ple_gate_norm_f_", half::bf16, half::bf16::from_f32(0.0)),
-        ple_conv_spec!("ple_dilated_conv_silu_add_f32", "ple_dilated_conv_silu_add_f_f32", f32, 0.0f32),
-        ple_conv_spec!("ple_dilated_conv_silu_add_f16", "ple_dilated_conv_silu_add_f_", half::f16, half::f16::from_f32(0.0)),
-        ple_conv_spec!("ple_dilated_conv_silu_add_bf16", "ple_dilated_conv_silu_add_f_", half::bf16, half::bf16::from_f32(0.0)),
-        ple_fp8_spec!("ple_fp8_gather_overlay_f32", "ple_fp8_gather_overlay_f_f32", f32, 0.0f32),
-        ple_fp8_spec!("ple_fp8_gather_overlay_f16", "ple_fp8_gather_overlay_f_", half::f16, half::f16::from_f32(0.0)),
-        ple_fp8_spec!("ple_fp8_gather_overlay_bf16", "ple_fp8_gather_overlay_f_", half::bf16, half::bf16::from_f32(0.0)),
+        ple_gate_spec!(
+            "ple_gate_norm_f16",
+            "ple_gate_norm_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        ple_gate_spec!(
+            "ple_gate_norm_bf16",
+            "ple_gate_norm_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        ple_conv_spec!(
+            "ple_dilated_conv_silu_add_f32",
+            "ple_dilated_conv_silu_add_f_f32",
+            f32,
+            0.0f32
+        ),
+        ple_conv_spec!(
+            "ple_dilated_conv_silu_add_f16",
+            "ple_dilated_conv_silu_add_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        ple_conv_spec!(
+            "ple_dilated_conv_silu_add_bf16",
+            "ple_dilated_conv_silu_add_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        ple_fp8_spec!(
+            "ple_fp8_gather_overlay_f32",
+            "ple_fp8_gather_overlay_f_f32",
+            f32,
+            0.0f32
+        ),
+        ple_fp8_spec!(
+            "ple_fp8_gather_overlay_f16",
+            "ple_fp8_gather_overlay_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        ple_fp8_spec!(
+            "ple_fp8_gather_overlay_bf16",
+            "ple_fp8_gather_overlay_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
     ]
 }
 
