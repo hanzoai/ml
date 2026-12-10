@@ -74,4 +74,5 @@ pub mod packed;
 pub mod place;
 pub mod rope;
 pub mod route;
+pub mod dflash2_qsa;
 pub mod zen6;

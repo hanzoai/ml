@@ -173,6 +173,25 @@ cuda_dsl_artifacts! {
     "gdn_decode_mixer_128_f32" => "gdn_decode_mixer_128_f_f32",
     "gdn_decode_mixer_128_f16" => "gdn_decode_mixer_128_f_",
     "gdn_decode_mixer_128_bf16" => "gdn_decode_mixer_128_f_",
+    // Production DFlash 2 speculative decoding, QSA/LSA sparse scoring, GDN state-trail recurrence
+    "dflash2_block_conv_f32" => "dflash2_block_conv_f_f32",
+    "dflash2_block_conv_f16" => "dflash2_block_conv_f_",
+    "dflash2_block_conv_bf16" => "dflash2_block_conv_f_",
+    "dflash2_topk_f32" => "dflash2_topk_f_f32",
+    "dflash2_topk_f16" => "dflash2_topk_f_",
+    "dflash2_topk_bf16" => "dflash2_topk_f_",
+    "dflash2_greedy_walk_f32" => "dflash2_greedy_walk_f_f32",
+    "dflash2_greedy_walk_f16" => "dflash2_greedy_walk_f_",
+    "dflash2_greedy_walk_bf16" => "dflash2_greedy_walk_f_",
+    "qsa_index_score_f32" => "qsa_index_score_f_f32",
+    "qsa_index_score_f16" => "qsa_index_score_f_",
+    "qsa_index_score_bf16" => "qsa_index_score_f_",
+    "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
+    "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
+    "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
+    "gdn_scan_trail_io_k64_v64_f32" => "gdn_scan_trail_io_f_f32",
+    "gdn_scan_trail_io_k64_v64_f16" => "gdn_scan_trail_io_f_",
+    "gdn_scan_trail_io_k64_v64_bf16" => "gdn_scan_trail_io_f_",
 }
 
 /// Trailing `const __grid_constant__ info_st info` parameter emitted by cubecl-cpp CUDA kernels
@@ -1665,6 +1684,237 @@ impl CudaDevice {
             128,
         );
         Ok(out)
+    }
+
+    /// Canonical DSL `dflash2_block_conv`: fused dynamic 2-tap block conv + optional residual.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_block_conv_dsl(
+        &self,
+        dtype: DType,
+        x: (&CudaStorage, usize),
+        dynamic_k: (&CudaStorage, usize),
+        base_kernel: (&CudaStorage, usize),
+        residual: Option<(&CudaStorage, usize)>,
+        slots: usize,
+        hidden: usize,
+        kernel_size: usize,
+        group_size: usize,
+        half_idx: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "dflash2_block_conv_f32",
+            DType::F16 => "dflash2_block_conv_f16",
+            DType::BF16 => "dflash2_block_conv_bf16",
+            other => crate::bail!("cuda dflash2_block_conv_dsl: unsupported dtype {other:?}"),
+        };
+        let total = slots * hidden;
+        let mut out = self.alloc_dsl_float(total, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[
+            slots as u32,
+            hidden as u32,
+            kernel_size as u32,
+            group_size as u32,
+            half_idx as u32,
+            u32::from(residual.is_some()),
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(x.0, x.1, dtype, &stream)?;
+            let (dkp, _gdk) = cuda_storage_ptr(dynamic_k.0, dynamic_k.1, dtype, &stream)?;
+            let (bkp, _gbk) = cuda_storage_ptr(base_kernel.0, base_kernel.1, dtype, &stream)?;
+            let (rp, _gr) = match residual {
+                Some((s, o)) => {
+                    let (p, g) = cuda_storage_ptr(s, o, dtype, &stream)?;
+                    (p, Some(g))
+                }
+                None => (xp, None),
+            };
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<12>(
+                    artifact,
+                    &[xp, dkp, bkp, rp, op, dp],
+                    ((total as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, hidden, slots);
+        Ok(out)
+    }
+
+    /// Canonical DSL `dflash2_topk`: single-dispatch deterministic streaming top-k (`k <= 128`).
+    pub fn dflash2_topk_dsl(
+        &self,
+        dtype: DType,
+        logits: (&CudaStorage, usize),
+        nrows: usize,
+        ncols: usize,
+        k: usize,
+    ) -> Result<(CudaStorage, CudaStorage)> {
+        let artifact = match dtype {
+            DType::F32 => "dflash2_topk_f32",
+            DType::F16 => "dflash2_topk_f16",
+            DType::BF16 => "dflash2_topk_bf16",
+            other => crate::bail!("cuda dflash2_topk_dsl: unsupported dtype {other:?}"),
+        };
+        let mut vals = self.alloc_dsl_float(nrows * k, DType::F32)?;
+        let mut idxs = self.alloc_dsl_u32(nrows * k)?;
+        let dims = self.dsl_const_u32_slice(&[nrows as u32, ncols as u32, k as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (lp, _gl) = cuda_storage_ptr(logits.0, logits.1, dtype, &stream)?;
+            let (vp, _gv) = cuda_storage_ptr_mut(&mut vals, 0, DType::F32, &stream)?;
+            let (ip, _gi) = cuda_storage_ptr_mut(&mut idxs, 0, DType::U32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    artifact,
+                    &[lp, vp, ip, dp],
+                    (nrows as u32, 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, ncols, nrows);
+        Ok((vals, idxs))
+    }
+
+    /// Canonical DSL `dflash2_greedy_walk`: single-dispatch pairwise candidate path walk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_greedy_walk_dsl(
+        &self,
+        dtype: DType,
+        topk_vals: (&CudaStorage, usize),
+        topk_ids: (&CudaStorage, usize),
+        gate_hidden: (&CudaStorage, usize),
+        pred_codebook: (&CudaStorage, usize),
+        succ_codebook: (&CudaStorage, usize),
+        anchor_token: u32,
+        slots: usize,
+        top_k: usize,
+        rank: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "dflash2_greedy_walk_f32",
+            DType::F16 => "dflash2_greedy_walk_f16",
+            DType::BF16 => "dflash2_greedy_walk_bf16",
+            other => crate::bail!("cuda dflash2_greedy_walk_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_u32(slots)?;
+        let dims = self.dsl_const_u32_slice(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (vp, _gv) = cuda_storage_ptr(topk_vals.0, topk_vals.1, DType::F32, &stream)?;
+            let (ip, _gi) = cuda_storage_ptr(topk_ids.0, topk_ids.1, DType::U32, &stream)?;
+            let (gp, _gg) = cuda_storage_ptr(gate_hidden.0, gate_hidden.1, dtype, &stream)?;
+            let (pp, _gp) = cuda_storage_ptr(pred_codebook.0, pred_codebook.1, dtype, &stream)?;
+            let (sp, _gs) = cuda_storage_ptr(succ_codebook.0, succ_codebook.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, DType::U32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<14>(
+                    artifact,
+                    &[vp, ip, gp, pp, sp, op, dp],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, rank, slots);
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_index_score`: fused QSA/LSA compressed-key scoring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_index_score_dsl(
+        &self,
+        dtype: DType,
+        q: (&CudaStorage, usize),
+        kc: (&CudaStorage, usize),
+        rows: usize,
+        heads: usize,
+        groups: usize,
+        dim: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "qsa_index_score_f32",
+            DType::F16 => "qsa_index_score_f16",
+            DType::BF16 => "qsa_index_score_bf16",
+            other => crate::bail!("cuda qsa_index_score_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(rows * groups, DType::F32)?;
+        let dims = self.dsl_const_u32_slice(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (qp, _gq) = cuda_storage_ptr(q.0, q.1, dtype, &stream)?;
+            let (kp, _gk) = cuda_storage_ptr(kc.0, kc.1, dtype, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, DType::F32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<8>(
+                    artifact,
+                    &[qp, kp, op, dp],
+                    (groups as u32, rows as u32, 1),
+                    (64, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, groups, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `gdn_scan_trail_io`: GDN scan with per-step state-trail recording.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_scan_trail_dsl(
+        &self,
+        dtype: DType,
+        q: (&CudaStorage, usize),
+        k: (&CudaStorage, usize),
+        v: (&CudaStorage, usize),
+        g: (&CudaStorage, usize),
+        beta: (&CudaStorage, usize),
+        state: (&mut CudaStorage, usize),
+        bh_total: usize,
+        seq_len: usize,
+        k_dim: usize,
+        v_dim: usize,
+    ) -> Result<(CudaStorage, CudaStorage)> {
+        let artifact = match (k_dim, v_dim, dtype) {
+            (128, 128, DType::F32) => "gdn_scan_trail_io_k128_v128_f32",
+            (128, 128, DType::F16) => "gdn_scan_trail_io_k128_v128_f16",
+            (128, 128, DType::BF16) => "gdn_scan_trail_io_k128_v128_bf16",
+            (64, 64, DType::F32) => "gdn_scan_trail_io_k64_v64_f32",
+            (64, 64, DType::F16) => "gdn_scan_trail_io_k64_v64_f16",
+            (64, 64, DType::BF16) => "gdn_scan_trail_io_k64_v64_bf16",
+            _ => crate::bail!("cuda gdn_scan_trail_dsl: unsupported ({k_dim}, {v_dim}, {dtype:?})"),
+        };
+        let mut out = self.alloc_dsl_float(bh_total * seq_len * v_dim, dtype)?;
+        let mut trail = self.alloc_dsl_float(seq_len * bh_total * k_dim * v_dim, DType::F32)?;
+        let dims = self.dsl_const_u32_slice(&[bh_total as u32, seq_len as u32])?;
+        let stream = self.cuda_stream();
+        {
+            let (qp, _gq) = cuda_storage_ptr(q.0, q.1, dtype, &stream)?;
+            let (kp, _gk) = cuda_storage_ptr(k.0, k.1, dtype, &stream)?;
+            let (vp, _gv) = cuda_storage_ptr(v.0, v.1, dtype, &stream)?;
+            let (gp, _gg) = cuda_storage_ptr(g.0, g.1, DType::F32, &stream)?;
+            let (bp, _gb) = cuda_storage_ptr(beta.0, beta.1, DType::F32, &stream)?;
+            let (sp, _gs) = cuda_storage_ptr_mut(state.0, state.1, DType::F32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (tp, _gt) = cuda_storage_ptr_mut(&mut trail, 0, DType::F32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<18>(
+                    artifact,
+                    &[qp, kp, vp, gp, bp, sp, op, tp, dp],
+                    ((v_dim / 64) as u32, bh_total as u32, 1),
+                    (64, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(crate::quantized::dsl::QkImpl::Dsl, artifact, bh_total, seq_len);
+        Ok((out, trail))
     }
 }
 

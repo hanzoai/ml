@@ -425,6 +425,29 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "gdn_decode_mixer_128_f32_p64" => {
             include_bytes!("vulkan/dsl/gdn_decode_mixer_128_f32_p64.spv")
         }
+        // Canonical DSL DFlash 2, QSA/LSA sparse scoring, GDN state-trail (Wave32 + Wave64).
+        "dflash2_block_conv_f32" => include_bytes!("vulkan/dsl/dflash2_block_conv_f32.spv"),
+        "dflash2_topk_f32" => include_bytes!("vulkan/dsl/dflash2_topk_f32.spv"),
+        "dflash2_greedy_walk_f32" => include_bytes!("vulkan/dsl/dflash2_greedy_walk_f32.spv"),
+        "qsa_index_score_f32" => include_bytes!("vulkan/dsl/qsa_index_score_f32.spv"),
+        "gdn_scan_trail_io_k128_v128_f32" => {
+            include_bytes!("vulkan/dsl/gdn_scan_trail_io_k128_v128_f32.spv")
+        }
+        "gdn_scan_trail_io_k64_v64_f32" => {
+            include_bytes!("vulkan/dsl/gdn_scan_trail_io_k64_v64_f32.spv")
+        }
+        "dflash2_block_conv_f32_p64" => include_bytes!("vulkan/dsl/dflash2_block_conv_f32_p64.spv"),
+        "dflash2_topk_f32_p64" => include_bytes!("vulkan/dsl/dflash2_topk_f32_p64.spv"),
+        "dflash2_greedy_walk_f32_p64" => {
+            include_bytes!("vulkan/dsl/dflash2_greedy_walk_f32_p64.spv")
+        }
+        "qsa_index_score_f32_p64" => include_bytes!("vulkan/dsl/qsa_index_score_f32_p64.spv"),
+        "gdn_scan_trail_io_k128_v128_f32_p64" => {
+            include_bytes!("vulkan/dsl/gdn_scan_trail_io_k128_v128_f32_p64.spv")
+        }
+        "gdn_scan_trail_io_k64_v64_f32_p64" => {
+            include_bytes!("vulkan/dsl/gdn_scan_trail_io_k64_v64_f32_p64.spv")
+        }
         _ => crate::bail!("vulkan: no SPIR-V kernel for `{name}`"),
     };
     Ok(b)
@@ -5123,6 +5146,186 @@ impl VulkanDevice {
             128,
         )?;
         Ok(out)
+    }
+
+    /// Canonical DSL `dflash2_block_conv` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_block_conv_dsl(
+        &self,
+        x: &VulkanStorage,
+        dynamic_k: &VulkanStorage,
+        base_kernel: &VulkanStorage,
+        residual: Option<&VulkanStorage>,
+        slots: usize,
+        hidden: usize,
+        kernel_size: usize,
+        group_size: usize,
+        half_idx: usize,
+    ) -> Result<VulkanStorage> {
+        let total = slots * hidden;
+        let out = self.alloc_f32(total)?;
+        let (r_buf, has_res) = match residual {
+            Some(r) => (r.buffer, 1u32),
+            None => (x.buffer, 0u32),
+        };
+        let dims = self.upload_u32(&[
+            slots as u32,
+            hidden as u32,
+            kernel_size as u32,
+            group_size as u32,
+            half_idx as u32,
+            has_res,
+        ])?;
+        let artifact = self.vk_dsl_name("dflash2_block_conv_f32", "dflash2_block_conv_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                x.buffer,
+                dynamic_k.buffer,
+                base_kernel.buffer,
+                r_buf,
+                out.buffer,
+                dims.buffer,
+            ],
+            &[4],
+            ((total as u32).div_ceil(256), 1, 1),
+            hidden,
+            slots,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `dflash2_topk` (F32).
+    pub fn dflash2_topk_dsl(
+        &self,
+        logits: &VulkanStorage,
+        nrows: usize,
+        ncols: usize,
+        k: usize,
+    ) -> Result<(VulkanStorage, VulkanStorage)> {
+        let vals = self.alloc_f32(nrows * k)?;
+        let idxs = self.alloc_u32(nrows * k)?;
+        let dims = self.upload_u32(&[nrows as u32, ncols as u32, k as u32])?;
+        let artifact = self.vk_dsl_name("dflash2_topk_f32", "dflash2_topk_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[logits.buffer, vals.buffer, idxs.buffer, dims.buffer],
+            &[1, 2],
+            (nrows as u32, 1, 1),
+            ncols,
+            nrows,
+        )?;
+        Ok((vals, idxs))
+    }
+
+    /// Canonical DSL `dflash2_greedy_walk` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash2_greedy_walk_dsl(
+        &self,
+        topk_vals: &VulkanStorage,
+        topk_ids: &VulkanStorage,
+        gate_hidden: &VulkanStorage,
+        pred_codebook: &VulkanStorage,
+        succ_codebook: &VulkanStorage,
+        anchor_token: u32,
+        slots: usize,
+        top_k: usize,
+        rank: usize,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_u32(slots)?;
+        let dims = self.upload_u32(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
+        let artifact = self.vk_dsl_name("dflash2_greedy_walk_f32", "dflash2_greedy_walk_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                topk_vals.buffer,
+                topk_ids.buffer,
+                gate_hidden.buffer,
+                pred_codebook.buffer,
+                succ_codebook.buffer,
+                out.buffer,
+                dims.buffer,
+            ],
+            &[5],
+            (1, 1, 1),
+            rank,
+            slots,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_index_score` (F32).
+    pub fn qsa_index_score_dsl(
+        &self,
+        q: &VulkanStorage,
+        kc: &VulkanStorage,
+        rows: usize,
+        heads: usize,
+        groups: usize,
+        dim: usize,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(rows * groups)?;
+        let dims = self.upload_u32(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
+        let artifact = self.vk_dsl_name("qsa_index_score_f32", "qsa_index_score_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[q.buffer, kc.buffer, out.buffer, dims.buffer],
+            &[2],
+            (groups as u32, rows as u32, 1),
+            groups,
+            rows,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `gdn_scan_trail_io` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_scan_trail_dsl(
+        &self,
+        q: &VulkanStorage,
+        k: &VulkanStorage,
+        v: &VulkanStorage,
+        g: &VulkanStorage,
+        beta: &VulkanStorage,
+        state: &VulkanStorage,
+        bh_total: usize,
+        seq_len: usize,
+        k_dim: usize,
+        v_dim: usize,
+    ) -> Result<(VulkanStorage, VulkanStorage)> {
+        let artifact = match (k_dim, v_dim) {
+            (128, 128) => self.vk_dsl_name(
+                "gdn_scan_trail_io_k128_v128_f32",
+                "gdn_scan_trail_io_k128_v128_f32_p64",
+            ),
+            (64, 64) => self.vk_dsl_name(
+                "gdn_scan_trail_io_k64_v64_f32",
+                "gdn_scan_trail_io_k64_v64_f32_p64",
+            ),
+            _ => crate::bail!("vulkan gdn_scan_trail_dsl: unsupported ({k_dim}, {v_dim})"),
+        };
+        let out = self.alloc_f32(bh_total * seq_len * v_dim)?;
+        let trail = self.alloc_f32(seq_len * bh_total * k_dim * v_dim)?;
+        let dims = self.upload_u32(&[bh_total as u32, seq_len as u32])?;
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                q.buffer,
+                k.buffer,
+                v.buffer,
+                g.buffer,
+                beta.buffer,
+                state.buffer,
+                out.buffer,
+                trail.buffer,
+                dims.buffer,
+            ],
+            &[5, 6, 7],
+            ((v_dim / 64) as u32, bh_total as u32, 1),
+            bh_total,
+            seq_len,
+        )?;
+        Ok((out, trail))
     }
 
     /// TQ2_0 matvec with the activation supplied as a host f32 slice (`x.len() == k`).
