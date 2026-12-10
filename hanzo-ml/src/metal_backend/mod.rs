@@ -2702,6 +2702,24 @@ dsl_artifacts! {
     "ple_fp8_gather_overlay_f32" => "ple_fp8_gather_overlay_f_f32",
     "ple_fp8_gather_overlay_f16" => "ple_fp8_gather_overlay_f_",
     "ple_fp8_gather_overlay_bf16" => "ple_fp8_gather_overlay_f_",
+    "moe_afq_gate_up_silu_f32" => "moe_afq_gate_up_silu_f_f32",
+    "moe_afq_gate_up_silu_f16" => "moe_afq_gate_up_silu_f_",
+    "moe_afq_gate_up_silu_bf16" => "moe_afq_gate_up_silu_f_",
+    "moe_afq_down_weighted_f32" => "moe_afq_down_weighted_f_f32",
+    "moe_afq_down_weighted_f16" => "moe_afq_down_weighted_f_",
+    "moe_afq_down_weighted_bf16" => "moe_afq_down_weighted_f_",
+    "moe_afq_grouped_proj_f32" => "moe_afq_grouped_proj_f_f32",
+    "moe_afq_grouped_proj_f16" => "moe_afq_grouped_proj_f_",
+    "moe_afq_grouped_proj_bf16" => "moe_afq_grouped_proj_f_",
+    "moe_grouped_pq2_0_f32" => "moe_grouped_pq2_0_f_f32",
+    "moe_grouped_pq2_0_f16" => "moe_grouped_pq2_0_f_",
+    "moe_grouped_pq2_0_bf16" => "moe_grouped_pq2_0_f_",
+    "moe_grouped_q4k_f32" => "moe_grouped_q4k_f_f32",
+    "moe_grouped_q4k_f16" => "moe_grouped_q4k_f_",
+    "moe_grouped_q4k_bf16" => "moe_grouped_q4k_f_",
+    "moe_mxfp4_grouped_proj_f32" => "moe_mxfp4_grouped_proj_f_f32",
+    "moe_mxfp4_grouped_proj_f16" => "moe_mxfp4_grouped_proj_f_",
+    "moe_mxfp4_grouped_proj_bf16" => "moe_mxfp4_grouped_proj_f_",
 }
 
 /// Resource binding kind for DSL kernel dispatch via [`MetalDevice::dispatch_dsl_bindings`].
@@ -4717,6 +4735,375 @@ impl MetalDevice {
                 depth: 1,
             },
         )
+    }
+
+    /// Hanzo DSL `moe_afq_gate_up_silu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_gate_up_silu_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        w_gate: (&Buffer, usize),
+        s_gate: (&Buffer, usize),
+        b_gate: (&Buffer, usize),
+        w_up: (&Buffer, usize),
+        s_up: (&Buffer, usize),
+        b_up: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        rowids: (&Buffer, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        act_mode: u32,
+    ) -> Result<MetalStorage> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_afq_gate_up_silu_f32",
+            crate::DType::F16 => "moe_afq_gate_up_silu_f16",
+            crate::DType::BF16 => "moe_afq_gate_up_silu_bf16",
+            other => crate::bail!("moe_afq_gate_up_silu_dsl: unsupported dtype {other:?}"),
+        };
+        let out_count = num_tokens * topk * n;
+        let out_buf = self.new_buffer(out_count, dtype, "moe_afq_gate_up_silu_out")?;
+        let meta = [
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            act_mode,
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(w_gate.0, w_gate.1),
+                DslBinding::In(s_gate.0, s_gate.1),
+                DslBinding::In(b_gate.0, b_gate.1),
+                DslBinding::In(w_up.0, w_up.1),
+                DslBinding::In(s_up.0, s_up.1),
+                DslBinding::In(b_up.0, b_up.1),
+                DslBinding::In(offsets.0, offsets.1),
+                DslBinding::In(rowids.0, rowids.1),
+                DslBinding::Out(&out_buf, 0),
+                DslBinding::Bytes(slice_as_bytes(&meta)),
+            ],
+            &[0u32; 22],
+            objc2_metal::MTLSize {
+                width: n.div_ceil(4),
+                height: num_experts,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(MetalStorage::new(out_buf, self.clone(), out_count, dtype))
+    }
+
+    /// Hanzo DSL `moe_afq_down_weighted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_down_weighted_dsl(
+        &self,
+        dtype: crate::DType,
+        act: (&Buffer, usize),
+        w_down: (&Buffer, usize),
+        s_down: (&Buffer, usize),
+        b_down: (&Buffer, usize),
+        ids: (&Buffer, usize),
+        weights: (&Buffer, usize),
+        shared: (&Buffer, usize),
+        num_tokens: usize,
+        n: usize,
+        k: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        has_shared: bool,
+    ) -> Result<MetalStorage> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_afq_down_weighted_f32",
+            crate::DType::F16 => "moe_afq_down_weighted_f16",
+            crate::DType::BF16 => "moe_afq_down_weighted_bf16",
+            other => crate::bail!("moe_afq_down_weighted_dsl: unsupported dtype {other:?}"),
+        };
+        let out_count = num_tokens * n;
+        let out_buf = self.new_buffer(out_count, dtype, "moe_afq_down_weighted_out")?;
+        let meta = [
+            num_tokens as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(has_shared),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(act.0, act.1),
+                DslBinding::In(w_down.0, w_down.1),
+                DslBinding::In(s_down.0, s_down.1),
+                DslBinding::In(b_down.0, b_down.1),
+                DslBinding::In(ids.0, ids.1),
+                DslBinding::In(weights.0, weights.1),
+                DslBinding::In(shared.0, shared.1),
+                DslBinding::Out(&out_buf, 0),
+                DslBinding::Bytes(slice_as_bytes(&meta)),
+            ],
+            &[0u32; 18],
+            objc2_metal::MTLSize {
+                width: n.div_ceil(4),
+                height: num_tokens,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(MetalStorage::new(out_buf, self.clone(), out_count, dtype))
+    }
+
+    /// Hanzo DSL `moe_afq_grouped_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_grouped_proj_dsl(
+        &self,
+        dtype: crate::DType,
+        x: (&Buffer, usize),
+        w_q: (&Buffer, usize),
+        scales: (&Buffer, usize),
+        biases: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        rowids: (&Buffer, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        x_has_slot: bool,
+    ) -> Result<MetalStorage> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_afq_grouped_proj_f32",
+            crate::DType::F16 => "moe_afq_grouped_proj_f16",
+            crate::DType::BF16 => "moe_afq_grouped_proj_bf16",
+            other => crate::bail!("moe_afq_grouped_proj_dsl: unsupported dtype {other:?}"),
+        };
+        let out_count = num_tokens * topk * n;
+        let out_buf = self.new_buffer(out_count, dtype, "moe_afq_grouped_proj_out")?;
+        let meta = [
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(x_has_slot),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(w_q.0, w_q.1),
+                DslBinding::In(scales.0, scales.1),
+                DslBinding::In(biases.0, biases.1),
+                DslBinding::In(offsets.0, offsets.1),
+                DslBinding::In(rowids.0, rowids.1),
+                DslBinding::Out(&out_buf, 0),
+                DslBinding::Bytes(slice_as_bytes(&meta)),
+            ],
+            &[0u32; 16],
+            objc2_metal::MTLSize {
+                width: n.div_ceil(4),
+                height: num_experts,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(MetalStorage::new(out_buf, self.clone(), out_count, dtype))
+    }
+
+    /// Hanzo DSL `moe_grouped_pq2_0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_pq2_0_dsl(
+        &self,
+        dtype: crate::DType,
+        wq: (&Buffer, usize),
+        x: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        rowids: (&Buffer, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<MetalStorage> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_grouped_pq2_0_f32",
+            crate::DType::F16 => "moe_grouped_pq2_0_f16",
+            crate::DType::BF16 => "moe_grouped_pq2_0_bf16",
+            other => crate::bail!("moe_grouped_pq2_0_dsl: unsupported dtype {other:?}"),
+        };
+        let out_count = num_tokens * topk * n;
+        let out_buf = self.new_buffer(out_count, dtype, "moe_grouped_pq2_0_out")?;
+        let meta = [
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(wq.0, wq.1),
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(offsets.0, offsets.1),
+                DslBinding::In(rowids.0, rowids.1),
+                DslBinding::Out(&out_buf, 0),
+                DslBinding::Bytes(slice_as_bytes(&meta)),
+            ],
+            &[0u32; 12],
+            objc2_metal::MTLSize {
+                width: n.div_ceil(4),
+                height: num_experts,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(MetalStorage::new(out_buf, self.clone(), out_count, dtype))
+    }
+
+    /// Hanzo DSL `moe_grouped_q4k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_q4k_dsl(
+        &self,
+        dtype: crate::DType,
+        wq: (&Buffer, usize),
+        x: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        rowids: (&Buffer, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<MetalStorage> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_grouped_q4k_f32",
+            crate::DType::F16 => "moe_grouped_q4k_f16",
+            crate::DType::BF16 => "moe_grouped_q4k_bf16",
+            other => crate::bail!("moe_grouped_q4k_dsl: unsupported dtype {other:?}"),
+        };
+        let out_count = num_tokens * topk * n;
+        let out_buf = self.new_buffer(out_count, dtype, "moe_grouped_q4k_out")?;
+        let meta = [
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(wq.0, wq.1),
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(offsets.0, offsets.1),
+                DslBinding::In(rowids.0, rowids.1),
+                DslBinding::Out(&out_buf, 0),
+                DslBinding::Bytes(slice_as_bytes(&meta)),
+            ],
+            &[0u32; 12],
+            objc2_metal::MTLSize {
+                width: n.div_ceil(4),
+                height: num_experts,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(MetalStorage::new(out_buf, self.clone(), out_count, dtype))
+    }
+
+    /// Hanzo DSL `moe_mxfp4_grouped_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp4_grouped_proj_dsl(
+        &self,
+        dtype: crate::DType,
+        w_fp4: (&Buffer, usize),
+        scales_e8m0: (&Buffer, usize),
+        x: (&Buffer, usize),
+        offsets: (&Buffer, usize),
+        rowids: (&Buffer, usize),
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<MetalStorage> {
+        let artifact = match dtype {
+            crate::DType::F32 => "moe_mxfp4_grouped_proj_f32",
+            crate::DType::F16 => "moe_mxfp4_grouped_proj_f16",
+            crate::DType::BF16 => "moe_mxfp4_grouped_proj_bf16",
+            other => crate::bail!("moe_mxfp4_grouped_proj_dsl: unsupported dtype {other:?}"),
+        };
+        let out_count = num_tokens * topk * n;
+        let out_buf = self.new_buffer(out_count, dtype, "moe_mxfp4_grouped_proj_out")?;
+        let meta = [
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(w_fp4.0, w_fp4.1),
+                DslBinding::In(scales_e8m0.0, scales_e8m0.1),
+                DslBinding::In(x.0, x.1),
+                DslBinding::In(offsets.0, offsets.1),
+                DslBinding::In(rowids.0, rowids.1),
+                DslBinding::Out(&out_buf, 0),
+                DslBinding::Bytes(slice_as_bytes(&meta)),
+            ],
+            &[0u32; 14],
+            objc2_metal::MTLSize {
+                width: n.div_ceil(4),
+                height: num_experts,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(MetalStorage::new(out_buf, self.clone(), out_count, dtype))
     }
 }
 

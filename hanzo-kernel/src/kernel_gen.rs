@@ -1336,6 +1336,7 @@ fn metal_specs() -> Vec<Spec<cubecl::wgpu::WgpuRuntime>> {
     specs.extend(zen6_specs::<R>());
     specs.extend(dflash2_qsa_specs::<R>());
     specs.extend(ple_ngram_specs::<R>());
+    specs.extend(moe_grouped_specs::<R>());
     specs
 }
 
@@ -2048,6 +2049,275 @@ fn ple_ngram_specs<R: Runtime>() -> Vec<Spec<R>> {
     ]
 }
 
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    all(feature = "vulkan", feature = "spirv-dump")
+))]
+fn moe_grouped_specs<R: Runtime>() -> Vec<Spec<R>> {
+    use hanzo_kernel::moe_grouped::*;
+    macro_rules! afq_gu_spec {
+        ($art:literal, $ent:literal, $ty:ty, $zero:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $ent,
+                launch: |c| {
+                    let _ = moe_afq_gate_up_silu_run_as::<$ty, R>(
+                        c,
+                        &vec![$zero; 2 * 64],
+                        &vec![0u32; 2 * 4 * 8],
+                        &vec![$zero; 2 * 4 * 2],
+                        &vec![$zero; 2 * 4 * 2],
+                        &vec![0u32; 2 * 4 * 8],
+                        &vec![$zero; 2 * 4 * 2],
+                        &vec![$zero; 2 * 4 * 2],
+                        &[0u32, 2, 2],
+                        &[0u32, 0, 0, 1],
+                        2,
+                        4,
+                        64,
+                        2,
+                        1,
+                        32,
+                        4,
+                        0,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! afq_down_spec {
+        ($art:literal, $ent:literal, $ty:ty, $zero:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $ent,
+                launch: |c| {
+                    let _ = moe_afq_down_weighted_run_as::<$ty, R>(
+                        c,
+                        &vec![$zero; 2 * 64],
+                        &vec![0u32; 2 * 4 * 8],
+                        &vec![$zero; 2 * 4 * 2],
+                        &vec![$zero; 2 * 4 * 2],
+                        &[0u32, 1],
+                        &[1.0f32, 1.0f32],
+                        &vec![$zero; 2 * 4],
+                        2,
+                        4,
+                        64,
+                        1,
+                        32,
+                        4,
+                        true,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! afq_proj_spec {
+        ($art:literal, $ent:literal, $ty:ty, $zero:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $ent,
+                launch: |c| {
+                    let _ = moe_afq_grouped_proj_run_as::<$ty, R>(
+                        c,
+                        &vec![$zero; 2 * 64],
+                        &vec![0u32; 2 * 4 * 8],
+                        &vec![$zero; 2 * 4 * 2],
+                        &vec![$zero; 2 * 4 * 2],
+                        &[0u32, 2, 2],
+                        &[0u32, 0, 0, 1],
+                        2,
+                        4,
+                        64,
+                        2,
+                        1,
+                        32,
+                        4,
+                        false,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! pq2_moe_spec {
+        ($art:literal, $ent:literal, $ty:ty, $zero:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $ent,
+                launch: |c| {
+                    let _ = moe_grouped_pq2_0_run_as::<$ty, R>(
+                        c,
+                        &vec![0u32; 2 * 4 * 9],
+                        &vec![$zero; 2 * 128],
+                        &[0u32, 2, 2],
+                        &[0u32, 0, 0, 1],
+                        2,
+                        4,
+                        128,
+                        2,
+                        1,
+                        false,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! q4k_moe_spec {
+        ($art:literal, $ent:literal, $ty:ty, $zero:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $ent,
+                launch: |c| {
+                    let _ = moe_grouped_q4k_run_as::<$ty, R>(
+                        c,
+                        &vec![0u32; 2 * 4 * 36],
+                        &vec![$zero; 2 * 256],
+                        &[0u32, 2, 2],
+                        &[0u32, 0, 0, 1],
+                        2,
+                        4,
+                        256,
+                        2,
+                        1,
+                        false,
+                    );
+                },
+            }
+        };
+    }
+    macro_rules! mxfp4_moe_spec {
+        ($art:literal, $ent:literal, $ty:ty, $zero:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $ent,
+                launch: |c| {
+                    let _ = moe_mxfp4_grouped_proj_run_as::<$ty, R>(
+                        c,
+                        &vec![0u32; 2 * 4 * 8],
+                        &vec![0x7f7f_7f7fu32; 2 * 4],
+                        &vec![$zero; 2 * 64],
+                        &[0u32, 2, 2],
+                        &[0u32, 0, 0, 1],
+                        2,
+                        4,
+                        64,
+                        2,
+                        1,
+                        false,
+                    );
+                },
+            }
+        };
+    }
+    vec![
+        afq_gu_spec!(
+            "moe_afq_gate_up_silu_f32",
+            "moe_afq_gate_up_silu_f_f32",
+            f32,
+            0.0f32
+        ),
+        afq_gu_spec!(
+            "moe_afq_gate_up_silu_f16",
+            "moe_afq_gate_up_silu_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        afq_gu_spec!(
+            "moe_afq_gate_up_silu_bf16",
+            "moe_afq_gate_up_silu_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        afq_down_spec!(
+            "moe_afq_down_weighted_f32",
+            "moe_afq_down_weighted_f_f32",
+            f32,
+            0.0f32
+        ),
+        afq_down_spec!(
+            "moe_afq_down_weighted_f16",
+            "moe_afq_down_weighted_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        afq_down_spec!(
+            "moe_afq_down_weighted_bf16",
+            "moe_afq_down_weighted_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        afq_proj_spec!(
+            "moe_afq_grouped_proj_f32",
+            "moe_afq_grouped_proj_f_f32",
+            f32,
+            0.0f32
+        ),
+        afq_proj_spec!(
+            "moe_afq_grouped_proj_f16",
+            "moe_afq_grouped_proj_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        afq_proj_spec!(
+            "moe_afq_grouped_proj_bf16",
+            "moe_afq_grouped_proj_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        pq2_moe_spec!(
+            "moe_grouped_pq2_0_f32",
+            "moe_grouped_pq2_0_f_f32",
+            f32,
+            0.0f32
+        ),
+        pq2_moe_spec!(
+            "moe_grouped_pq2_0_f16",
+            "moe_grouped_pq2_0_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        pq2_moe_spec!(
+            "moe_grouped_pq2_0_bf16",
+            "moe_grouped_pq2_0_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        q4k_moe_spec!("moe_grouped_q4k_f32", "moe_grouped_q4k_f_f32", f32, 0.0f32),
+        q4k_moe_spec!(
+            "moe_grouped_q4k_f16",
+            "moe_grouped_q4k_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        q4k_moe_spec!(
+            "moe_grouped_q4k_bf16",
+            "moe_grouped_q4k_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        mxfp4_moe_spec!(
+            "moe_mxfp4_grouped_proj_f32",
+            "moe_mxfp4_grouped_proj_f_f32",
+            f32,
+            0.0f32
+        ),
+        mxfp4_moe_spec!(
+            "moe_mxfp4_grouped_proj_f16",
+            "moe_mxfp4_grouped_proj_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        mxfp4_moe_spec!(
+            "moe_mxfp4_grouped_proj_bf16",
+            "moe_mxfp4_grouped_proj_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+    ]
+}
+
 #[cfg(any(feature = "metal", feature = "cuda", feature = "rocm"))]
 fn write_or_check(dir: &Path, check: bool, ext: &str, items: &[(&str, String)]) -> bool {
     let mut ok = true;
@@ -2339,6 +2609,7 @@ fn main() {
             specs.extend(zen6_specs::<CudaRuntime>());
             specs.extend(dflash2_qsa_specs::<CudaRuntime>());
             specs.extend(ple_ngram_specs::<CudaRuntime>());
+            specs.extend(moe_grouped_specs::<CudaRuntime>());
             let got = capture(&client, &specs, &log).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
@@ -2358,6 +2629,7 @@ fn main() {
             specs.extend(zen6_specs::<HipRuntime>());
             specs.extend(dflash2_qsa_specs::<HipRuntime>());
             specs.extend(ple_ngram_specs::<HipRuntime>());
+            specs.extend(moe_grouped_specs::<HipRuntime>());
             specs.push(Spec {
                 artifact: "moe_grouped_q4k_gfx1201",
                 entry: "moe_grouped_q4k_gfx1201",
@@ -2405,6 +2677,7 @@ fn main() {
             all_specs.extend(zen6_specs::<WgpuRuntime>());
             all_specs.extend(dflash2_qsa_specs::<WgpuRuntime>());
             all_specs.extend(ple_ngram_specs::<WgpuRuntime>());
+            all_specs.extend(moe_grouped_specs::<WgpuRuntime>());
             let specs: Vec<_> = all_specs
                 .into_iter()
                 .filter(|s| {
@@ -2415,6 +2688,9 @@ fn main() {
                             || s.artifact.starts_with("moe_bin_")
                             || s.artifact.starts_with("moe_swiglu_")
                             || s.artifact.starts_with("moe_weighted_")
+                            || s.artifact.starts_with("moe_afq_")
+                            || s.artifact.starts_with("moe_grouped_")
+                            || s.artifact.starts_with("moe_mxfp4_")
                             || s.artifact.starts_with("qk_norm_partial_rope_")
                             || s.artifact.starts_with("gdn_decode_mixer_128_")
                             || s.artifact.starts_with("dflash2_")

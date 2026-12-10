@@ -464,6 +464,34 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "ple_fp8_gather_overlay_f32_p64" => {
             include_bytes!("vulkan/dsl/ple_fp8_gather_overlay_f32_p64.spv")
         }
+        "moe_afq_gate_up_silu_f32" => {
+            include_bytes!("vulkan/dsl/moe_afq_gate_up_silu_f32.spv")
+        }
+        "moe_afq_down_weighted_f32" => {
+            include_bytes!("vulkan/dsl/moe_afq_down_weighted_f32.spv")
+        }
+        "moe_afq_grouped_proj_f32" => {
+            include_bytes!("vulkan/dsl/moe_afq_grouped_proj_f32.spv")
+        }
+        "moe_grouped_pq2_0_f32" => include_bytes!("vulkan/dsl/moe_grouped_pq2_0_f32.spv"),
+        "moe_grouped_q4k_f32" => include_bytes!("vulkan/dsl/moe_grouped_q4k_f32.spv"),
+        "moe_mxfp4_grouped_proj_f32" => {
+            include_bytes!("vulkan/dsl/moe_mxfp4_grouped_proj_f32.spv")
+        }
+        "moe_afq_gate_up_silu_f32_p64" => {
+            include_bytes!("vulkan/dsl/moe_afq_gate_up_silu_f32_p64.spv")
+        }
+        "moe_afq_down_weighted_f32_p64" => {
+            include_bytes!("vulkan/dsl/moe_afq_down_weighted_f32_p64.spv")
+        }
+        "moe_afq_grouped_proj_f32_p64" => {
+            include_bytes!("vulkan/dsl/moe_afq_grouped_proj_f32_p64.spv")
+        }
+        "moe_grouped_pq2_0_f32_p64" => include_bytes!("vulkan/dsl/moe_grouped_pq2_0_f32_p64.spv"),
+        "moe_grouped_q4k_f32_p64" => include_bytes!("vulkan/dsl/moe_grouped_q4k_f32_p64.spv"),
+        "moe_mxfp4_grouped_proj_f32_p64" => {
+            include_bytes!("vulkan/dsl/moe_mxfp4_grouped_proj_f32_p64.spv")
+        }
         _ => crate::bail!("vulkan: no SPIR-V kernel for `{name}`"),
     };
     Ok(b)
@@ -5537,6 +5565,295 @@ impl VulkanDevice {
             ((total as u32).div_ceil(256), 1, 1),
             width,
             num_lookups,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_gate_up_silu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_gate_up_silu_dsl(
+        &self,
+        x: &VulkanStorage,
+        w_gate: &VulkanStorage,
+        s_gate: &VulkanStorage,
+        b_gate: &VulkanStorage,
+        w_up: &VulkanStorage,
+        s_up: &VulkanStorage,
+        b_up: &VulkanStorage,
+        offsets: &VulkanStorage,
+        rowids: &VulkanStorage,
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        act_mode: u32,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_tokens * topk * n)?;
+        let meta = self.upload_u32(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            act_mode,
+        ])?;
+        let artifact = self.vk_dsl_name("moe_afq_gate_up_silu_f32", "moe_afq_gate_up_silu_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                x.buffer,
+                w_gate.buffer,
+                s_gate.buffer,
+                b_gate.buffer,
+                w_up.buffer,
+                s_up.buffer,
+                b_up.buffer,
+                offsets.buffer,
+                rowids.buffer,
+                out.buffer,
+                meta.buffer,
+            ],
+            &[9],
+            ((n as u32).div_ceil(4), num_experts as u32, 1),
+            n,
+            k,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_down_weighted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_down_weighted_dsl(
+        &self,
+        act: &VulkanStorage,
+        w_down: &VulkanStorage,
+        s_down: &VulkanStorage,
+        b_down: &VulkanStorage,
+        ids: &VulkanStorage,
+        weights: &VulkanStorage,
+        shared: &VulkanStorage,
+        num_tokens: usize,
+        n: usize,
+        k: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        has_shared: bool,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_tokens * n)?;
+        let meta = self.upload_u32(&[
+            num_tokens as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(has_shared),
+        ])?;
+        let artifact =
+            self.vk_dsl_name("moe_afq_down_weighted_f32", "moe_afq_down_weighted_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                act.buffer,
+                w_down.buffer,
+                s_down.buffer,
+                b_down.buffer,
+                ids.buffer,
+                weights.buffer,
+                shared.buffer,
+                out.buffer,
+                meta.buffer,
+            ],
+            &[7],
+            ((n as u32).div_ceil(4), num_tokens as u32, 1),
+            n,
+            k,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_afq_grouped_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_afq_grouped_proj_dsl(
+        &self,
+        x: &VulkanStorage,
+        w_q: &VulkanStorage,
+        scales: &VulkanStorage,
+        biases: &VulkanStorage,
+        offsets: &VulkanStorage,
+        rowids: &VulkanStorage,
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        group_size: usize,
+        bits: usize,
+        x_has_slot: bool,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_tokens * topk * n)?;
+        let meta = self.upload_u32(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            group_size as u32,
+            bits as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let artifact = self.vk_dsl_name("moe_afq_grouped_proj_f32", "moe_afq_grouped_proj_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                x.buffer,
+                w_q.buffer,
+                scales.buffer,
+                biases.buffer,
+                offsets.buffer,
+                rowids.buffer,
+                out.buffer,
+                meta.buffer,
+            ],
+            &[6],
+            ((n as u32).div_ceil(4), num_experts as u32, 1),
+            n,
+            k,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_grouped_pq2_0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_pq2_0_dsl(
+        &self,
+        wq: &VulkanStorage,
+        x: &VulkanStorage,
+        offsets: &VulkanStorage,
+        rowids: &VulkanStorage,
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_tokens * topk * n)?;
+        let meta = self.upload_u32(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let artifact = self.vk_dsl_name("moe_grouped_pq2_0_f32", "moe_grouped_pq2_0_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                wq.buffer,
+                x.buffer,
+                offsets.buffer,
+                rowids.buffer,
+                out.buffer,
+                meta.buffer,
+            ],
+            &[4],
+            ((n as u32).div_ceil(4), num_experts as u32, 1),
+            n,
+            k,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_grouped_q4k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_q4k_dsl(
+        &self,
+        wq: &VulkanStorage,
+        x: &VulkanStorage,
+        offsets: &VulkanStorage,
+        rowids: &VulkanStorage,
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_tokens * topk * n)?;
+        let meta = self.upload_u32(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let artifact = self.vk_dsl_name("moe_grouped_q4k_f32", "moe_grouped_q4k_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                wq.buffer,
+                x.buffer,
+                offsets.buffer,
+                rowids.buffer,
+                out.buffer,
+                meta.buffer,
+            ],
+            &[4],
+            ((n as u32).div_ceil(4), num_experts as u32, 1),
+            n,
+            k,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `moe_mxfp4_grouped_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp4_grouped_proj_dsl(
+        &self,
+        w_fp4: &VulkanStorage,
+        scales_e8m0: &VulkanStorage,
+        x: &VulkanStorage,
+        offsets: &VulkanStorage,
+        rowids: &VulkanStorage,
+        num_experts: usize,
+        n: usize,
+        k: usize,
+        num_tokens: usize,
+        topk: usize,
+        x_has_slot: bool,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(num_tokens * topk * n)?;
+        let meta = self.upload_u32(&[
+            num_experts as u32,
+            n as u32,
+            k as u32,
+            topk as u32,
+            u32::from(x_has_slot),
+        ])?;
+        let artifact = self.vk_dsl_name(
+            "moe_mxfp4_grouped_proj_f32",
+            "moe_mxfp4_grouped_proj_f32_p64",
+        );
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                w_fp4.buffer,
+                scales_e8m0.buffer,
+                x.buffer,
+                offsets.buffer,
+                rowids.buffer,
+                out.buffer,
+                meta.buffer,
+            ],
+            &[5],
+            ((n as u32).div_ceil(4), num_experts as u32, 1),
+            n,
+            k,
         )?;
         Ok(out)
     }

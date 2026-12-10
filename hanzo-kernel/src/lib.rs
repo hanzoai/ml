@@ -69,6 +69,7 @@ pub mod glu;
 pub mod grad;
 pub mod grouped_q4k;
 pub mod island;
+pub mod moe_grouped;
 pub mod norm;
 pub mod optim;
 pub mod packed;
