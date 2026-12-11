@@ -108,6 +108,14 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     Err(Error::NotCompiledWithCudaSupport)
 }
 
+pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
+    _device: &CudaDevice,
+    _data: &[T],
+    _from_file_mmap: bool,
+) -> Result<super::QStorage> {
+    Err(Error::NotCompiledWithCudaSupport)
+}
+
 #[cfg(not(feature = "cuda"))]
 mod cpu_fwht_fallback {
     use crate::{DType, Device, Module, Result, Shape, Tensor};

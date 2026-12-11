@@ -1377,6 +1377,7 @@ impl RocmDevice {
         dt_bias: (&RocmStorage, usize),
         norm_w: (&RocmStorage, usize),
         state: (&mut RocmStorage, usize),
+        batch_size: usize,
         num_k_heads: usize,
         num_v_heads: usize,
         eps: f32,
@@ -1388,9 +1389,14 @@ impl RocmDevice {
             DType::BF16 => "gdn_decode_mixer_128_bf16",
             other => crate::bail!("rocm gdn_decode_mixer_128_dsl: unsupported dtype {other:?}"),
         };
-        let out = self.alloc_dsl_float(num_v_heads * 128, out_dtype)?;
+        let total_v_heads = batch_size * num_v_heads;
+        let out = self.alloc_dsl_float(total_v_heads * 128, out_dtype)?;
         let cfg = self.dsl_const_f32_slice(&[eps])?;
-        let dims = self.dsl_const_u32_slice(&[num_k_heads as u32, u32::from(use_sigmoid)])?;
+        let dims = self.dsl_const_u32_slice(&[
+            num_k_heads as u32,
+            u32::from(use_sigmoid),
+            num_v_heads as u32,
+        ])?;
         let qkvp = rocm_storage_ptr(mixed_qkv.0, mixed_qkv.1, DType::F32)?;
         let ap = rocm_storage_ptr(a_in.0, a_in.1, DType::F32)?;
         let bp = rocm_storage_ptr(b_in.0, b_in.1, DType::F32)?;
@@ -1416,11 +1422,11 @@ impl RocmDevice {
                     cfg.as_ptr(),
                     dims.as_ptr(),
                 ],
-                (num_v_heads as u32, 1, 1),
+                (total_v_heads as u32, 1, 1),
                 (128, 1, 1),
             )?;
         }
-        dsl::note_dispatch(QkImpl::Dsl, artifact, num_v_heads, 128);
+        dsl::note_dispatch(QkImpl::Dsl, artifact, total_v_heads, 128);
         Ok(out)
     }
 

@@ -122,6 +122,7 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     size_in_bytes: usize,
     dims: Vec<usize>,
     device: &Device,
+    from_file_mmap: bool,
 ) -> Result<super::QTensor> {
     let raw_data_ptr = raw_data.as_ptr();
     let n_blocks = size_in_bytes / std::mem::size_of::<T>();
@@ -129,7 +130,7 @@ fn from_raw_data<T: super::GgmlType + Send + Sync + 'static>(
     let data: QStorage = match device {
         Device::Cpu => QStorage::Cpu(Box::new(data.to_vec())),
         Device::Metal(metal) => super::metal::load_quantized(metal, data)?,
-        Device::Cuda(cuda) => super::cuda::load_quantized(cuda, data)?,
+        Device::Cuda(cuda) => super::cuda::load_quantized_ex(cuda, data, from_file_mmap)?,
         #[cfg(feature = "rocm")]
         Device::Rocm(d) => QStorage::Rocm(super::rocm::QRocmStorage::from_host(&data.to_vec(), d)?),
         #[cfg(feature = "vulkan")]
@@ -149,6 +150,18 @@ pub fn qtensor_from_ggml(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
+    qtensor_from_ggml_ex(ggml_dtype, raw_data, dims, device, false)
+}
+
+/// Like [`qtensor_from_ggml`], with `from_file_mmap` indicating whether `raw_data` backs a
+/// read-only file mapping whose pages may be released (`MADV_DONTNEED`) after GPU upload.
+pub fn qtensor_from_ggml_ex(
+    ggml_dtype: GgmlDType,
+    raw_data: &[u8],
+    dims: Vec<usize>,
+    device: &Device,
+    from_file_mmap: bool,
+) -> Result<super::QTensor> {
     let tensor_elems = dims.iter().product::<usize>();
     let block_size = ggml_dtype.block_size();
     if tensor_elems % block_size != 0 {
@@ -159,98 +172,222 @@ pub fn qtensor_from_ggml(
     let size_in_bytes = tensor_elems / block_size * ggml_dtype.type_size();
 
     match ggml_dtype {
-        GgmlDType::F32 => from_raw_data::<f32>(raw_data, size_in_bytes, dims, device),
-        GgmlDType::F16 => from_raw_data::<half::f16>(raw_data, size_in_bytes, dims, device),
-        GgmlDType::BF16 => from_raw_data::<half::bf16>(raw_data, size_in_bytes, dims, device),
-        GgmlDType::Q4_0 => {
-            from_raw_data::<k_quants::BlockQ4_0>(raw_data, size_in_bytes, dims, device)
+        GgmlDType::F32 => {
+            from_raw_data::<f32>(raw_data, size_in_bytes, dims, device, from_file_mmap)
         }
-        GgmlDType::Q4_1 => {
-            from_raw_data::<k_quants::BlockQ4_1>(raw_data, size_in_bytes, dims, device)
+        GgmlDType::F16 => {
+            from_raw_data::<half::f16>(raw_data, size_in_bytes, dims, device, from_file_mmap)
         }
-        GgmlDType::Q5_0 => {
-            from_raw_data::<k_quants::BlockQ5_0>(raw_data, size_in_bytes, dims, device)
+        GgmlDType::BF16 => {
+            from_raw_data::<half::bf16>(raw_data, size_in_bytes, dims, device, from_file_mmap)
         }
-        GgmlDType::Q5_1 => {
-            from_raw_data::<k_quants::BlockQ5_1>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q8_0 => {
-            from_raw_data::<k_quants::BlockQ8_0>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q2K => {
-            from_raw_data::<k_quants::BlockQ2K>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q3K => {
-            from_raw_data::<k_quants::BlockQ3K>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q4K => {
-            from_raw_data::<k_quants::BlockQ4K>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q5K => {
-            from_raw_data::<k_quants::BlockQ5K>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q6K => {
-            from_raw_data::<k_quants::BlockQ6K>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ4_NL => {
-            from_raw_data::<k_quants::BlockIQ4nl>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ4_XS => {
-            from_raw_data::<k_quants::BlockIQ4xs>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::MXFP4 => {
-            from_raw_data::<k_quants::BlockMXFP4>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ2_XXS => {
-            from_raw_data::<iq_quants::BlockIQ2xxs>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ2_XS => {
-            from_raw_data::<iq_quants::BlockIQ2xs>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ3_XXS => {
-            from_raw_data::<iq_quants::BlockIQ3xxs>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ1_S => {
-            from_raw_data::<iq_quants::BlockIQ1s>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ3_S => {
-            from_raw_data::<iq_quants::BlockIQ3s>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ2_S => {
-            from_raw_data::<iq_quants::BlockIQ2s>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::IQ1_M => {
-            from_raw_data::<iq_quants::BlockIQ1m>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::TQ1_0 => {
-            from_raw_data::<iq_quants::BlockTQ1_0>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::TQ2_0 => {
-            from_raw_data::<iq_quants::BlockTQ2_0>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::NVFP4 => {
-            from_raw_data::<iq_quants::BlockNVFP4>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q1_0 => {
-            from_raw_data::<iq_quants::BlockQ1_0>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::Q2_0 => {
-            from_raw_data::<iq_quants::BlockQ2_0>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::ROCMFP4 => {
-            from_raw_data::<iq_quants::BlockROCMFP4>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::ROCMFP4_FAST => {
-            from_raw_data::<iq_quants::BlockROCMFP4Fast>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::PQ2_0 => {
-            from_raw_data::<iq_quants::BlockPQ2_0>(raw_data, size_in_bytes, dims, device)
-        }
-        GgmlDType::PTQ1_0 => {
-            from_raw_data::<iq_quants::BlockPTQ1_0>(raw_data, size_in_bytes, dims, device)
-        }
+        GgmlDType::Q4_0 => from_raw_data::<k_quants::BlockQ4_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q4_1 => from_raw_data::<k_quants::BlockQ4_1>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q5_0 => from_raw_data::<k_quants::BlockQ5_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q5_1 => from_raw_data::<k_quants::BlockQ5_1>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q8_0 => from_raw_data::<k_quants::BlockQ8_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q2K => from_raw_data::<k_quants::BlockQ2K>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q3K => from_raw_data::<k_quants::BlockQ3K>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q4K => from_raw_data::<k_quants::BlockQ4K>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q5K => from_raw_data::<k_quants::BlockQ5K>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q6K => from_raw_data::<k_quants::BlockQ6K>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ4_NL => from_raw_data::<k_quants::BlockIQ4nl>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ4_XS => from_raw_data::<k_quants::BlockIQ4xs>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::MXFP4 => from_raw_data::<k_quants::BlockMXFP4>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ2_XXS => from_raw_data::<iq_quants::BlockIQ2xxs>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ2_XS => from_raw_data::<iq_quants::BlockIQ2xs>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ3_XXS => from_raw_data::<iq_quants::BlockIQ3xxs>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ1_S => from_raw_data::<iq_quants::BlockIQ1s>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ3_S => from_raw_data::<iq_quants::BlockIQ3s>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ2_S => from_raw_data::<iq_quants::BlockIQ2s>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::IQ1_M => from_raw_data::<iq_quants::BlockIQ1m>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::TQ1_0 => from_raw_data::<iq_quants::BlockTQ1_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::TQ2_0 => from_raw_data::<iq_quants::BlockTQ2_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::NVFP4 => from_raw_data::<iq_quants::BlockNVFP4>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q1_0 => from_raw_data::<iq_quants::BlockQ1_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::Q2_0 => from_raw_data::<iq_quants::BlockQ2_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::ROCMFP4 => from_raw_data::<iq_quants::BlockROCMFP4>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::ROCMFP4_FAST => from_raw_data::<iq_quants::BlockROCMFP4Fast>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::PQ2_0 => from_raw_data::<iq_quants::BlockPQ2_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
+        GgmlDType::PTQ1_0 => from_raw_data::<iq_quants::BlockPTQ1_0>(
+            raw_data,
+            size_in_bytes,
+            dims,
+            device,
+            from_file_mmap,
+        ),
         // Raw int32 side-tables (DeepSeek-V4 `ffn_gate_tid2eid`): block size 1, i32->f32 cast.
-        GgmlDType::I32 => from_raw_data::<i32>(raw_data, size_in_bytes, dims, device),
+        GgmlDType::I32 => {
+            from_raw_data::<i32>(raw_data, size_in_bytes, dims, device, from_file_mmap)
+        }
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }

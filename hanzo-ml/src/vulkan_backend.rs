@@ -5160,14 +5160,20 @@ impl VulkanDevice {
         dt_bias: &VulkanStorage,
         norm_w: &VulkanStorage,
         state: &VulkanStorage,
+        batch_size: usize,
         num_k_heads: usize,
         num_v_heads: usize,
         eps: f32,
         use_sigmoid: bool,
     ) -> Result<VulkanStorage> {
-        let out = self.alloc_f32(num_v_heads * 128)?;
+        let total_v_heads = batch_size * num_v_heads;
+        let out = self.alloc_f32(total_v_heads * 128)?;
         let cfg = self.upload_f32(&[eps])?;
-        let dims = self.upload_u32(&[num_k_heads as u32, u32::from(use_sigmoid)])?;
+        let dims = self.upload_u32(&[
+            num_k_heads as u32,
+            u32::from(use_sigmoid),
+            num_v_heads as u32,
+        ])?;
         let artifact = self.vk_dsl_name("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f32_p64");
         self.dispatch_dsl_tracked(
             artifact,
@@ -5185,8 +5191,8 @@ impl VulkanDevice {
                 dims.buffer,
             ],
             &[7, 8],
-            (num_v_heads as u32, 1, 1),
-            num_v_heads,
+            (total_v_heads as u32, 1, 1),
+            total_v_heads,
             128,
         )?;
         Ok(out)

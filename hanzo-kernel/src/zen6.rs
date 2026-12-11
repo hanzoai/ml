@@ -334,18 +334,23 @@ pub fn gdn_decode_mixer_128<F: Float>(
 ) {
     let num_k_heads = dims[0] as usize;
     let use_sigmoid = dims[1];
+    let num_v_heads = dims[2] as usize;
     let eps = cfg[0];
 
-    let vh = CUBE_POS as usize;
+    let gvh = CUBE_POS as usize;
+    let b_idx = gvh / num_v_heads;
+    let vh = gvh % num_v_heads;
     let tid = UNIT_POS as usize;
     let kh = vh % num_k_heads;
     let key_dim = num_k_heads * 128usize;
+    let val_dim = num_v_heads * 128usize;
+    let qkv_base = b_idx * (2usize * key_dim + val_dim);
 
-    let q_raw = mixed_qkv[kh * 128usize + tid];
-    let k_raw = mixed_qkv[key_dim + kh * 128usize + tid];
-    let v_val = mixed_qkv[2usize * key_dim + vh * 128usize + tid];
-    let zv = z_in[vh * 128usize + tid];
-    let st_base = vh * 16384usize;
+    let q_raw = mixed_qkv[qkv_base + kh * 128usize + tid];
+    let k_raw = mixed_qkv[qkv_base + key_dim + kh * 128usize + tid];
+    let v_val = mixed_qkv[qkv_base + 2usize * key_dim + vh * 128usize + tid];
+    let zv = z_in[b_idx * val_dim + vh * 128usize + tid];
+    let st_base = gvh * 16384usize;
 
     let mut q_buf = SharedMemory::<f32>::new(128usize);
     let mut k_buf = SharedMemory::<f32>::new(128usize);
@@ -372,8 +377,8 @@ pub fn gdn_decode_mixer_128<F: Float>(
     k_buf[tid] = k_raw / (k_tot + 1e-6f32).sqrt();
     sync_cube();
 
-    let beta = 1.0f32 / (1.0f32 + (-b_in[vh]).exp());
-    let xa = a_in[vh] + dt_bias[vh];
+    let beta = 1.0f32 / (1.0f32 + (-b_in[gvh]).exp());
+    let xa = a_in[gvh] + dt_bias[vh];
     let sp = if xa > 20.0f32 {
         xa
     } else if xa > 0.0f32 {
@@ -416,7 +421,7 @@ pub fn gdn_decode_mixer_128<F: Float>(
     } else {
         zv * z_sig
     };
-    out[vh * 128usize + tid] = F::cast_from(y_val * inv_rms * norm_w[tid] * gate);
+    out[gvh * 128usize + tid] = F::cast_from(y_val * inv_rms * norm_w[tid] * gate);
 }
 
 // ---------------------------------------------------------------------------
@@ -677,14 +682,20 @@ pub fn gdn_decode_mixer_128_run<Out: Float + CubeElement, R: Runtime>(
     let dth = client.create_from_slice(f32::as_bytes(dt_bias));
     let nwh = client.create_from_slice(f32::as_bytes(norm_w));
     let sth = client.create_from_slice(f32::as_bytes(state));
-    let out_n = num_v_heads * 128;
+    let batch_size = (state.len() / (num_v_heads * 16384)).max(1);
+    let total_v_heads = batch_size * num_v_heads;
+    let out_n = total_v_heads * 128;
     let oh = client.create_from_slice(&vec![0u8; out_n * std::mem::size_of::<Out>()]);
     let ch = client.create_from_slice(f32::as_bytes(&[eps]));
-    let dh = client.create_from_slice(u32::as_bytes(&[num_k_heads as u32, u32::from(use_sigmoid)]));
+    let dh = client.create_from_slice(u32::as_bytes(&[
+        num_k_heads as u32,
+        u32::from(use_sigmoid),
+        num_v_heads as u32,
+    ]));
     unsafe {
         gdn_decode_mixer_128::launch_unchecked::<Out, R>(
             client,
-            Grid::Static(num_v_heads as u32, 1, 1),
+            Grid::Static(total_v_heads as u32, 1, 1),
             Block::new_1d(128),
             ArrayArg::from_raw_parts(qkvh, mixed_qkv.len()),
             ArrayArg::from_raw_parts(ah, a_in.len()),
@@ -696,7 +707,7 @@ pub fn gdn_decode_mixer_128_run<Out: Float + CubeElement, R: Runtime>(
             ArrayArg::from_raw_parts(sth, state.len()),
             ArrayArg::from_raw_parts(oh.clone(), out_n),
             ArrayArg::from_raw_parts(ch, 1),
-            ArrayArg::from_raw_parts(dh, 2),
+            ArrayArg::from_raw_parts(dh, 3),
         );
     }
     Out::from_bytes(&client.read_one_unchecked(oh)).to_vec()

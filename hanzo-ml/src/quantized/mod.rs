@@ -2665,12 +2665,24 @@ impl QMatMul {
                     x.broadcast_as((t, topk, k))?
                 };
                 let nrows = t * topk;
-                // PREFILL (t>1, never graph-captured) routes to the FUSED expert-grouped WMMA GEMM
-                // (`moe_qmmq_quant`), which needs f16 activations; DECODE (t==1) stays on the
-                // capture-clean dp4a/scalar matvec, which takes bf16/f16 natively.
-                // Decode-only types (no qmmq kernel) ride the per-slot matvec core for prefill too
-                // (correct at any token count). ONE predicate gates every prefill site.
-                let use_qmmq = t > 1 && !wbank.device.is_gfx1201() && qt.qmmq_capable();
+                // PREFILL (large token batches, never graph-captured) routes to the FUSED
+                // expert-grouped WMMA GEMM (`moe_qmmq_quant`), which needs f16 activations;
+                // DECODE and small continuous-batching decode steps (`t < min_qmmq_tokens`,
+                // default 16) stay on the capture-clean dp4a/scalar matvec (`moe_matvec_quant`),
+                // avoiding the ~10x WMMA tile-padding cliff on sparse 256-expert decode batches
+                // (e.g. B=4 -> 32 routed rows across 256 experts ~ 1 token/active expert).
+                let min_qmmq_tokens = {
+                    static MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    *MIN_TOK.get_or_init(|| {
+                        std::env::var("HANZO_ROCM_MOE_QMMQ_MIN_TOKENS")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .filter(|&v| v >= 2)
+                            .unwrap_or(16)
+                    })
+                };
+                let use_qmmq =
+                    t >= min_qmmq_tokens && !wbank.device.is_gfx1201() && qt.qmmq_capable();
                 let x_flat = match x_exp.dtype() {
                     // qmmq quantizes f16/f32 activations natively, so keep the model's dtype and skip
                     // the f32->f16 cast (a 16.7M-elem read+write per gate/up). Other dtypes (bf16 with

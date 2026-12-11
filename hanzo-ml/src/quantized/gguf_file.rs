@@ -187,11 +187,12 @@ impl TensorInfo {
                     )
                 }
             }
-            _ => super::ggml_file::qtensor_from_ggml(
+            _ => super::ggml_file::qtensor_from_ggml_ex(
                 self.ggml_dtype,
                 &mmap[start..end],
                 dims,
                 device,
+                true,
             ),
         }
     }
