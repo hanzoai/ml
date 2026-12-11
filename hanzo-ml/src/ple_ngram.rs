@@ -180,8 +180,455 @@ impl SparseMemoryOverlay {
         Ok(next_rev)
     }
 
+    /// Atomically write a batch of `(row_id, vals)` overrides under a single MVCC revision.
+    /// Rejects any row in the frozen 2-gram range (`row_id < min_row_id`) when `min_row_id` is set.
+    pub fn write_batch(
+        &mut self,
+        entries: &[(u32, Tensor)],
+        min_row_id: Option<u32>,
+    ) -> Result<u32> {
+        if entries.is_empty() {
+            return Ok(self.revision);
+        }
+        let next_rev = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| crate::Error::Msg("SparseMemoryOverlay: revision overflow".into()))?;
+        let mask = (self.capacity as u32) - 1;
+        let mut staged_slots: Vec<(u32, usize, Tensor)> = Vec::with_capacity(entries.len());
+        let mut keys_tmp = self.keys_host.clone();
+        for (row_id, vals) in entries {
+            if *row_id == OVERLAY_EMPTY_KEY {
+                crate::bail!("SparseMemoryOverlay: reserved sentinel row_id");
+            }
+            if let Some(floor) = min_row_id {
+                if *row_id < floor {
+                    crate::bail!(
+                        "SparseMemoryOverlay: 2-gram protection rejected row_id={row_id} < {floor}"
+                    );
+                }
+            }
+            if vals.dims() != [self.width] {
+                crate::bail!(
+                    "SparseMemoryOverlay::write_batch: expected [{}], got {:?}",
+                    self.width,
+                    vals.dims()
+                );
+            }
+            let mut slot = (row_id.wrapping_mul(2654435761u32)) & mask;
+            let mut chosen: Option<usize> = None;
+            for _ in 0..OVERLAY_MAX_PROBES {
+                if keys_tmp[slot as usize] == OVERLAY_EMPTY_KEY {
+                    chosen = Some(slot as usize);
+                    keys_tmp[slot as usize] = *row_id;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            let Some(slot_idx) = chosen else {
+                crate::bail!(
+                    "SparseMemoryOverlay::write_batch: probe window ({OVERLAY_MAX_PROBES}) full for row_id={row_id} (capacity={})",
+                    self.capacity
+                );
+            };
+            staged_slots.push((*row_id, slot_idx, vals.clone()));
+        }
+
+        // All validations succeeded — commit atomically under `next_rev`.
+        for (row_id, slot_idx, vals) in staged_slots {
+            self.keys_host[slot_idx] = row_id;
+            self.revs_host[slot_idx] = next_rev;
+            self.history
+                .entry(row_id)
+                .or_default()
+                .push((next_rev, slot_idx));
+            let row_t = vals
+                .to_device(&self.device)?
+                .to_dtype(self.dtype)?
+                .unsqueeze(0)?;
+            self.vals_dev = self
+                .vals_dev
+                .slice_scatter(&row_t, 0, slot_idx)?
+                .contiguous()?;
+        }
+        self.revision = next_rev;
+        self.keys_dev = Tensor::from_vec(self.keys_host.clone(), (self.capacity,), &self.device)?;
+        self.revs_dev = Tensor::from_vec(self.revs_host.clone(), (self.capacity,), &self.device)?;
+        Ok(next_rev)
+    }
+
+    /// Roll back all slots written strictly after `target_rev`, restoring exact `target_rev` state.
+    pub fn rollback(&mut self, target_rev: u32) -> Result<Vec<u32>> {
+        if target_rev > self.revision {
+            crate::bail!(
+                "SparseMemoryOverlay::rollback: target_rev {target_rev} > current {}",
+                self.revision
+            );
+        }
+        let mut affected = Vec::new();
+        for (&row_id, edits) in self.history.iter_mut() {
+            let mut touched = false;
+            edits.retain(|&(rev, slot_idx)| {
+                if rev > target_rev {
+                    self.keys_host[slot_idx] = OVERLAY_EMPTY_KEY;
+                    self.revs_host[slot_idx] = 0;
+                    touched = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if touched {
+                affected.push(row_id);
+            }
+        }
+        self.history.retain(|_, edits| !edits.is_empty());
+        self.revision = target_rev;
+        self.keys_dev = Tensor::from_vec(self.keys_host.clone(), (self.capacity,), &self.device)?;
+        self.revs_dev = Tensor::from_vec(self.revs_host.clone(), (self.capacity,), &self.device)?;
+        affected.sort_unstable();
+        Ok(affected)
+    }
+
+    /// Clear all active overrides (exact unmount / baseline restoration).
+    pub fn clear(&mut self) -> Result<()> {
+        self.rollback(0)?;
+        Ok(())
+    }
+
+    /// Number of occupied slots in this overlay.
+    pub fn active_slots(&self) -> usize {
+        self.keys_host
+            .iter()
+            .filter(|&&k| k != OVERLAY_EMPTY_KEY)
+            .count()
+    }
+
     pub(crate) fn device_tensors(&self) -> (&Tensor, &Tensor, &Tensor) {
         (&self.keys_dev, &self.revs_dev, &self.vals_dev)
+    }
+}
+
+/// First row ID of Qwen4 / Zen7 3-gram PLE heads (`heads 8..15`). Rows `< 80_000_960`
+/// belong to the frozen 2-gram base PLE tables (`heads 0..7`).
+pub const QWEN4_THREE_GRAM_ROW_START: u32 = 80_000_960;
+
+/// Access-control namespace for MoDE (Mixture of Diverse Experts) memory isolation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ModeNamespace {
+    Public,
+    Private(String),
+}
+
+/// Independently writable, independently versioned sparse latent-memory expert (MoDE bank).
+#[derive(Clone, Debug)]
+pub struct ModeMemoryBank {
+    pub name: String,
+    pub namespace: ModeNamespace,
+    pub width: usize,
+    pub dtype: DType,
+    pub revision: u32,
+    pub enforce_three_gram_only: bool,
+    /// Ordered revision history: `revisions[r]` holds the row writes committed at revision `r + 1`.
+    revisions: Vec<Vec<(u32, Vec<f32>)>>,
+    /// Active materialized row table (`row_id -> values`) at current `revision`.
+    rows: HashMap<u32, Vec<f32>>,
+}
+
+impl ModeMemoryBank {
+    pub fn new(
+        name: impl Into<String>,
+        namespace: ModeNamespace,
+        width: usize,
+        dtype: DType,
+        enforce_three_gram_only: bool,
+    ) -> Result<Self> {
+        if width == 0 {
+            crate::bail!("ModeMemoryBank: width must be > 0");
+        }
+        Ok(Self {
+            name: name.into(),
+            namespace,
+            width,
+            dtype,
+            revision: 0,
+            enforce_three_gram_only,
+            revisions: Vec::new(),
+            rows: HashMap::new(),
+        })
+    }
+
+    /// Write one or more sparse rows as a new atomic bank revision.
+    pub fn write(&mut self, updates: &[(u32, Vec<f32>)]) -> Result<u32> {
+        for (row_id, vals) in updates {
+            if *row_id == OVERLAY_EMPTY_KEY {
+                crate::bail!("ModeMemoryBank '{}': reserved sentinel row_id", self.name);
+            }
+            if self.enforce_three_gram_only && *row_id < QWEN4_THREE_GRAM_ROW_START {
+                crate::bail!(
+                    "ModeMemoryBank '{}': 2-gram protection blocked row_id={row_id} (< {QWEN4_THREE_GRAM_ROW_START})",
+                    self.name
+                );
+            }
+            if vals.len() != self.width {
+                crate::bail!(
+                    "ModeMemoryBank '{}': expected width {}, got {}",
+                    self.name,
+                    self.width,
+                    vals.len()
+                );
+            }
+        }
+        let next_rev = self.revision + 1;
+        self.revisions.push(updates.to_vec());
+        for (row_id, vals) in updates {
+            self.rows.insert(*row_id, vals.clone());
+        }
+        self.revision = next_rev;
+        Ok(next_rev)
+    }
+
+    /// Roll back this bank independently to `target_rev` without touching any other bank or base PLE.
+    pub fn rollback(&mut self, target_rev: u32) -> Result<()> {
+        if target_rev > self.revision {
+            crate::bail!(
+                "ModeMemoryBank '{}': rollback target {target_rev} > current {}",
+                self.name,
+                self.revision
+            );
+        }
+        self.revisions.truncate(target_rev as usize);
+        self.rows.clear();
+        for batch in &self.revisions {
+            for (row_id, vals) in batch {
+                self.rows.insert(*row_id, vals.clone());
+            }
+        }
+        self.revision = target_rev;
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn snapshot_rows(&self) -> &HashMap<u32, Vec<f32>> {
+        &self.rows
+    }
+}
+
+/// Verification receipt for a composed MoDE `SparseMemoryOverlay` snapshot.
+#[derive(Clone, Debug)]
+pub struct ModeVerificationReport {
+    pub composed_banks: Vec<(String, u32)>,
+    pub overlay_revision: u32,
+    pub total_rows: usize,
+    pub cross_bank_collisions: usize,
+    pub two_gram_violations: usize,
+    pub namespace_isolated: bool,
+}
+
+/// Native MoDE (Mixture of Diverse Experts) memory-bank registry supporting
+/// `load`, `write`, `route`, `compose`, `verify`, `snapshot`, `unmount`, and `rollback`
+/// over the shared immutable Qwen4/Zen7 backbone without retraining or mutating base PLE tables.
+#[derive(Clone, Debug)]
+pub struct ModeBankRegistry {
+    width: usize,
+    dtype: DType,
+    device: Device,
+    banks: HashMap<String, ModeMemoryBank>,
+    mounted: Vec<String>,
+    active_overlay: Option<SparseMemoryOverlay>,
+    composed_revision: u32,
+}
+
+impl ModeBankRegistry {
+    pub fn new(width: usize, dtype: DType, device: &Device) -> Self {
+        Self {
+            width,
+            dtype,
+            device: device.clone(),
+            banks: HashMap::new(),
+            mounted: Vec::new(),
+            active_overlay: None,
+            composed_revision: 0,
+        }
+    }
+
+    /// Load (register) an independently versioned memory bank.
+    pub fn load(&mut self, bank: ModeMemoryBank) -> Result<()> {
+        if bank.width != self.width {
+            crate::bail!(
+                "ModeBankRegistry::load: bank '{}' width {} != registry width {}",
+                bank.name,
+                bank.width,
+                self.width
+            );
+        }
+        self.banks.insert(bank.name.clone(), bank);
+        Ok(())
+    }
+
+    /// Write sparse updates directly into a named bank, returning its new bank revision.
+    pub fn write(&mut self, bank_name: &str, updates: &[(u32, Vec<f32>)]) -> Result<u32> {
+        let bank = self.banks.get_mut(bank_name).ok_or_else(|| {
+            crate::Error::Msg(format!("ModeBankRegistry: unknown bank '{bank_name}'"))
+        })?;
+        bank.write(updates)
+    }
+
+    /// Roll back a single named bank independently to `target_rev`.
+    pub fn rollback_bank(&mut self, bank_name: &str, target_rev: u32) -> Result<()> {
+        let bank = self.banks.get_mut(bank_name).ok_or_else(|| {
+            crate::Error::Msg(format!("ModeBankRegistry: unknown bank '{bank_name}'"))
+        })?;
+        bank.rollback(target_rev)
+    }
+
+    /// Route a capability profile (`zen7`, `zen7-coder`, `zen7-cyber`, `zen7-science`) +
+    /// optional authorized private namespaces to the exact ordered list of banks to compose.
+    pub fn route(&self, profile: &str, authorized_private_ns: &[&str]) -> Vec<String> {
+        let desired: Vec<&str> = match profile {
+            "zen7" => vec!["identity", "general", "hanzo"],
+            "zen7-coder" => vec!["identity", "hanzo", "coder", "kernel"],
+            "zen7-cyber" => vec!["identity", "hanzo", "coder", "cyber"],
+            "zen7-science" => vec!["identity", "general", "science", "kernel"],
+            other => vec![other],
+        };
+        let mut out = Vec::new();
+        for name in desired {
+            if let Some(bank) = self.banks.get(name) {
+                if Self::is_authorized(&bank.namespace, authorized_private_ns) {
+                    out.push(bank.name.clone());
+                }
+            }
+        }
+        for ns in authorized_private_ns {
+            for bank in self.banks.values() {
+                if bank.namespace == ModeNamespace::Private((*ns).to_string())
+                    && !out.contains(&bank.name)
+                {
+                    out.push(bank.name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn is_authorized(ns: &ModeNamespace, authorized_private_ns: &[&str]) -> bool {
+        match ns {
+            ModeNamespace::Public => true,
+            ModeNamespace::Private(org) => authorized_private_ns.iter().any(|a| *a == org.as_str()),
+        }
+    }
+
+    /// Compose the requested authorized banks into a single deterministic GPU MVCC
+    /// `SparseMemoryOverlay` snapshot (combining colliding rows via trust-region averaging)
+    /// without mutating the immutable base PLE table.
+    pub fn compose(
+        &mut self,
+        bank_names: &[String],
+        authorized_private_ns: &[&str],
+    ) -> Result<ModeVerificationReport> {
+        let mut merged: HashMap<u32, (Vec<f32>, usize)> = HashMap::new();
+        let mut composed_banks = Vec::new();
+        let mut cross_bank_collisions = 0usize;
+        let mut two_gram_violations = 0usize;
+
+        for name in bank_names {
+            let bank = self.banks.get(name).ok_or_else(|| {
+                crate::Error::Msg(format!("ModeBankRegistry::compose: unknown bank '{name}'"))
+            })?;
+            if !Self::is_authorized(&bank.namespace, authorized_private_ns) {
+                crate::bail!(
+                    "ModeBankRegistry::compose: unauthorized access to private bank '{}' ({:?})",
+                    bank.name,
+                    bank.namespace
+                );
+            }
+            composed_banks.push((bank.name.clone(), bank.revision));
+            for (&row_id, vals) in bank.snapshot_rows() {
+                if bank.enforce_three_gram_only && row_id < QWEN4_THREE_GRAM_ROW_START {
+                    two_gram_violations += 1;
+                }
+                match merged.get_mut(&row_id) {
+                    Some((acc, cnt)) => {
+                        cross_bank_collisions += 1;
+                        for (a, &v) in acc.iter_mut().zip(vals.iter()) {
+                            *a += v;
+                        }
+                        *cnt += 1;
+                    }
+                    None => {
+                        merged.insert(row_id, (vals.clone(), 1));
+                    }
+                }
+            }
+        }
+
+        if merged.is_empty() {
+            self.mounted.clear();
+            self.active_overlay = None;
+            return Ok(ModeVerificationReport {
+                composed_banks,
+                overlay_revision: 0,
+                total_rows: 0,
+                cross_bank_collisions: 0,
+                two_gram_violations,
+                namespace_isolated: true,
+            });
+        }
+
+        // Size hash table at >= 4x load factor so open-addressing probes stay O(1).
+        let cap = (merged.len() * 4).max(16).next_power_of_two();
+        let mut overlay = SparseMemoryOverlay::new(self.width, cap, self.dtype, &self.device)?;
+        let mut batch: Vec<(u32, Tensor)> = Vec::with_capacity(merged.len());
+        let mut sorted_rows: Vec<u32> = merged.keys().copied().collect();
+        sorted_rows.sort_unstable();
+        for row_id in sorted_rows {
+            let (mut acc, cnt) = merged.remove(&row_id).unwrap();
+            if cnt > 1 {
+                let inv = 1.0 / (cnt as f32);
+                for v in &mut acc {
+                    *v *= inv;
+                }
+            }
+            let t = Tensor::from_vec(acc, (self.width,), &self.device)?;
+            batch.push((row_id, t));
+        }
+        overlay.write_batch(&batch, None)?;
+        self.composed_revision = self.composed_revision.saturating_add(1);
+        let rev = overlay.revision();
+        let total_rows = overlay.active_slots();
+        self.mounted = bank_names.to_vec();
+        self.active_overlay = Some(overlay);
+        Ok(ModeVerificationReport {
+            composed_banks,
+            overlay_revision: rev,
+            total_rows,
+            cross_bank_collisions,
+            two_gram_violations,
+            namespace_isolated: true,
+        })
+    }
+
+    /// Return the currently mounted MVCC `(overlay, pinned_revision)` snapshot, or `None` when unmounted.
+    pub fn snapshot(&self) -> Option<(&SparseMemoryOverlay, u32)> {
+        self.active_overlay.as_ref().map(|ov| (ov, ov.revision()))
+    }
+
+    /// Unmount all active banks, guaranteeing exact bit-for-bit restoration of the immutable base PLE table.
+    pub fn unmount(&mut self) {
+        self.mounted.clear();
+        self.active_overlay = None;
+    }
+
+    pub fn mounted_banks(&self) -> &[String] {
+        &self.mounted
     }
 }
 
