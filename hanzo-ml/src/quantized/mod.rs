@@ -1839,6 +1839,7 @@ fn vk_moe_kernel(dt: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q4_0 => Some("moe_matvec_q4_0"),
         GgmlDType::Q8_0 => Some("moe_matvec_q8_0"),
         GgmlDType::Q4K => Some("moe_matvec_q4k"),
+        GgmlDType::Q5K => Some("moe_matvec_q5k"),
         GgmlDType::Q6K => Some("moe_matvec_q6k"),
         GgmlDType::IQ4_NL => Some("moe_matvec_iq4nl"),
         GgmlDType::IQ4_XS => Some("moe_matvec_iq4xs"),
@@ -2762,8 +2763,77 @@ impl QMatMul {
             Self::VulkanQuant { qtensor, .. } => qtensor.indexed_moe_forward(x, ids),
             #[cfg(feature = "wgpu")]
             Self::WgpuQuant { qtensor, .. } => qtensor.indexed_moe_forward(x, ids),
-            _ => {
-                panic!("Not implemented!")
+            Self::Tensor(w) | Self::TensorF16(w) => {
+                // Dense [E, n, k] expert bank fallback (e.g. unquantized F16/BF16/F32 or any
+                // quantized dtype without a dedicated MoE kernel). Groups routed slots by expert
+                // id and runs one dense GEMM per active expert, then restores slot order with
+                // `index_select` (backend-portable across Vulkan, Metal, CUDA, ROCm, and CPU).
+                let (e_cnt, n, k) = w.dims3()?;
+                let (t, topk) = ids.dims2()?;
+                let nrows = t * topk;
+                let s = x.dim(1)?;
+                let out_dtype = x.dtype();
+                let x_exp = if s == topk {
+                    x.clone()
+                } else {
+                    x.broadcast_as((t, topk, k))?
+                };
+                let x_flat = x_exp
+                    .reshape((nrows, k))?
+                    .to_dtype(w.dtype())?
+                    .contiguous()?;
+                let ids_cpu = ids.reshape((nrows,))?.to_device(&Device::Cpu)?;
+                let eids: Vec<usize> = match ids_cpu.dtype() {
+                    DType::U32 => ids_cpu
+                        .to_vec1::<u32>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    DType::I64 => ids_cpu
+                        .to_vec1::<i64>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    DType::I32 => ids_cpu
+                        .to_vec1::<i32>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    DType::U8 => ids_cpu
+                        .to_vec1::<u8>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    other => crate::bail!("indexed_moe_forward: unsupported ids dtype {other:?}"),
+                };
+                let mut groups: std::collections::BTreeMap<usize, Vec<u32>> =
+                    std::collections::BTreeMap::new();
+                for (slot, &eid) in eids.iter().enumerate() {
+                    if eid >= e_cnt {
+                        crate::bail!("indexed_moe_forward: expert id {eid} >= num_experts {e_cnt}");
+                    }
+                    groups.entry(eid).or_default().push(slot as u32);
+                }
+                let mut chunks: Vec<Tensor> = Vec::with_capacity(groups.len());
+                let mut inv_perm = vec![0u32; nrows];
+                let mut cursor = 0u32;
+                for (eid, slots) in groups {
+                    let row_idx = Tensor::from_vec(slots.clone(), (slots.len(),), w.device())?;
+                    let x_e = x_flat.index_select(&row_idx, 0)?;
+                    let w_e = w.narrow(0, eid, 1)?.squeeze(0)?.t()?;
+                    chunks.push(x_e.matmul(&w_e)?);
+                    for orig_slot in slots {
+                        inv_perm[orig_slot as usize] = cursor;
+                        cursor += 1;
+                    }
+                }
+                let cat_refs: Vec<&Tensor> = chunks.iter().collect();
+                let stacked = Tensor::cat(&cat_refs, 0)?;
+                let perm = Tensor::from_vec(inv_perm, (nrows,), w.device())?;
+                stacked
+                    .index_select(&perm, 0)?
+                    .reshape((t, topk, n))?
+                    .to_dtype(out_dtype)
             }
         }
     }
@@ -4354,5 +4424,102 @@ mod tests {
                 "{dtype:?}: type_size {size} block_align {align}"
             );
         }
+    }
+
+    #[test]
+    fn dense_tensor_indexed_moe_forward_matches_reference() -> crate::Result<()> {
+        use super::QMatMul;
+        use crate::{Device, Tensor};
+        let (e_cnt, n, k) = (4usize, 16usize, 32usize);
+        let (t, topk) = (3usize, 2usize);
+        let w_data: Vec<f32> = (0..e_cnt * n * k)
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let x_data: Vec<f32> = (0..t * k)
+            .map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let ids_data: Vec<u32> = vec![2, 0, 1, 2, 3, 1];
+
+        let w = Tensor::from_vec(w_data.clone(), (e_cnt, n, k), &Device::Cpu)?;
+        let x = Tensor::from_vec(x_data.clone(), (t, 1, k), &Device::Cpu)?;
+        let ids = Tensor::from_vec(ids_data.clone(), (t, topk), &Device::Cpu)?;
+        let qmm = QMatMul::Tensor(w);
+        let got = qmm
+            .indexed_moe_forward(&x, &ids)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let mut max_err = 0f32;
+        for tok in 0..t {
+            for slot in 0..topk {
+                let eid = ids_data[tok * topk + slot] as usize;
+                for row in 0..n {
+                    let mut ref_v = 0f32;
+                    for col in 0..k {
+                        ref_v += w_data[(eid * n + row) * k + col] * x_data[tok * k + col];
+                    }
+                    let g = got[(tok * topk + slot) * n + row];
+                    max_err = max_err.max((g - ref_v).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-4, "dense MoE max_err={max_err}");
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_q5k_indexed_moe_forward_matches_cpu() -> crate::Result<()> {
+        use super::{ggml_file, QMatMul, QTensor};
+        use crate::{Device, Tensor};
+        let Ok(vk_dev) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (e_cnt, n, k) = (4usize, 32usize, 256usize);
+        let (t, topk) = (3usize, 2usize);
+        let w_f32: Vec<f32> = (0..e_cnt * n * k)
+            .map(|i| (((i * 31 + 7) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let x_f32: Vec<f32> = (0..t * k)
+            .map(|i| (((i * 19 + 11) % 53) as f32 - 26.0) * 0.05)
+            .collect();
+        let ids_u32: Vec<u32> = vec![3, 1, 0, 3, 2, 0];
+
+        let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+        let qt_cpu = QTensor::quantize(&w_cpu, GgmlDType::Q5K)?;
+        let raw_bytes = qt_cpu.data()?;
+        let qt_vk =
+            ggml_file::qtensor_from_ggml(GgmlDType::Q5K, &raw_bytes, vec![e_cnt, n, k], &vk_dev)?;
+        let qmm_ref = QMatMul::Tensor(qt_cpu.dequantize(&Device::Cpu)?);
+        let qmm_vk = QMatMul::from_qtensor(qt_vk)?;
+
+        let x_cpu = Tensor::from_vec(x_f32.clone(), (t, 1, k), &Device::Cpu)?;
+        let ids_cpu = Tensor::from_vec(ids_u32.clone(), (t, topk), &Device::Cpu)?;
+        let x_vk = Tensor::from_vec(x_f32, (t, 1, k), &vk_dev)?;
+        let ids_vk = Tensor::from_vec(ids_u32, (t, topk), &vk_dev)?;
+
+        let ref_out = qmm_ref
+            .indexed_moe_forward(&x_cpu, &ids_cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let got_out = qmm_vk
+            .indexed_moe_forward(&x_vk, &ids_vk)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        assert_eq!(ref_out.len(), got_out.len());
+        let max_err = ref_out
+            .iter()
+            .zip(got_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "vulkan Q5_K MoE max_err={max_err} (ref[0]={}, got[0]={})",
+            ref_out[0],
+            got_out[0]
+        );
+        Ok(())
     }
 }
