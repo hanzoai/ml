@@ -40,6 +40,9 @@ def _write_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 def _run_bitcos_stage(cargo: str, req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     report_path = out_dir / "bitcos_report.json"
+    if report_path.exists():
+        return {"status": "failed", "trial_id": req["trial_id"], "objective_id": req["objective_id"],
+                "reason": "report exists; refusing stale evidence"}
     cmd = [
         cargo,
         "run",
@@ -88,7 +91,11 @@ def _run_bitcos_stage(cargo: str, req: dict[str, Any], out_dir: Path) -> dict[st
             "objective_id": req["objective_id"],
             "reason": f"insufficient per-rep samples ({b_us} vs {c_us}); rebuild bitcos_profile",
         }
-    parity_ok = bool(report.get("pq2_ptq1_identical", False))
+    # PQ2/PTQ1 parity does not establish Bitcos parity or memory integrity.
+    parity_ok = chosen.get("candidate_parity_passed") is True
+    if not parity_ok or chosen.get("memory_integrity_passed") is not True:
+        return {"status": "failed", "trial_id": req["trial_id"], "objective_id": req["objective_id"],
+                "reason": "missing candidate-specific parity or memory-integrity evidence"}
     return {
         "status": "complete",
         "trial_id": req["trial_id"],
@@ -96,9 +103,9 @@ def _run_bitcos_stage(cargo: str, req: dict[str, Any], out_dir: Path) -> dict[st
         "baseline_samples": [float(x) for x in base_samples],
         "candidate_samples": [float(x) for x in cand_samples],
         "parity_passed": parity_ok,
-        "memory_integrity_passed": True,
-        "max_abs_diff": 0.0 if parity_ok else None,
-        "ulp_diff": 0.0 if parity_ok else None,
+        "memory_integrity_passed": chosen.get("memory_integrity_passed") is True,
+        "max_abs_diff": chosen.get("max_abs_diff"),
+        "ulp_diff": chosen.get("ulp_diff"),
         "gpu_time_sec": round(elapsed, 4),
         "details": f"bitcos_profile suite={chosen.get('suite')} label={chosen.get('label')}",
     }
@@ -111,72 +118,13 @@ def _run_cargo_test_ab(
     cand_filter: str,
     features: list[str],
 ) -> dict[str, Any]:
-    manifest = str(REPO_ROOT / "hanzo-ml" / "Cargo.toml")
-    feat_args = ["--features", ",".join(features)] if features else []
-    build_cmd = [cargo, "test", "--manifest-path", manifest, "--lib", *feat_args, "--no-run", "--message-format=json"]
-    bproc = subprocess.run(build_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
-    if bproc.returncode != 0:
-        return {
-            "status": "failed",
-            "trial_id": req["trial_id"],
-            "objective_id": req["objective_id"],
-            "reason": f"cargo test --no-run failed ({bproc.returncode}): {bproc.stderr[-400:]}",
-        }
-    test_bin = None
-    for line in bproc.stdout.splitlines():
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test") and msg.get("executable"):
-            test_bin = msg["executable"]
-    if not test_bin or not Path(test_bin).is_file():
-        return {
-            "status": "failed",
-            "trial_id": req["trial_id"],
-            "objective_id": req["objective_id"],
-            "reason": "unable to locate compiled hanzo-ml test binary",
-        }
-
-    reps = max(2, int(req.get("reps", 3)))
-    base_samples: list[float] = []
-    cand_samples: list[float] = []
-    t_total0 = time.monotonic()
-    for rep in range(reps):
-        order = [("base", base_filter, base_samples), ("cand", cand_filter, cand_samples)]
-        if rep % 2 == 1:
-            order.reverse()
-        for label, filt, sink in order:
-            t0 = time.perf_counter()
-            rproc = subprocess.run(
-                [test_bin, filt, "--nocapture"],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            dt_us = (time.perf_counter() - t0) * 1e6
-            if rproc.returncode != 0 or "0 filtered out" in rproc.stdout and "0 passed" in rproc.stdout:
-                return {
-                    "status": "failed",
-                    "trial_id": req["trial_id"],
-                    "objective_id": req["objective_id"],
-                    "reason": f"{label} test filter {filt!r} failed or matched 0 tests (rc={rproc.returncode})",
-                }
-            sink.append(round(dt_us, 3))
-    elapsed = time.monotonic() - t_total0
+    # Process-launch timings and passing tests do not establish GPU kernel
+    # performance, parity or memory safety. Require a measured A/B adapter.
     return {
-        "status": "complete",
+        "status": "failed",
         "trial_id": req["trial_id"],
         "objective_id": req["objective_id"],
-        "baseline_samples": base_samples,
-        "candidate_samples": cand_samples,
-        "parity_passed": True,
-        "memory_integrity_passed": True,
-        "max_abs_diff": 0.0,
-        "ulp_diff": 0.0,
-        "gpu_time_sec": round(elapsed, 4),
-        "details": f"paired test binary {Path(test_bin).name}: {cand_filter} vs {base_filter}",
+        "reason": f"unqualified A/B adapter: {base_filter!r} vs {cand_filter!r}",
     }
 
 
@@ -209,8 +157,11 @@ def main() -> int:
         return 1
 
     feats = ["cuda"] if backend == "CUDA" else []
-    if obj_id in ("bitcos", "pq2_ptq1"):
+    if obj_id == "bitcos":
         res = _run_bitcos_stage(cargo, req, args.output.parent)
+    elif obj_id == "pq2_ptq1":
+        res = {"status": "failed", "trial_id": req["trial_id"], "objective_id": obj_id,
+               "reason": "PQ2/PTQ1 objective requires its own measured adapter"}
     elif obj_id == "fwht":
         res = _run_cargo_test_ab(cargo, req, "fwht", "fwht", feats)
     elif obj_id == "flash_attn":
