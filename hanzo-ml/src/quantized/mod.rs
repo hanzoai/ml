@@ -1590,7 +1590,8 @@ impl QTensor {
                 // QStorage::indexed_moe_forward.
                 // Decode-only types (no qmmq kernel) ride the per-slot matvec core for prefill too
                 // (correct at any token count). ONE predicate gates every prefill site.
-                let use_qmmq = t > 1 && !rocm_dev.is_gfx1201() && qt.qmmq_capable();
+                let use_qmmq =
+                    t >= rocm_moe_qmmq_min_tokens() && !rocm_dev.is_gfx1201() && qt.qmmq_capable();
                 let x_flat = match x_exp.dtype() {
                     // qmmq quantizes f16/f32 activations natively, so keep the model's dtype and skip
                     // the f32->f16 cast (a 16.7M-elem read+write per gate/up). Other dtypes (bf16 with
@@ -2224,6 +2225,24 @@ pub fn try_moe_shared_q4k(
     Ok(None)
 }
 
+/// Minimum token batch size for routing ROCm MoE projections to the expert-grouped WMMA GEMM
+/// (`moe_qmmq_quant`) instead of the per-slot quantized matvec (`moe_matvec_quant` /
+/// `moe_matvec_pair`). Defaults to 16 (override via `HANZO_ROCM_MOE_QMMQ_MIN_TOKENS`) so small
+/// continuous-batching decode steps (`B = 2..15`) stay on fast matvec rather than paying WMMA
+/// tile-padding overhead on ~1 token/active expert across 256 experts.
+#[cfg(feature = "rocm")]
+#[inline]
+fn rocm_moe_qmmq_min_tokens() -> usize {
+    static MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_TOK.get_or_init(|| {
+        std::env::var("HANZO_ROCM_MOE_QMMQ_MIN_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 2)
+            .unwrap_or(16)
+    })
+}
+
 /// Fused MoE gate+up projections. Both expert banks consume the SAME routed token `x` [t,1,k], so the
 /// shared input is broadcast + quantized ONCE and matvec'd against both banks (vs once per bank,
 /// re-materializing + re-quantizing the identical activation). Returns the raw (gate_out, up_out)
@@ -2247,7 +2266,9 @@ pub fn moe_gate_up(
                     if let Some(qt) = crate::RocmQuantType::from_ggml(dt) {
                         let (_e, n, k) = gq.shape().dims3()?;
                         let (t, topk) = ids.dims2()?;
-                        let use_qmmq = t > 1 && !dev.is_gfx1201() && qt.qmmq_capable();
+                        let use_qmmq = t >= rocm_moe_qmmq_min_tokens()
+                            && !dev.is_gfx1201()
+                            && qt.qmmq_capable();
                         if x.dim(1)? == 1 && !use_qmmq {
                             let nrows = t * topk;
                             let x_exp = x.broadcast_as((t, topk, k))?;
@@ -2671,18 +2692,9 @@ impl QMatMul {
                 // default 16) stay on the capture-clean dp4a/scalar matvec (`moe_matvec_quant`),
                 // avoiding the ~10x WMMA tile-padding cliff on sparse 256-expert decode batches
                 // (e.g. B=4 -> 32 routed rows across 256 experts ~ 1 token/active expert).
-                let min_qmmq_tokens = {
-                    static MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-                    *MIN_TOK.get_or_init(|| {
-                        std::env::var("HANZO_ROCM_MOE_QMMQ_MIN_TOKENS")
-                            .ok()
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .filter(|&v| v >= 2)
-                            .unwrap_or(16)
-                    })
-                };
-                let use_qmmq =
-                    t >= min_qmmq_tokens && !wbank.device.is_gfx1201() && qt.qmmq_capable();
+                let use_qmmq = t >= rocm_moe_qmmq_min_tokens()
+                    && !wbank.device.is_gfx1201()
+                    && qt.qmmq_capable();
                 let x_flat = match x_exp.dtype() {
                     // qmmq quantizes f16/f32 activations natively, so keep the model's dtype and skip
                     // the f32->f16 cast (a 16.7M-elem read+write per gate/up). Other dtypes (bf16 with
