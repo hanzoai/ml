@@ -9,8 +9,11 @@
 // many waves co-reside per CU. Online (flash) softmax over this split's key slice yields a partial
 // (acc, m, l) written to scratch; sdpa_decode_reduce combines the n_split partials. GQA-native strided
 // KV (no repeat_kv, no per-layer cache copy). Non-causal: a decode query attends the whole cache.
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 64) in;
+
+shared float s_dot[8]; // >= local_size_x / min_subgroup_size (used only when gl_NumSubgroups > 1)
 
 layout(set = 0, binding = 0) readonly  buffer Q  { float q[]; };
 layout(set = 0, binding = 1) readonly  buffer K  { float k[]; };
@@ -50,10 +53,25 @@ void main() {
     float q1 = h1 ? q[q_base + d1] : 0.0;
 
     float m = -1e30, l = 0.0, a0 = 0.0, a1 = 0.0;
+    uint nsg = gl_NumSubgroups;
+    uint sgid = gl_SubgroupID;
     for (uint j = k0; j < k1; j++) {
         uint kb = kv_base + j * key_stride;
         float part = q0 * (h0 ? k[kb + d0] : 0.0) + q1 * (h1 ? k[kb + d1] : 0.0);
-        float score = subgroupAdd(part) * scale;
+        float sg_sum = subgroupAdd(part);
+        float dot_qk = sg_sum;
+        if (nsg > 1u) {
+            if (subgroupElect()) {
+                s_dot[sgid] = sg_sum;
+            }
+            barrier();
+            dot_qk = 0.0;
+            for (uint s = 0u; s < nsg; s++) {
+                dot_qk += s_dot[s];
+            }
+            barrier();
+        }
+        float score = dot_qk * scale;
         float mn = max(m, score);
         float corr = exp(m - mn);
         float p = exp(score - mn);

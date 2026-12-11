@@ -1436,6 +1436,7 @@ impl QTensor {
                     if t > 1
                         && dt == GgmlDType::Q4K
                         && vk_dev.has_int_dot8()
+                        && vk_dev.supports_mmq_q4k_wave64()
                         && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
                     {
                         let bank = self.vulkan_moe_bank_split(vk_dev, e_cnt, n, k)?;
@@ -2382,6 +2383,7 @@ pub fn moe_gate_up(
                             // so they also share ONE grouping pass. DECODE (t == 1) keeps the matvec.
                             let (gy, uy) = if t > 1
                                 && dt == GgmlDType::Q4K
+                                && dev.supports_mmq_q4k_wave64()
                                 && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
                             {
                                 let (counts, rows) =
@@ -3693,6 +3695,7 @@ impl crate::Module for QMatMul {
                             GgmlDType::Q4K
                                 if *n == 2048
                                     && *k == 2048
+                                    && d.supports_mmq_q4k_wave64()
                                     && std::env::var_os("VK_MMQ_Q4K").is_some() =>
                             {
                                 let bank = qtensor.vulkan_moe_bank_split(d, 1, *n, *k)?;

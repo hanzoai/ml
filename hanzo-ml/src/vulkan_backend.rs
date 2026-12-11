@@ -579,6 +579,9 @@ struct VkInner {
     // absent on WSL/Dozen.
     coopmat: bool,
     cm_mnk: (u32, u32, u32),
+    // Whether the device supports subgroup-scoped 16x16x16 SINT8 x SINT8 -> SINT32 cooperative
+    // matrix (AMD RDNA WMMA). Gates the prebaked Wave64 mmq_q4k*.spv kernels.
+    coopmat_i8_16x16x16: bool,
     // Whether matmul uses the register-blocked coopmat kernel (bmm_coopmat_rb). Default ON when the
     // device advertises coopmat (measured 1.3-2.7x over fp32 bmm_reg on the real AMD driver, full
     // forward argmax matches CPU); VK_COOPMAT=0 forces the fp32 path.
@@ -1106,6 +1109,14 @@ impl VulkanDevice {
         self.inner.subgroup_size
     }
 
+    /// True when the device can execute the prebaked Wave64 INT8 16x16x16 cooperative-matrix
+    /// `mmq_q4k*` SPIR-V artifacts (`subgroup_size == 64` and `SINT8 x SINT8 -> SINT32` 16x16x16
+    /// subgroup coopmat support). Wave32 devices (e.g. NVIDIA GB10) must NOT dispatch those
+    /// artifacts because their subgroup geometry and WMMA K-tile differ.
+    pub fn supports_mmq_q4k_wave64(&self) -> bool {
+        self.inner.subgroup_size == 64 && self.inner.coopmat_i8_16x16x16
+    }
+
     /// Quantize `W[nout x k]` (row-major fp32) to Q8_0 and upload it to the GPU once. Per 32-block:
     /// one fp16 scale + 32 int8, packed into 9 u32. Returns the device buffer to reuse across many
     /// matvecs (weights are constant during decode). `k` must be a multiple of 32.
@@ -1614,9 +1625,14 @@ impl VulkanDevice {
         // split; Q4K_DSL_MIN_ROWS is the measured crossover until it lands. VK_Q4K_DSL_OFF forces hand.
         // Dense only; the resident-MoE-bank case (woff != 0) stays on hand.
         const Q4K_DSL_MIN_ROWS: usize = 4096;
+        // matvec_q4k_f32_blk.spv uses a single-subgroup plane_sum (OpGroupNonUniformFAdd) over
+        // LocalSize=64, which assumes Wave64 (1 subgroup/workgroup). On Wave32, 64 threads form
+        // 2 subgroups so subgroup reduction silently drops half the K super-blocks; fall through
+        // to mul_mat_vec_q4k_cm which reduces across all gl_NumSubgroups via shared memory.
         if woff == 0
             && nout >= Q4K_DSL_MIN_ROWS
             && self.inner.subgroup_matvec
+            && self.inner.subgroup_size == 64
             && std::env::var_os("VK_Q4K_DSL_OFF").is_none()
         {
             let meta = self.upload_u32(&[k as u32, nout as u32])?;
@@ -2929,6 +2945,13 @@ impl VulkanDevice {
         m: usize,
         n: usize,
     ) -> Result<VulkanStorage> {
+        if !self.supports_mmq_q4k_wave64() {
+            crate::bail!(
+                "mmq_q4k_gpu requires Wave64 + INT8 16x16x16 coopmat (subgroup_size={}, coopmat_i8={})",
+                self.inner.subgroup_size,
+                self.inner.coopmat_i8_16x16x16
+            );
+        }
         let out = self.alloc_f32(m * n)?;
         let mut bufs = vec![xq.buffer, xs.buffer, xsum.buffer];
         for s in &bank.0 {
@@ -2955,6 +2978,13 @@ impl VulkanDevice {
         n: usize,
         k: usize,
     ) -> Result<VulkanStorage> {
+        if !self.supports_mmq_q4k_wave64() {
+            crate::bail!(
+                "mmq_q4k_rt_gpu requires Wave64 + INT8 16x16x16 coopmat (subgroup_size={}, coopmat_i8={})",
+                self.inner.subgroup_size,
+                self.inner.coopmat_i8_16x16x16
+            );
+        }
         let out = self.alloc_f32(m * n)?;
         let meta = self.upload_u32(&[m as u32, n as u32, k as u32])?;
         let mut bufs = vec![xq.buffer, xs.buffer, xsum.buffer];
@@ -3049,6 +3079,13 @@ impl VulkanDevice {
         n: usize,
         k: usize,
     ) -> Result<VulkanStorage> {
+        if !self.supports_mmq_q4k_wave64() {
+            crate::bail!(
+                "mmq_q4k_id_pre_gpu requires Wave64 + INT8 16x16x16 coopmat (subgroup_size={}, coopmat_i8={})",
+                self.inner.subgroup_size,
+                self.inner.coopmat_i8_16x16x16
+            );
+        }
         let out = self.alloc_f32(nslots * n)?;
         let meta = self.upload_u32(&[n as u32, k as u32, cap as u32])?;
         let mut bufs = vec![xq.buffer, xs.buffer, xsum.buffer];
@@ -7688,22 +7725,32 @@ impl BackendDevice for VulkanDevice {
             let has_cm_ext = dev_exts.iter().any(|e| {
                 CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::cooperative_matrix::NAME
             });
-            let cm_mnk = if has_cm_ext {
+            let (cm_mnk, coopmat_i8_16x16x16) = if has_cm_ext {
                 let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
-                cm.get_physical_device_cooperative_matrix_properties(pdev)
-                    .ok()
-                    .and_then(|props| {
-                        props.into_iter().find(|p| {
-                            p.a_type == vk::ComponentTypeKHR::FLOAT16
-                                && p.b_type == vk::ComponentTypeKHR::FLOAT16
-                                && p.c_type == vk::ComponentTypeKHR::FLOAT32
-                                && p.result_type == vk::ComponentTypeKHR::FLOAT32
-                                && p.scope == vk::ScopeKHR::SUBGROUP
-                        })
+                let props = cm
+                    .get_physical_device_cooperative_matrix_properties(pdev)
+                    .unwrap_or_default();
+                let f16_mnk = props
+                    .iter()
+                    .find(|p| {
+                        p.a_type == vk::ComponentTypeKHR::FLOAT16
+                            && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                            && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                            && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                            && p.scope == vk::ScopeKHR::SUBGROUP
                     })
-                    .map(|p| (p.m_size, p.n_size, p.k_size))
+                    .map(|p| (p.m_size, p.n_size, p.k_size));
+                let has_i8_16 = props.iter().any(|p| {
+                    p.a_type == vk::ComponentTypeKHR::SINT8
+                        && p.b_type == vk::ComponentTypeKHR::SINT8
+                        && p.c_type == vk::ComponentTypeKHR::SINT32
+                        && p.result_type == vk::ComponentTypeKHR::SINT32
+                        && (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                        && p.scope == vk::ScopeKHR::SUBGROUP
+                });
+                (f16_mnk, has_i8_16)
             } else {
-                None
+                (None, false)
             };
             let coopmat = cm_mnk.is_some();
             let cm_mnk = cm_mnk.unwrap_or((0, 0, 0));
@@ -7997,6 +8044,7 @@ impl BackendDevice for VulkanDevice {
                 bufpool: Mutex::new(BufPool::default()),
                 coopmat,
                 cm_mnk,
+                coopmat_i8_16x16x16,
                 cm_use,
             };
             let dev = Self {
