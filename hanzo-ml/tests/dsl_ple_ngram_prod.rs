@@ -470,3 +470,135 @@ fn dsl_ple_fp8_gather_and_engram_mvcc_overlay() {
             .all(|&x| (x - (-2.25)).abs() < 1e-2));
     }
 }
+
+#[test]
+fn mode_memory_banks_compose_isolate_rollback_unmount() {
+    use hanzo_ml::ple_ngram::{
+        ModeBankRegistry, ModeMemoryBank, ModeNamespace, QWEN4_THREE_GRAM_ROW_START,
+    };
+
+    let dev = test_device();
+    let width = 16usize;
+    let base_rows = 16usize;
+    let scale = 0.25f32;
+    let bytes: Vec<u8> = (0..256).map(|i| i as u8).collect();
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let base_t = Tensor::from_vec(words, (base_rows * width / 4,), &dev).unwrap();
+
+    // 1. 2-gram protection check on strict 3-gram bank
+    let mut strict_3gram = ModeMemoryBank::new(
+        "hanzo_3gram",
+        ModeNamespace::Public,
+        width,
+        DType::F32,
+        true,
+    )
+    .unwrap();
+    assert!(
+        strict_3gram.write(&[(12345, vec![1.0; width])]).is_err(),
+        "2-gram row_id < 80_000_960 must be rejected"
+    );
+    let r_ok = strict_3gram
+        .write(&[(QWEN4_THREE_GRAM_ROW_START + 42, vec![2.5; width])])
+        .unwrap();
+    assert_eq!(r_ok, 1);
+
+    // 2. End-to-end MoDE registry: load, write, route, compose, private isolation, rollback, unmount
+    let mut reg = ModeBankRegistry::new(width, DType::F32, &dev);
+    let mut hanzo =
+        ModeMemoryBank::new("hanzo", ModeNamespace::Public, width, DType::F32, false).unwrap();
+    hanzo.write(&[(2, vec![3.0; width])]).unwrap();
+    let mut coder =
+        ModeMemoryBank::new("coder", ModeNamespace::Public, width, DType::F32, false).unwrap();
+    coder
+        .write(&[(5, vec![-1.5; width]), (2, vec![5.0; width])])
+        .unwrap();
+    let mut priv_bank = ModeMemoryBank::new(
+        "private_hanzo_inc",
+        ModeNamespace::Private("hanzo-inc".into()),
+        width,
+        DType::F32,
+        false,
+    )
+    .unwrap();
+    priv_bank.write(&[(9, vec![7.25; width])]).unwrap();
+
+    reg.load(hanzo).unwrap();
+    reg.load(coder).unwrap();
+    reg.load(priv_bank).unwrap();
+
+    // Unauthorized request cannot mount private_hanzo_inc
+    assert!(reg.compose(&["private_hanzo_inc".into()], &[]).is_err());
+
+    // Route zen7-coder without private auth -> mounts only public hanzo + coder
+    let routed_pub = reg.route("zen7-coder", &[]);
+    assert_eq!(routed_pub, vec!["hanzo".to_string(), "coder".to_string()]);
+    let rep = reg.compose(&routed_pub, &[]).unwrap();
+    assert_eq!(rep.cross_bank_collisions, 1); // row 2 averaged (3.0 + 5.0) / 2 = 4.0
+    assert_eq!(rep.total_rows, 2);
+
+    let q_ids = Tensor::from_vec(vec![0u32, 2, 5, 9], (4,), &dev).unwrap();
+    let base_out = try_ple_fp8_gather_overlay(&q_ids, &base_t, None, width, scale, DType::F32)
+        .unwrap()
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let comp_out =
+        try_ple_fp8_gather_overlay(&q_ids, &base_t, reg.snapshot(), width, scale, DType::F32)
+            .unwrap()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    // Row 2 averaged to 4.0, Row 5 = -1.5, Row 9 untouched (private bank not mounted)
+    assert!((comp_out[width] - 4.0).abs() < 1e-4);
+    assert!((comp_out[2 * width] - (-1.5)).abs() < 1e-4);
+    assert!((comp_out[3 * width] - base_out[3 * width]).abs() < 1e-6);
+
+    // Authorized private mount reveals row 9 = 7.25
+    let routed_priv = reg.route("zen7-coder", &["hanzo-inc"]);
+    assert!(routed_priv.contains(&"private_hanzo_inc".to_string()));
+    reg.compose(&routed_priv, &["hanzo-inc"]).unwrap();
+    let priv_out =
+        try_ple_fp8_gather_overlay(&q_ids, &base_t, reg.snapshot(), width, scale, DType::F32)
+            .unwrap()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    assert!((priv_out[3 * width] - 7.25).abs() < 1e-4);
+
+    // Independent rollback of `coder` to rev 0 restores row 2 to pure `hanzo` (3.0) and row 5 to base
+    reg.rollback_bank("coder", 0).unwrap();
+    reg.compose(&routed_pub, &[]).unwrap();
+    let rb_out =
+        try_ple_fp8_gather_overlay(&q_ids, &base_t, reg.snapshot(), width, scale, DType::F32)
+            .unwrap()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    assert!((rb_out[width] - 3.0).abs() < 1e-4);
+    assert!((rb_out[2 * width] - base_out[2 * width]).abs() < 1e-6);
+
+    // Unmount restores exact bit-for-bit baseline parity (0.0 diff across all rows)
+    reg.unmount();
+    assert!(reg.snapshot().is_none());
+    let unmounted_out =
+        try_ple_fp8_gather_overlay(&q_ids, &base_t, reg.snapshot(), width, scale, DType::F32)
+            .unwrap()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+    assert_eq!(unmounted_out, base_out);
+}
