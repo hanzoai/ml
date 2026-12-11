@@ -4522,4 +4522,23 @@ mod tests {
         );
         Ok(())
     }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_i64_to_device_preserves_storage_dtype_invariant() -> crate::Result<()> {
+        use crate::{DType, Device, Tensor};
+        let Ok(vk_dev) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let cpu = Tensor::from_vec(vec![0i64, 1, -1, 42], (2, 2), &Device::Cpu)?;
+        let on_vk = cpu.to_device(&vk_dev)?;
+        assert_eq!(on_vk.dtype(), DType::U32);
+        let back_cpu = on_vk.to_device(&Device::Cpu)?;
+        assert_eq!(back_cpu.dtype(), DType::U32);
+        assert_eq!(
+            back_cpu.flatten_all()?.to_vec1::<u32>()?,
+            vec![0u32, 1, u32::MAX, 42]
+        );
+        Ok(())
+    }
 }
