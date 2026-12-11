@@ -4512,57 +4512,45 @@ impl FastReduce<'_> {
         layout: &Layout,
     ) -> Result<RocmStorageSlice> {
         match s {
-            RocmStorageSlice::U8(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::U8(out))
-            }
-            RocmStorageSlice::U32(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::U32(out))
-            }
-            RocmStorageSlice::I16(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::I16(out))
-            }
-            RocmStorageSlice::I32(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::I32(out))
-            }
-            RocmStorageSlice::I64(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::I64(out))
-            }
-            RocmStorageSlice::BF16(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::BF16(out))
-            }
-            RocmStorageSlice::F16(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::F16(out))
-            }
-            RocmStorageSlice::F32(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::F32(out))
-            }
-            RocmStorageSlice::F64(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::F64(out))
-            }
+            RocmStorageSlice::U8(s) => self.f(s, dev, layout, RocmStorageSlice::U8),
+            RocmStorageSlice::U32(s) => self.f(s, dev, layout, RocmStorageSlice::U32),
+            RocmStorageSlice::I16(s) => self.f(s, dev, layout, RocmStorageSlice::I16),
+            RocmStorageSlice::I32(s) => self.f(s, dev, layout, RocmStorageSlice::I32),
+            RocmStorageSlice::I64(s) => self.f(s, dev, layout, RocmStorageSlice::I64),
+            RocmStorageSlice::BF16(s) => self.f(s, dev, layout, RocmStorageSlice::BF16),
+            RocmStorageSlice::F16(s) => self.f(s, dev, layout, RocmStorageSlice::F16),
+            RocmStorageSlice::F32(s) => self.f(s, dev, layout, RocmStorageSlice::F32),
+            RocmStorageSlice::F64(s) => self.f(s, dev, layout, RocmStorageSlice::F64),
             RocmStorageSlice::F8E4M3(_) => {
                 crate::bail!("reduce_op does not support F8E4M3 for ROCm")
             }
         }
     }
 
-    fn f<T: Copy + Send + Sync + 'static>(
+    fn f<
+        T: Copy + Send + Sync + 'static,
+        W: FnOnce(SendSyncDeviceMemory<T>) -> RocmStorageSlice,
+    >(
         &self,
         src: &SendSyncDeviceMemory<T>,
         dev: &RocmDevice,
         layout: &Layout,
-    ) -> Result<SendSyncDeviceMemory<T>> {
+        wrap: W,
+    ) -> Result<RocmStorageSlice> {
         use hanzo_rocm_kernels::kernel::ReduceKernel;
         let src_dims = layout.shape().dims();
         let src_el: usize = src_dims.iter().product();
+
+        let (name, check_empty, return_index) = match self.1 {
+            ReduceOp::Sum => ("fast_sum", false, false),
+            ReduceOp::Min => ("fast_min", true, false),
+            ReduceOp::Max => ("fast_max", true, false),
+            ReduceOp::ArgMin => ("fast_argmin", true, true),
+            ReduceOp::ArgMax => ("fast_argmax", true, true),
+        };
+        if check_empty && src_el == 0 {
+            return Err(crate::Error::EmptyTensor { op: "reduce" }.bt());
+        }
 
         let mut dims = vec![];
         let mut stride = vec![];
@@ -4581,14 +4569,6 @@ impl FastReduce<'_> {
         let el_to_sum_per_block = src_el / dst_el;
         let block_dim = usize::min(1024, el_to_sum_per_block).next_power_of_two();
 
-        let (name, _return_index) = match self.1 {
-            ReduceOp::Sum => ("fast_sum", false),
-            ReduceOp::Min => ("fast_min", false),
-            ReduceOp::Max => ("fast_max", false),
-            ReduceOp::ArgMin => ("fast_argmin", true),
-            ReduceOp::ArgMax => ("fast_argmax", true),
-        };
-
         let func_name = kernel_name::<T>(name);
 
         // Reduce reorders to [kept dims..., reduced dims...]; the kernel iterates the
@@ -4596,33 +4576,61 @@ impl FastReduce<'_> {
         // those exact arrays (NOT the raw layout) inline by value.
         let (ds, num_dims) = DimsStrides::build(&dims, &[stride.as_slice()])?;
 
-        let output = dev.alloc::<T>(dst_el)?;
         let grid = rocm_rs::hip::Dim3::from(dst_el as u32);
         let block = rocm_rs::hip::Dim3::from(block_dim as u32);
 
-        unsafe {
-            let src_ptr = src.offset_ptr(layout.start_offset());
-            let out_ptr = output.as_ptr();
+        if return_index {
+            // `fast_argmin` / `fast_argmax` always write `uint32_t` indices regardless of input `T`.
+            // Allocating `T` would corrupt memory for narrower types (f16/bf16/u8/i16) and mislabel
+            // the returned tensor dtype (e.g. F32 bit-reinterpreted u32 truncating to 0 on cast).
+            let output = dev.alloc::<u32>(dst_el)?;
+            unsafe {
+                let src_ptr = src.offset_ptr(layout.start_offset());
+                let out_ptr = output.as_ptr();
 
-            launch_kernel(
-                dev,
-                ReduceKernel::NAME,
-                ReduceKernel::CODE,
-                &func_name,
-                grid,
-                block,
-                &mut [
-                    &src_el as *const usize as *mut std::ffi::c_void,
-                    &el_to_sum_per_block as *const usize as *mut std::ffi::c_void,
-                    &num_dims as *const usize as *mut std::ffi::c_void,
-                    ds.as_arg(),
-                    (&src_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                    (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                ],
-            )?;
+                launch_kernel(
+                    dev,
+                    ReduceKernel::NAME,
+                    ReduceKernel::CODE,
+                    &func_name,
+                    grid,
+                    block,
+                    &mut [
+                        &src_el as *const usize as *mut std::ffi::c_void,
+                        &el_to_sum_per_block as *const usize as *mut std::ffi::c_void,
+                        &num_dims as *const usize as *mut std::ffi::c_void,
+                        ds.as_arg(),
+                        (&src_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                    ],
+                )?;
+            }
+            Ok(RocmStorageSlice::U32(output))
+        } else {
+            let output = dev.alloc::<T>(dst_el)?;
+            unsafe {
+                let src_ptr = src.offset_ptr(layout.start_offset());
+                let out_ptr = output.as_ptr();
+
+                launch_kernel(
+                    dev,
+                    ReduceKernel::NAME,
+                    ReduceKernel::CODE,
+                    &func_name,
+                    grid,
+                    block,
+                    &mut [
+                        &src_el as *const usize as *mut std::ffi::c_void,
+                        &el_to_sum_per_block as *const usize as *mut std::ffi::c_void,
+                        &num_dims as *const usize as *mut std::ffi::c_void,
+                        ds.as_arg(),
+                        (&src_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                    ],
+                )?;
+            }
+            Ok(wrap(output))
         }
-
-        Ok(output)
     }
 }
 
