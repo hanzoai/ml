@@ -514,6 +514,117 @@ fn qwen4_zen7_gdn_decode_mixer_128_parity() {
 }
 
 #[test]
+fn qwen4_zen7_gdn_decode_mixer_128_batched_parity() {
+    let Some(dev) = test_device() else { return };
+    let (batch, nk, nv, d) = (4usize, 4usize, 8usize, 128usize);
+    let eps = 1e-6f32;
+    let qkv_stride = (2 * nk + nv) * d;
+    let qkv_v = det_vec(batch * qkv_stride, 41.0);
+    let a_v = det_vec(batch * nv, 42.0);
+    let b_v = det_vec(batch * nv, 43.0);
+    let z_v = det_vec(batch * nv * d, 44.0);
+    let nea_v: Vec<f32> = (0..nv).map(|i| -0.2 - 0.05 * i as f32).collect();
+    let dt_v = det_vec(nv, 45.0);
+    let nw_v = det_vec(d, 46.0);
+    let st_init = det_vec(batch * nv * d * d, 47.0);
+
+    for (out_dtype, tol) in supported_dtypes(&dev) {
+        let mixed_qkv = Tensor::from_vec(qkv_v.clone(), (batch, 1, qkv_stride), &dev).unwrap();
+        let a = Tensor::from_vec(a_v.clone(), (batch, 1, nv), &dev).unwrap();
+        let b = Tensor::from_vec(b_v.clone(), (batch, 1, nv), &dev).unwrap();
+        let z = Tensor::from_vec(z_v.clone(), (batch, 1, nv * d), &dev).unwrap();
+        let neg_exp_a = Tensor::from_vec(nea_v.clone(), nv, &dev).unwrap();
+        let dt_bias = Tensor::from_vec(dt_v.clone(), nv, &dev).unwrap();
+        let norm_w = Tensor::from_vec(nw_v.clone(), d, &dev).unwrap();
+        let mut state_batched = Tensor::from_vec(st_init.clone(), (batch, nv, d, d), &dev).unwrap();
+
+        let out_batched = zen6::try_gdn_decode_mixer_128(
+            &mixed_qkv,
+            &a,
+            &b,
+            &z,
+            &neg_exp_a,
+            &dt_bias,
+            &norm_w,
+            &mut state_batched,
+            nk,
+            nv,
+            eps,
+            true,
+            out_dtype,
+        )
+        .unwrap()
+        .expect("expected batched GPU DSL");
+        assert_eq!(out_batched.dtype(), out_dtype);
+        assert_eq!(out_batched.dims(), &[batch, 1, nv * d]);
+
+        let got_all = out_batched
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let st_all = state_batched
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+
+        // Compare every batch slice against an independent B=1 invocation.
+        for bi in 0..batch {
+            let qkv_b = Tensor::from_vec(
+                qkv_v[bi * qkv_stride..(bi + 1) * qkv_stride].to_vec(),
+                (1, 1, qkv_stride),
+                &dev,
+            )
+            .unwrap();
+            let a_b =
+                Tensor::from_vec(a_v[bi * nv..(bi + 1) * nv].to_vec(), (1, 1, nv), &dev).unwrap();
+            let b_b =
+                Tensor::from_vec(b_v[bi * nv..(bi + 1) * nv].to_vec(), (1, 1, nv), &dev).unwrap();
+            let z_b = Tensor::from_vec(
+                z_v[bi * nv * d..(bi + 1) * nv * d].to_vec(),
+                (1, 1, nv * d),
+                &dev,
+            )
+            .unwrap();
+            let mut st_b = Tensor::from_vec(
+                st_init[bi * nv * d * d..(bi + 1) * nv * d * d].to_vec(),
+                (1, nv, d, d),
+                &dev,
+            )
+            .unwrap();
+            let out_b = zen6::try_gdn_decode_mixer_128(
+                &qkv_b, &a_b, &b_b, &z_b, &neg_exp_a, &dt_bias, &norm_w, &mut st_b, nk, nv, eps,
+                true, out_dtype,
+            )
+            .unwrap()
+            .expect("expected B=1 GPU DSL");
+
+            let exp_out = out_b
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let exp_st = st_b.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let od = max_abs_diff(&got_all[bi * nv * d..(bi + 1) * nv * d], &exp_out);
+            let sd = max_abs_diff(&st_all[bi * nv * d * d..(bi + 1) * nv * d * d], &exp_st);
+            assert!(
+                od <= tol,
+                "batched GDN {out_dtype:?} batch={bi} out_diff={od}"
+            );
+            assert!(
+                sd <= 1e-6,
+                "batched GDN {out_dtype:?} batch={bi} st_diff={sd}"
+            );
+        }
+    }
+}
+
+#[test]
 fn qwen4_zen7_moe_route_bin_swiglu_combine_parity() {
     let Some(dev) = test_device() else { return };
 

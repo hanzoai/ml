@@ -2149,17 +2149,96 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     device: &CudaDevice,
     data: &[T],
 ) -> Result<super::QStorage> {
-    let data = unsafe {
+    load_quantized_ex(device, data, false)
+}
+
+/// Upload quantized GGUF blocks to CUDA with uninitialized allocation (zeroing only the
+/// small trailing `MATRIX_ROW_PADDING` tail) and, when `from_file_mmap` is true for large
+/// tensors, bounded 16 MiB chunked transfers with `MADV_WILLNEED` lookahead + `MADV_DONTNEED`
+/// page-cache release so unified-memory GPUs (e.g. GB10) never hold duplicate 24+ GiB host
+/// mmap pages alongside 28+ GiB CUDA weights during model startup.
+pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
+    device: &CudaDevice,
+    data: &[T],
+    from_file_mmap: bool,
+) -> Result<super::QStorage> {
+    let bytes = unsafe {
         std::slice::from_raw_parts(data.as_ptr() as *const u8, core::mem::size_of_val(data))
     };
     let dtype = T::DTYPE;
-    let padded_len = data.len() + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
-    let mut inner = device.alloc_zeros::<u8>(padded_len)?;
-    device.memcpy_htod(data, &mut inner.slice_mut(..data.len()))?;
+    let pad_bytes = MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
+    let padded_len = bytes.len() + pad_bytes;
+
+    // SAFETY: `bytes.len()` prefix is fully overwritten via `memcpy_htod` below, and the
+    // small `pad_bytes` tail is explicitly zeroed. Avoids wasting 24+ GB of GPU memset at load.
+    let mut inner = unsafe { device.alloc::<u8>(padded_len)? };
+    if pad_bytes > 0 {
+        let mut tail = inner.slice_mut(bytes.len()..padded_len);
+        device.cuda_stream().memset_zeros(&mut tail).w()?;
+    }
+
+    const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+    let release_mmap = from_file_mmap
+        && bytes.len() >= 4 * 1024 * 1024
+        && std::env::var("HANZO_GGUF_RELEASE_MMAP")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+
+    if release_mmap {
+        #[cfg(target_os = "linux")]
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let base_addr = bytes.as_ptr() as usize;
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let end = (off + CHUNK_BYTES).min(bytes.len());
+            #[cfg(target_os = "linux")]
+            {
+                // Hint the kernel to prefetch the next chunk sequentially while we upload this one.
+                let next_start = end;
+                let next_end = (next_start + CHUNK_BYTES).min(bytes.len());
+                if next_end > next_start {
+                    let aligned_start = (base_addr + next_start) & !(page_size - 1);
+                    let aligned_len = (base_addr + next_end).saturating_sub(aligned_start);
+                    if aligned_len > 0 {
+                        unsafe {
+                            libc::madvise(
+                                aligned_start as *mut libc::c_void,
+                                aligned_len,
+                                libc::MADV_WILLNEED,
+                            );
+                        }
+                    }
+                }
+            }
+            device.memcpy_htod(&bytes[off..end], &mut inner.slice_mut(off..end))?;
+            // Sync before dropping file-backed mmap pages so the async HtoD DMA has read them.
+            device.synchronize()?;
+            #[cfg(target_os = "linux")]
+            {
+                // Only advise pages strictly contained inside `[off, end)` so adjacent tensors
+                // sharing a boundary page are never evicted prematurely.
+                let p_start = (base_addr + off).div_ceil(page_size) * page_size;
+                let p_end = ((base_addr + end) / page_size) * page_size;
+                if p_end > p_start {
+                    unsafe {
+                        libc::madvise(
+                            p_start as *mut libc::c_void,
+                            p_end - p_start,
+                            libc::MADV_DONTNEED,
+                        );
+                    }
+                }
+            }
+            off = end;
+        }
+    } else if !bytes.is_empty() {
+        device.memcpy_htod(bytes, &mut inner.slice_mut(..bytes.len()))?;
+    }
+
     Ok(QStorage::Cuda(QCudaStorage {
         data: PaddedCudaSlice {
             inner,
-            len: data.len(),
+            len: bytes.len(),
         },
         device: device.clone(),
         dtype,

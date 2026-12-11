@@ -1160,7 +1160,22 @@ pub fn try_gdn_decode_mixer_128(
     if num_k_heads == 0 || num_v_heads == 0 || !num_v_heads.is_multiple_of(num_k_heads) {
         return Ok(None);
     }
-    if state.dtype() != DType::F32 || state.elem_count() != num_v_heads * 128 * 128 {
+    let state_per_batch = num_v_heads * 128 * 128;
+    if state.dtype() != DType::F32
+        || state.elem_count() == 0
+        || !state.elem_count().is_multiple_of(state_per_batch)
+    {
+        return Ok(None);
+    }
+    let batch_size = state.elem_count() / state_per_batch;
+    let expected_qkv = batch_size * (2 * num_k_heads + num_v_heads) * 128;
+    let expected_ab = batch_size * num_v_heads;
+    let expected_z = batch_size * num_v_heads * 128;
+    if mixed_qkv.elem_count() != expected_qkv
+        || a.elem_count() != expected_ab
+        || b.elem_count() != expected_ab
+        || z.elem_count() != expected_z
+    {
         return Ok(None);
     }
     if !matches!(out_dtype, DType::F32 | DType::F16 | DType::BF16) {
@@ -1173,7 +1188,7 @@ pub fn try_gdn_decode_mixer_128(
     let nea32 = ensure_dtype(neg_exp_a, DType::F32)?;
     let dt32 = ensure_dtype(dt_bias, DType::F32)?;
     let nw32 = ensure_dtype(norm_w, DType::F32)?;
-    let out_shape = (1, 1, num_v_heads * 128);
+    let out_shape = (batch_size, 1, num_v_heads * 128);
     match mixed_qkv.device() {
         #[cfg(feature = "cuda")]
         crate::Device::Cuda(dev) => {
@@ -1218,6 +1233,7 @@ pub fn try_gdn_decode_mixer_128(
                 (dts, dtl.start_offset()),
                 (nws, nwl.start_offset()),
                 (sts, stl.start_offset()),
+                batch_size,
                 num_k_heads,
                 num_v_heads,
                 eps,
@@ -1273,6 +1289,7 @@ pub fn try_gdn_decode_mixer_128(
                 (dts, dtl.start_offset()),
                 (nws, nwl.start_offset()),
                 (sts, stl.start_offset()),
+                batch_size,
                 num_k_heads,
                 num_v_heads,
                 eps,
@@ -1297,7 +1314,7 @@ pub fn try_gdn_decode_mixer_128(
             if !state.is_contiguous() {
                 *state = state.contiguous()?;
             }
-            let out_elems = num_v_heads * 128;
+            let out_elems = batch_size * num_v_heads * 128;
             let out_buf = dev.new_buffer(out_elems, out_dtype, "gdn_decode_mixer_128_dsl_out")?;
             {
                 let (qkvs, qkvl) = qkvc.storage_and_layout();
@@ -1332,6 +1349,7 @@ pub fn try_gdn_decode_mixer_128(
                     (nws.buffer(), nwl.start_offset() * 4),
                     (sts.buffer(), stl.start_offset() * 4),
                     (&out_buf, 0),
+                    batch_size,
                     num_k_heads,
                     num_v_heads,
                     eps,
@@ -1391,6 +1409,7 @@ pub fn try_gdn_decode_mixer_128(
                 dts,
                 nws,
                 sts,
+                batch_size,
                 num_k_heads,
                 num_v_heads,
                 eps,

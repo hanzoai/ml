@@ -3950,6 +3950,7 @@ impl MetalDevice {
         norm_w: (&Buffer, usize),
         state: (&Buffer, usize),
         out: (&Buffer, usize),
+        batch_size: usize,
         num_k_heads: usize,
         num_v_heads: usize,
         eps: f32,
@@ -3961,11 +3962,16 @@ impl MetalDevice {
             crate::DType::BF16 => "gdn_decode_mixer_128_bf16",
             other => crate::bail!("gdn_decode_mixer_128_dsl: unsupported dtype {other:?}"),
         };
-        if num_v_heads == 0 {
+        let total_v_heads = batch_size * num_v_heads;
+        if total_v_heads == 0 {
             return Ok(());
         }
         let cfg = [eps];
-        let dims = [num_k_heads as u32, u32::from(use_sigmoid)];
+        let dims = [
+            num_k_heads as u32,
+            u32::from(use_sigmoid),
+            num_v_heads as u32,
+        ];
         self.dispatch_dsl_bindings(
             artifact,
             &[
@@ -3983,7 +3989,7 @@ impl MetalDevice {
             ],
             &[0u32; 22],
             objc2_metal::MTLSize {
-                width: num_v_heads,
+                width: total_v_heads,
                 height: 1,
                 depth: 1,
             },

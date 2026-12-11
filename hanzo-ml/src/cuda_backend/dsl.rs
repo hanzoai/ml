@@ -1669,6 +1669,7 @@ impl CudaDevice {
         dt_bias: (&CudaStorage, usize),
         norm_w: (&CudaStorage, usize),
         state: (&mut CudaStorage, usize),
+        batch_size: usize,
         num_k_heads: usize,
         num_v_heads: usize,
         eps: f32,
@@ -1680,9 +1681,14 @@ impl CudaDevice {
             DType::BF16 => "gdn_decode_mixer_128_bf16",
             other => crate::bail!("cuda gdn_decode_mixer_128_dsl: unsupported dtype {other:?}"),
         };
-        let mut out = self.alloc_dsl_float(num_v_heads * 128, out_dtype)?;
+        let total_v_heads = batch_size * num_v_heads;
+        let mut out = self.alloc_dsl_float(total_v_heads * 128, out_dtype)?;
         let cfg = self.dsl_const_f32_slice(&[eps])?;
-        let dims = self.dsl_const_u32_slice(&[num_k_heads as u32, u32::from(use_sigmoid)])?;
+        let dims = self.dsl_const_u32_slice(&[
+            num_k_heads as u32,
+            u32::from(use_sigmoid),
+            num_v_heads as u32,
+        ])?;
         let stream = self.cuda_stream();
         {
             let (qkvp, _gqkv) = cuda_storage_ptr(mixed_qkv.0, mixed_qkv.1, DType::F32, &stream)?;
@@ -1700,7 +1706,7 @@ impl CudaDevice {
                 self.dispatch_dsl_raw::<22>(
                     artifact,
                     &[qkvp, ap, bp, zp, neap, dtp, nwp, stp, op, cp, dp],
-                    (num_v_heads as u32, 1, 1),
+                    (total_v_heads as u32, 1, 1),
                     (128, 1, 1),
                 )?;
             }
@@ -1708,7 +1714,7 @@ impl CudaDevice {
         crate::quantized::dsl::note_dispatch(
             crate::quantized::dsl::QkImpl::Dsl,
             artifact,
-            num_v_heads,
+            total_v_heads,
             128,
         );
         Ok(out)
