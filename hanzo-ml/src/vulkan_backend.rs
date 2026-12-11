@@ -111,6 +111,7 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "hadamard_fwht" => spv!("hadamard_fwht"),
         "mul_mat_vec_iq4nl" => spv!("mul_mat_vec_iq4nl"),
         "moe_matvec_q4k" => spv!("moe_matvec_q4k"),
+        "moe_matvec_q5k" => spv!("moe_matvec_q5k"),
         "moe_matvec_q6k" => spv!("moe_matvec_q6k"),
         "moe_matvec_iq4nl" => spv!("moe_matvec_iq4nl"),
         "moe_matvec_iq4xs" => spv!("moe_matvec_iq4xs"),
