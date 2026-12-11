@@ -66,6 +66,10 @@ name = "flash-metal-check"
 path = "src/flash_metal_check.rs"
 required-features = ["metal"]
 
+[[bin]]
+name = "world-check"
+path = "src/world_check.rs"
+
 # Our fork of the one cubecl crate we had to fix, vendored at its crates.io version so the diff is
 # reviewable in-tree (`diff -r` against the registry copy shows only `HANZO PATCH` hunks):
 #   - bitcast-of-literal: `f32::reinterpret(<constant>)` lowered to a reference cast of an rvalue,
