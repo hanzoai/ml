@@ -2152,16 +2152,56 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     load_quantized_ex(device, data, false)
 }
 
+struct AlignedStage {
+    ptr: *mut u8,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `AlignedStage` exclusively owns its allocation and is only accessed behind a `Mutex`.
+unsafe impl Send for AlignedStage {}
+
+impl AlignedStage {
+    fn new(len: usize, align: usize) -> Result<Self> {
+        let layout = std::alloc::Layout::from_size_align(len, align)
+            .map_err(|e| crate::Error::Msg(format!("invalid CUDA HtoD staging layout: {e}")))?;
+        // SAFETY: `len > 0` and `align` is a power of two >= 4096. `alloc_zeroed` ensures every
+        // byte is initialized before exposing `&mut [u8]`.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Ok(Self { ptr, len, layout })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` is initialized and valid for `self.len` bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for AlignedStage {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout`.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+static CUDA_HTOD_STAGE: std::sync::Mutex<Option<AlignedStage>> = std::sync::Mutex::new(None);
+
 /// Upload quantized GGUF blocks to CUDA with uninitialized allocation (zeroing only the
 /// small trailing `MATRIX_ROW_PADDING` tail).
 ///
-/// When `from_file_mmap` is true, uploads run via synchronous `cuMemcpyHtoD_v2` in 64 MiB chunks
-/// instead of `cuMemcpyHtoDAsync_v2` on `CU_STREAM_PER_THREAD`: on unified-memory NVIDIA GB10
-/// (driver 620.x), `cuMemAllocAsync` + `cuMemcpyHtoDAsync_v2(..., CU_STREAM_PER_THREAD)` from
-/// file-backed `mmap` stalls at ~8 MiB/s, whereas synchronous `cuMemcpyHtoD_v2` runs ~40x faster
-/// (~312 MiB/s). For tensors >= 4 MiB, strictly interior completed pages are released with
-/// `MADV_DONTNEED` (without `MADV_WILLNEED`, which causes UVM page-lock thrash on GB10) so host
-/// page cache stays bounded during multi-GB model startup.
+/// When `from_file_mmap` is true, uploads run via synchronous `cuMemcpyHtoD_v2` in 16 MiB chunks:
+/// 1. On unified-memory NVIDIA GB10 (driver 620.x), `cuMemAllocAsync` + `cuMemcpyHtoDAsync_v2` on
+///    `CU_STREAM_PER_THREAD` from file-backed `mmap` stalls at ~8 MiB/s.
+/// 2. Worse, GGUF aligns tensors to 32 bytes (`general.alignment = 32`), and `cuMemcpyHtoD_v2` on
+///    GB10 from a non-page-aligned host pointer drops from ~765–4500 MiB/s down to **7.3 MiB/s**
+///    (~100–200x slower). Staging non-page-aligned chunks through a reusable 16 MiB page-aligned
+///    host buffer restores full NVMe/DMA speed.
+/// 3. For tensors >= 4 MiB, strictly interior completed pages are released with `MADV_DONTNEED`
+///    (without `MADV_WILLNEED`, which causes UVM page-lock thrash on GB10) so host page cache
+///    stays bounded during multi-GB model startup.
 pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
     device: &CudaDevice,
     data: &[T],
@@ -2185,7 +2225,7 @@ pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
     }
 
     if from_file_mmap && !bytes.is_empty() {
-        const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+        const CHUNK_BYTES: usize = 16 * 1024 * 1024;
         static RELEASE_MMAP_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let release_mmap = bytes.len() >= 4 * 1024 * 1024
             && *RELEASE_MMAP_ENABLED.get_or_init(|| {
@@ -2202,12 +2242,35 @@ pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
 
         #[cfg(target_os = "linux")]
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "linux"))]
+        let page_size = 4096usize;
         let base_addr = bytes.as_ptr() as usize;
+        let needs_aligned_stage = !base_addr.is_multiple_of(page_size) && bytes.len() >= 64 * 1024;
+
+        let mut stage_guard = if needs_aligned_stage {
+            let mut guard = CUDA_HTOD_STAGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(AlignedStage::new(CHUNK_BYTES, page_size.max(4096))?);
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         let mut off = 0usize;
         while off < bytes.len() {
             let end = (off + CHUNK_BYTES).min(bytes.len());
+            let chunk = &bytes[off..end];
+            let src_slice: &[u8] = if let Some(guard) = stage_guard.as_mut() {
+                let stage = guard.as_mut().expect("staging buffer initialized");
+                let dst = &mut stage.as_mut_slice()[..chunk.len()];
+                dst.copy_from_slice(chunk);
+                dst
+            } else {
+                chunk
+            };
             {
                 let mut dst_slice = inner.slice_mut(off..end);
                 let (dst_ptr, _write_guard) = dst_slice.device_ptr_mut(&stream);
@@ -2215,7 +2278,7 @@ pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
                 // covers `end - off` writable device bytes, and `memcpy_htod_sync` finishes
                 // synchronously before `_write_guard` records the completion event.
                 unsafe {
-                    cudarc::driver::result::memcpy_htod_sync(dst_ptr, &bytes[off..end]).w()?;
+                    cudarc::driver::result::memcpy_htod_sync(dst_ptr, src_slice).w()?;
                 }
             }
             #[cfg(target_os = "linux")]
@@ -4481,17 +4544,20 @@ mod test {
         let mapped_f32 =
             unsafe { std::slice::from_raw_parts(mmap.as_ptr() as *const f32, n_elems) };
 
-        let storage = load_quantized_ex(&dev, mapped_f32, true)?;
+        let storage_aligned = load_quantized_ex(&dev, mapped_f32, true)?;
+        let storage_unaligned = load_quantized_ex(&dev, &mapped_f32[8..], true)?;
         drop(mmap);
         drop(file);
         let _ = std::fs::remove_file(&path);
-        let qt = crate::quantized::QTensor::new(storage, vec![n_elems])?;
-        let gpu_f32 = qt.dequantize(&crate::Device::Cuda(dev))?.to_vec1::<f32>()?;
-        assert_eq!(gpu_f32.len(), host.len());
-        assert_eq!(gpu_f32[0], host[0]);
-        assert_eq!(gpu_f32[n_elems / 2], host[n_elems / 2]);
-        assert_eq!(gpu_f32[n_elems - 1], host[n_elems - 1]);
-        assert_eq!(gpu_f32, host);
+
+        let dev_enum = crate::Device::Cuda(dev);
+        let qt_aligned = crate::quantized::QTensor::new(storage_aligned, vec![n_elems])?;
+        let gpu_aligned = qt_aligned.dequantize(&dev_enum)?.to_vec1::<f32>()?;
+        assert_eq!(gpu_aligned, host);
+
+        let qt_unaligned = crate::quantized::QTensor::new(storage_unaligned, vec![n_elems - 8])?;
+        let gpu_unaligned = qt_unaligned.dequantize(&dev_enum)?.to_vec1::<f32>()?;
+        assert_eq!(gpu_unaligned, host[8..]);
         Ok(())
     }
 }
