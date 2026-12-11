@@ -2153,15 +2153,22 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
 }
 
 /// Upload quantized GGUF blocks to CUDA with uninitialized allocation (zeroing only the
-/// small trailing `MATRIX_ROW_PADDING` tail) and, when `from_file_mmap` is true for large
-/// tensors, bounded 16 MiB chunked transfers with `MADV_WILLNEED` lookahead + `MADV_DONTNEED`
-/// page-cache release so unified-memory GPUs (e.g. GB10) never hold duplicate 24+ GiB host
-/// mmap pages alongside 28+ GiB CUDA weights during model startup.
+/// small trailing `MATRIX_ROW_PADDING` tail).
+///
+/// When `from_file_mmap` is true, uploads run via synchronous `cuMemcpyHtoD_v2` in 64 MiB chunks
+/// instead of `cuMemcpyHtoDAsync_v2` on `CU_STREAM_PER_THREAD`: on unified-memory NVIDIA GB10
+/// (driver 620.x), `cuMemAllocAsync` + `cuMemcpyHtoDAsync_v2(..., CU_STREAM_PER_THREAD)` from
+/// file-backed `mmap` stalls at ~8 MiB/s, whereas synchronous `cuMemcpyHtoD_v2` runs ~40x faster
+/// (~312 MiB/s). For tensors >= 4 MiB, strictly interior completed pages are released with
+/// `MADV_DONTNEED` (without `MADV_WILLNEED`, which causes UVM page-lock thrash on GB10) so host
+/// page cache stays bounded during multi-GB model startup.
 pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
     device: &CudaDevice,
     data: &[T],
     from_file_mmap: bool,
 ) -> Result<super::QStorage> {
+    use cudarc::driver::DevicePtrMut;
+
     let bytes = unsafe {
         std::slice::from_raw_parts(data.as_ptr() as *const u8, core::mem::size_of_val(data))
     };
@@ -2169,7 +2176,7 @@ pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
     let pad_bytes = MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size();
     let padded_len = bytes.len() + pad_bytes;
 
-    // SAFETY: `bytes.len()` prefix is fully overwritten via `memcpy_htod` below, and the
+    // SAFETY: `bytes.len()` prefix is fully overwritten via HtoD copy below, and the
     // small `pad_bytes` tail is explicitly zeroed. Avoids wasting 24+ GB of GPU memset at load.
     let mut inner = unsafe { device.alloc::<u8>(padded_len)? };
     if pad_bytes > 0 {
@@ -2177,44 +2184,42 @@ pub fn load_quantized_ex<T: super::GgmlType + Send + Sync + 'static>(
         device.cuda_stream().memset_zeros(&mut tail).w()?;
     }
 
-    const CHUNK_BYTES: usize = 16 * 1024 * 1024;
-    let release_mmap = from_file_mmap
-        && bytes.len() >= 4 * 1024 * 1024
-        && std::env::var("HANZO_GGUF_RELEASE_MMAP")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
+    if from_file_mmap && !bytes.is_empty() {
+        const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+        static RELEASE_MMAP_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let release_mmap = bytes.len() >= 4 * 1024 * 1024
+            && *RELEASE_MMAP_ENABLED.get_or_init(|| {
+                std::env::var("HANZO_GGUF_RELEASE_MMAP")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true)
+            });
 
-    if release_mmap {
+        // Finish `cuMemAllocAsync` + tail `memset_zeros` and bind the CUDA context before
+        // issuing synchronous `cuMemcpyHtoD_v2`.
+        device.synchronize()?;
+        let stream = device.cuda_stream();
+        stream.context().bind_to_thread().w()?;
+
         #[cfg(target_os = "linux")]
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        #[cfg(target_os = "linux")]
         let base_addr = bytes.as_ptr() as usize;
+
         let mut off = 0usize;
         while off < bytes.len() {
             let end = (off + CHUNK_BYTES).min(bytes.len());
-            #[cfg(target_os = "linux")]
             {
-                // Hint the kernel to prefetch the next chunk sequentially while we upload this one.
-                let next_start = end;
-                let next_end = (next_start + CHUNK_BYTES).min(bytes.len());
-                if next_end > next_start {
-                    let aligned_start = (base_addr + next_start) & !(page_size - 1);
-                    let aligned_len = (base_addr + next_end).saturating_sub(aligned_start);
-                    if aligned_len > 0 {
-                        unsafe {
-                            libc::madvise(
-                                aligned_start as *mut libc::c_void,
-                                aligned_len,
-                                libc::MADV_WILLNEED,
-                            );
-                        }
-                    }
+                let mut dst_slice = inner.slice_mut(off..end);
+                let (dst_ptr, _write_guard) = dst_slice.device_ptr_mut(&stream);
+                // SAFETY: `device.synchronize()` completed allocation/tail-zeroing, `dst_ptr`
+                // covers `end - off` writable device bytes, and `memcpy_htod_sync` finishes
+                // synchronously before `_write_guard` records the completion event.
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_sync(dst_ptr, &bytes[off..end]).w()?;
                 }
             }
-            device.memcpy_htod(&bytes[off..end], &mut inner.slice_mut(off..end))?;
-            // Sync before dropping file-backed mmap pages so the async HtoD DMA has read them.
-            device.synchronize()?;
             #[cfg(target_os = "linux")]
-            {
+            if release_mmap {
                 // Only advise pages strictly contained inside `[off, end)` so adjacent tensors
                 // sharing a boundary page are never evicted prematurely.
                 let p_start = (base_addr + off).div_ceil(page_size) * page_size;
@@ -4443,5 +4448,50 @@ mod test {
             assert_eq!(mmq_max_vec_bm(GgmlDType::PTQ1_0, 900), 8);
         }
         assert_eq!(mmq_max_vec_bm(GgmlDType::Q4_0, 1210), 8);
+    }
+
+    #[test]
+    fn load_quantized_ex_file_mmap_matches_cpu() -> Result<()> {
+        use std::io::Write;
+        let Ok(dev) = CudaDevice::new(0) else {
+            return Ok(());
+        };
+        // 5 MiB of f32 data (> 4 MiB MADV_DONTNEED threshold) in a real file-backed mmap.
+        let n_elems = (5 * 1024 * 1024) / std::mem::size_of::<f32>();
+        let host: Vec<f32> = (0..n_elems)
+            .map(|i| ((i % 997) as f32) * 0.125 - 60.0)
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "hanzo_ml_load_quantized_ex_mmap_{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path).map_err(crate::Error::wrap)?;
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    host.as_ptr() as *const u8,
+                    std::mem::size_of_val(&host[..]),
+                )
+            };
+            f.write_all(raw).map_err(crate::Error::wrap)?;
+            f.sync_data().map_err(crate::Error::wrap)?;
+        }
+        let file = std::fs::File::open(&path).map_err(crate::Error::wrap)?;
+        let mmap = unsafe { memmap2::Mmap::map(&file).map_err(crate::Error::wrap)? };
+        let mapped_f32 =
+            unsafe { std::slice::from_raw_parts(mmap.as_ptr() as *const f32, n_elems) };
+
+        let storage = load_quantized_ex(&dev, mapped_f32, true)?;
+        drop(mmap);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        let qt = crate::quantized::QTensor::new(storage, vec![n_elems])?;
+        let gpu_f32 = qt.dequantize(&crate::Device::Cuda(dev))?.to_vec1::<f32>()?;
+        assert_eq!(gpu_f32.len(), host.len());
+        assert_eq!(gpu_f32[0], host[0]);
+        assert_eq!(gpu_f32[n_elems / 2], host[n_elems / 2]);
+        assert_eq!(gpu_f32[n_elems - 1], host[n_elems - 1]);
+        assert_eq!(gpu_f32, host);
+        Ok(())
     }
 }
