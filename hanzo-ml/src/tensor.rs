@@ -2488,13 +2488,14 @@ impl Tensor {
                 }
             };
             let op = BackpropOp::new1(self, Op::ToDevice);
+            let dtype = storage.dtype();
             let tensor_ = Tensor_ {
                 id: TensorId::new(),
                 storage: Arc::new(RwLock::new(storage)),
                 layout: self.layout.clone(),
                 op,
                 is_variable: false,
-                dtype: self.dtype,
+                dtype,
                 device: device.clone(),
             };
             Ok(Tensor(Arc::new(tensor_)))
