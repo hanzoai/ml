@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Test research evidence rejection paths
+        run: python3 -m unittest discover -s scripts -p 'research_evidence_integrity_test.py' -v
       - name: Test hanzo-research SDK and validate ML campaign manifest
         run: |
           cargo test --manifest-path hanzo-research/Cargo.toml
