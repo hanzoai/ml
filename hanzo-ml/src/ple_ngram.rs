@@ -304,6 +304,72 @@ impl SparseMemoryOverlay {
             .count()
     }
 
+    /// Resolve the active slot index for `row_id` visible at `pinned_rev` (exact MVCC semantics).
+    pub fn lookup_slot(&self, row_id: u32, pinned_rev: u32) -> Option<usize> {
+        if row_id == OVERLAY_EMPTY_KEY || pinned_rev == 0 {
+            return None;
+        }
+        let mask = (self.capacity as u32) - 1;
+        let mut slot = row_id.wrapping_mul(2654435761u32) & mask;
+        let mut best_rev = 0u32;
+        let mut best_slot = None;
+        for _ in 0..OVERLAY_MAX_PROBES {
+            let k = self.keys_host[slot as usize];
+            if k == OVERLAY_EMPTY_KEY {
+                break;
+            }
+            if k == row_id {
+                let r = self.revs_host[slot as usize];
+                if r <= pinned_rev && r > best_rev {
+                    best_rev = r;
+                    best_slot = Some(slot as usize);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        best_slot
+    }
+
+    /// Apply MVCC-pinned sparse row overrides to an already-gathered `[rows.len(), width]` base
+    /// tensor (from host-mmap GGUF, FP8, or AFQ PLE tables) without copying the full base table.
+    /// Returns `base_gathered` untouched with zero allocation when no queried row hits the overlay.
+    pub fn apply_to_gathered(
+        &self,
+        rows: &[u32],
+        pinned_rev: u32,
+        base_gathered: &Tensor,
+    ) -> Result<Tensor> {
+        let (n_rows, w) = base_gathered.dims2()?;
+        if n_rows != rows.len() || w != self.width {
+            crate::bail!(
+                "SparseMemoryOverlay::apply_to_gathered: expected [{}, {}], got [{n_rows}, {w}]",
+                rows.len(),
+                self.width
+            );
+        }
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for (i, &row_id) in rows.iter().enumerate() {
+            if let Some(slot_idx) = self.lookup_slot(row_id, pinned_rev) {
+                hits.push((i, slot_idx));
+            }
+        }
+        if hits.is_empty() {
+            return Ok(base_gathered.clone());
+        }
+        let dev = base_gathered.device();
+        let dtype = base_gathered.dtype();
+        let mut out = base_gathered.contiguous()?;
+        for (row_idx, slot_idx) in hits {
+            let override_row = self
+                .vals_dev
+                .narrow(0, slot_idx, 1)?
+                .to_device(dev)?
+                .to_dtype(dtype)?;
+            out = out.slice_scatter(&override_row, 0, row_idx)?;
+        }
+        out.contiguous()
+    }
+
     pub(crate) fn device_tensors(&self) -> (&Tensor, &Tensor, &Tensor) {
         (&self.keys_dev, &self.revs_dev, &self.vals_dev)
     }
@@ -706,7 +772,7 @@ impl ModeBankRegistry {
         }
         overlay.write_batch(&batch, None)?;
         self.composed_revision = self.composed_revision.saturating_add(1);
-        let rev = overlay.revision();
+        let rev = self.composed_revision;
         let total_rows = overlay.active_slots();
         self.mounted = bank_names.to_vec();
         self.active_overlay = Some(overlay);
@@ -718,6 +784,11 @@ impl ModeBankRegistry {
             two_gram_violations,
             namespace_isolated: true,
         })
+    }
+
+    /// Monotone composition revision (increments on every `compose()` for `CacheProvenance.overlay_rev`).
+    pub fn composed_revision(&self) -> u32 {
+        self.composed_revision
     }
 
     /// Return the currently mounted MVCC `(overlay, pinned_revision)` snapshot, or `None` when unmounted.
