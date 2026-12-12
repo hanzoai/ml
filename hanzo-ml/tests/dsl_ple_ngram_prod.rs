@@ -502,9 +502,16 @@ fn mode_memory_banks_compose_isolate_rollback_unmount() {
         "2-gram row_id < 80_000_960 must be rejected"
     );
     let r_ok = strict_3gram
-        .write(&[(QWEN4_THREE_GRAM_ROW_START + 42, vec![2.5; width])])
+        .write_int4(&[(QWEN4_THREE_GRAM_ROW_START + 42, vec![2.5; width])], 8)
         .unwrap();
     assert_eq!(r_ok, 1);
+    // INT4 group-8 row is strictly smaller than BF16 (width * 2 = 32 bytes -> 8 + 4 = 12 bytes)
+    assert!(
+        strict_3gram.memory_bytes() < width * 2,
+        "INT4 compressed row ({}B) should be smaller than BF16 ({}B)",
+        strict_3gram.memory_bytes(),
+        width * 2
+    );
 
     // 2. End-to-end MoDE registry: load, write, route, compose, private isolation, rollback, unmount
     let mut reg = ModeBankRegistry::new(width, DType::F32, &dev);
