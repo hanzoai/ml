@@ -75,9 +75,7 @@ struct Moment {
 impl Moment {
     fn new(len: usize, format: Format) -> Self {
         let per_byte = 8 / format.bits();
-        let zero = (0..per_byte).fold(0, |byte, i| {
-            byte | (format.zero() << (i * format.bits()))
-        });
+        let zero = (0..per_byte).fold(0, |byte, i| byte | (format.zero() << (i * format.bits())));
         Self {
             len,
             format,
@@ -132,9 +130,7 @@ impl Moment {
                     Format::Signed4 => ((value / scale * 7.).round() + 7.) as u8,
                     Format::Ternary => ((value / scale).round() + 1.) as u8,
                     Format::Positive4 if value == 0. => 0,
-                    Format::Positive4 => {
-                        (value.sqrt() / scale * 15.).round().clamp(1., 15.) as u8
-                    }
+                    Format::Positive4 => (value.sqrt() / scale * 15.).round().clamp(1., 15.) as u8,
                 }
             };
             self.set_code(start + j, code);
@@ -286,10 +282,7 @@ impl PackedAdamW {
         // Validate all gradient inputs before applying any updates.
         for param in &self.vars {
             if let Some(g) = grads.get(&param.var) {
-                if g.dims() != param.var.dims()
-                    || g.dtype() != DType::F32
-                    || !g.device().is_cpu()
-                {
+                if g.dims() != param.var.dims() || g.dtype() != DType::F32 || !g.device().is_cpu() {
                     hanzo_ml::bail!("packed AdamW gradient shape, dtype or device mismatch")
                 }
                 for x in g.flatten_all()?.to_vec1::<f32>()? {
@@ -314,10 +307,8 @@ impl PackedAdamW {
                 for j in 0..n {
                     let i = start + j;
                     let grad = g[i] as f64 * grad_scale;
-                    let m = (p.beta1 * param.m.get(i) as f64
-                        + (1. - p.beta1) * grad) as f32;
-                    let v = (p.beta2 * param.v.get(i) as f64
-                        + (1. - p.beta2) * grad * grad) as f32;
+                    let m = (p.beta1 * param.m.get(i) as f64 + (1. - p.beta1) * grad) as f32;
+                    let v = (p.beta2 * param.v.get(i) as f64 + (1. - p.beta2) * grad * grad) as f32;
                     let w = (weights[i] as f64 * (1. - p.lr * p.weight_decay)
                         - p.lr * (m as f64 * c1) / ((v as f64 * c2).sqrt() + p.eps))
                         as f32;

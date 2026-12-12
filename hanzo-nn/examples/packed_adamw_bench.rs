@@ -33,7 +33,10 @@ fn main() -> Result<()> {
         let dense_w = Var::from_slice(&init, n, &Device::Cpu)?;
         let dense = AdamW::new(vec![dense_w.clone()], hyper.clone())?;
         let (baseline, sec) = run(dense, &dense_w, steps)?;
-        println!("seed={seed} mode=fp32 loss={baseline:.8e} seconds={sec:.4} state_bytes={}", n * 8);
+        println!(
+            "seed={seed} mode=fp32 loss={baseline:.8e} seconds={sec:.4} state_bytes={}",
+            n * 8
+        );
         for first in [FirstMoment::Int4, FirstMoment::Ternary] {
             let w = Var::from_slice(&init, n, &Device::Cpu)?;
             let opt = PackedAdamW::new(
