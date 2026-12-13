@@ -7,21 +7,26 @@
 //! through [`Registry::share`].
 
 use crate::{Result, Tensor, WeakTensor};
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+
+/// A file as it is now: inode, size and modification time. Replacing a checkpoint, even in
+/// place, changes at least one of them, so a stale tensor is never matched to new bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FileId {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: u128,
+}
 
 /// Where a weight's bytes come from.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Identity {
-    /// A byte range of a file: `(st_dev, st_ino)`, offset, length.
-    File {
-        dev: u64,
-        ino: u64,
-        offset: u64,
-        len: u64,
-    },
-    /// A named tensor of a file: `(st_dev, st_ino)` and the tensor's name.
-    Named { dev: u64, ino: u64, name: String },
+    /// A byte range of a file.
+    File { file: FileId, offset: u64, len: u64 },
+    /// A named tensor of a file.
+    Named { file: FileId, name: String },
     /// blake3 of the tensor's bytes.
     Content([u8; 32]),
 }
@@ -82,13 +87,33 @@ type Map<S> = HashMap<(Identity, Meta), <S as Strong>::Weak>;
 
 pub struct Registry<S: Strong> {
     map: Mutex<Map<S>>,
+    /// Keys being loaded right now: a second loader of the same key waits for the first.
+    loading: Mutex<HashSet<(Identity, Meta)>>,
+    done: Condvar,
 }
 
 impl<S: Strong> Default for Registry<S> {
     fn default() -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            loading: Mutex::new(HashSet::new()),
+            done: Condvar::new(),
         }
+    }
+}
+
+/// Holds a key's load; dropping it (also on error or panic) wakes the waiters.
+struct Flight<'a, S: Strong> {
+    registry: &'a Registry<S>,
+    key: (Identity, Meta),
+}
+
+impl<S: Strong> Drop for Flight<'_, S> {
+    fn drop(&mut self) {
+        if let Ok(mut loading) = self.registry.loading.lock() {
+            loading.remove(&self.key);
+        }
+        self.registry.done.notify_all();
     }
 }
 
@@ -112,6 +137,31 @@ impl<S: Strong> Registry<S> {
             .map_err(|e| crate::Error::Msg(format!("resident registry poisoned: {e}")))
     }
 
+    /// Take the load of `key`, waiting while another thread holds it.
+    fn begin(&self, id: &Identity, meta: &Meta) -> Result<Flight<'_, S>> {
+        let key = (id.clone(), meta.clone());
+        let mut loading = self
+            .loading
+            .lock()
+            .map_err(|e| crate::Error::Msg(format!("resident registry poisoned: {e}")))?;
+        while loading.contains(&key) {
+            loading = self
+                .done
+                .wait(loading)
+                .map_err(|e| crate::Error::Msg(format!("resident registry poisoned: {e}")))?;
+        }
+        loading.insert(key.clone());
+        Ok(Flight {
+            registry: self,
+            key,
+        })
+    }
+
+    /// Entries in the map, live or not (dead ones are pruned on the next insert).
+    pub fn entries(&self) -> usize {
+        self.map.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
     fn find(&self, id: &Identity, meta: &Meta) -> Result<Option<S>> {
         Ok(self
             .lock()?
@@ -122,6 +172,9 @@ impl<S: Strong> Registry<S> {
     /// The weight named by `fast`, else by `slow()`, else `load()`ed and registered under both.
     /// `slow` runs only after `fast` misses; it returns `None` when there is no content
     /// identity to try (e.g. the weight is on the CPU, where hashing would fault the file in).
+    ///
+    /// Loading is single-flight per identity: threads asking for the same weight at once load
+    /// it once, and the others take the result.
     pub fn share(
         &self,
         fast: Option<Identity>,
@@ -129,12 +182,20 @@ impl<S: Strong> Registry<S> {
         slow: impl FnOnce() -> Result<Option<Identity>>,
         load: impl FnOnce() -> Result<S>,
     ) -> Result<S> {
+        let _fast_flight = match &fast {
+            Some(f) => Some(self.begin(f, &meta)?),
+            None => None,
+        };
         if let Some(f) = &fast {
             if let Some(s) = self.find(f, &meta)? {
                 return Ok(s);
             }
         }
         let slow = slow()?;
+        let _slow_flight = match &slow {
+            Some(c) => Some(self.begin(c, &meta)?),
+            None => None,
+        };
         if let Some(c) = &slow {
             if let Some(s) = self.find(c, &meta)? {
                 if let Some(f) = fast {
@@ -143,16 +204,10 @@ impl<S: Strong> Registry<S> {
                 return Ok(s);
             }
         }
-        // Load outside the lock: a device upload must not serialise unrelated loads.
+        // Load outside the map lock: a device upload must not serialise unrelated loads.
         let loaded = load()?;
         let mut map = self.lock()?;
         map.retain(|_, w| S::is_alive(w));
-        // A racing loader may have registered the same weight; keep the first.
-        for id in fast.iter().chain(slow.iter()) {
-            if let Some(s) = map.get(&(id.clone(), meta.clone())).and_then(S::upgrade) {
-                return Ok(s);
-            }
-        }
         for id in fast.into_iter().chain(slow) {
             map.insert((id, meta.clone()), loaded.downgrade());
         }
@@ -174,20 +229,27 @@ pub fn quantized() -> &'static Registry<Arc<crate::quantized::QStorage>> {
     &QUANTIZED
 }
 
-/// `(st_dev, st_ino)` of an open file; `None` where the platform has no inode.
+/// The identity of an open file; `None` where the platform has no inode.
 #[cfg(unix)]
-pub fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+pub fn file_id(file: &std::fs::File) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
-    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    let m = file.metadata().ok()?;
+    let mtime_ns = u128::try_from(m.mtime()).ok()? * 1_000_000_000 + m.mtime_nsec() as u128;
+    Some(FileId {
+        dev: m.dev(),
+        ino: m.ino(),
+        size: m.len(),
+        mtime_ns,
+    })
 }
 
 #[cfg(not(unix))]
-pub fn file_id(_: &std::fs::File) -> Option<(u64, u64)> {
+pub fn file_id(_: &std::fs::File) -> Option<FileId> {
     None
 }
 
-/// `(st_dev, st_ino)` of a path.
-pub fn path_id(path: &std::path::Path) -> Option<(u64, u64)> {
+/// The identity of the file at `path`.
+pub fn path_id(path: &std::path::Path) -> Option<FileId> {
     file_id(&std::fs::File::open(path).ok()?)
 }
 

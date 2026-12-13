@@ -128,6 +128,15 @@ mod tests {
         path
     }
 
+    fn fid(ino: u64) -> crate::resident::FileId {
+        crate::resident::FileId {
+            dev: 1,
+            ino,
+            size: 8,
+            mtime_ns: 1,
+        }
+    }
+
     fn load(p: &std::path::Path, n: &str, dev: &Device) -> Result<QTensor> {
         let (ct, mm) = Content::read_mmap(p)?;
         let id = crate::resident::path_id(p);
@@ -178,8 +187,7 @@ mod tests {
         let digest = content(b"same bytes");
         let first = reg.share(
             Some(Identity::Named {
-                dev: 1,
-                ino: 1,
+                file: fid(1),
                 name: "w".into(),
             }),
             meta.clone(),
@@ -189,8 +197,7 @@ mod tests {
         // A different file (other inode) holding the same bytes loads nothing.
         let second = reg.share(
             Some(Identity::Named {
-                dev: 1,
-                ino: 2,
+                file: fid(2),
                 name: "w".into(),
             }),
             meta.clone(),
@@ -202,6 +209,113 @@ mod tests {
         assert_eq!(reg.len(), 3);
         drop((first, second, t));
         assert_eq!(reg.len(), 0);
+        Ok(())
+    }
+
+    /// Replacing a checkpoint in place changes its mtime/size: the old tensor is not reused.
+    #[test]
+    fn replaced_checkpoint_is_not_reused() -> Result<()> {
+        use crate::resident::{Identity, Meta, Registry};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        let meta = Meta::new(crate::DType::F32, &[1], &dev);
+        let old = crate::resident::FileId {
+            dev: 1,
+            ino: 5,
+            size: 8,
+            mtime_ns: 100,
+        };
+        let new = crate::resident::FileId {
+            mtime_ns: 200,
+            ..old
+        };
+        let held = reg.share(
+            Some(Identity::Named {
+                file: old,
+                name: "w".into(),
+            }),
+            meta.clone(),
+            || Ok(None),
+            || Tensor::new(&[1f32], &dev),
+        )?;
+        let fresh = reg.share(
+            Some(Identity::Named {
+                file: new,
+                name: "w".into(),
+            }),
+            meta,
+            || Ok(None),
+            || Tensor::new(&[2f32], &dev),
+        )?;
+        assert_ne!(held.id(), fresh.id());
+        assert_eq!(fresh.to_vec1::<f32>()?, vec![2.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_loads_of_one_weight_load_once() -> Result<()> {
+        use crate::resident::{Identity, Meta, Registry};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        let loads = AtomicUsize::new(0);
+        let ids: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8)
+                .map(|_| {
+                    sc.spawn(|| {
+                        reg.share(
+                            Some(Identity::Named {
+                                file: fid(9),
+                                name: "w".into(),
+                            }),
+                            Meta::new(crate::DType::F32, &[2], &dev),
+                            || Ok(None),
+                            || {
+                                loads.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                Tensor::new(&[1f32, 2.], &dev)
+                            },
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(ids.iter().all(|t| t.id() == ids[0].id()));
+        Ok(())
+    }
+
+    /// 100 load/unload cycles leave nothing resident and the map does not grow.
+    #[test]
+    fn hundred_load_unload_cycles_do_not_grow() -> Result<()> {
+        use crate::resident::{Identity, Meta, Registry};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        for cycle in 0..100u64 {
+            let t = reg.share(
+                Some(Identity::Named {
+                    file: fid(cycle),
+                    name: "w".into(),
+                }),
+                Meta::new(crate::DType::F32, &[64], &dev),
+                || Ok(None),
+                || Tensor::zeros(64, crate::DType::F32, &dev),
+            )?;
+            assert_eq!(reg.len(), 1);
+            drop(t);
+            assert_eq!(
+                reg.len(),
+                0,
+                "cycle {cycle}: weight still resident after unload"
+            );
+        }
+        assert!(
+            reg.entries() <= 1,
+            "dead entries accumulated: {}",
+            reg.entries()
+        );
         Ok(())
     }
 

@@ -165,7 +165,7 @@ impl TensorInfo {
     /// Like [`Self::read_mmap`], but a tensor already resident under the same identity returns
     /// a handle onto that storage instead of a second copy (see [`crate::resident`]).
     ///
-    /// `file` is the shard's `(st_dev, st_ino)`: the same inode and byte range is the same
+    /// `file` is the shard's identity (inode, size, mtime): the same file and byte range is the same
     /// tensor, found without hashing. On a non-CPU device a miss falls back to the blake3 of
     /// the bytes (`digest`, when already known from a `Sidecar`), which finds identical bytes in
     /// a different file. On the CPU there is no fallback: hashing would fault the file in.
@@ -174,14 +174,13 @@ impl TensorInfo {
         mmap: &Arc<memmap2::Mmap>,
         tensor_data_offset: u64,
         device: &Device,
-        file: Option<(u64, u64)>,
+        file: Option<crate::resident::FileId>,
         digest: Option<[u8; 32]>,
     ) -> Result<QTensor> {
         use crate::resident::Identity;
         let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
-        let fast = file.map(|(dev, ino)| Identity::File {
-            dev,
-            ino,
+        let fast = file.map(|file| Identity::File {
+            file,
             offset: start as u64,
             len: (end - start) as u64,
         });
