@@ -776,6 +776,77 @@ quant_format! {
     },
 }
 
+/// Compute the MSE-optimal symmetric ternary scale `d >= 0` for a 128-element block `xb`
+/// with reconstruction levels `{-d, 0, +d}` (strictly ternary codes `q ∈ {0, 1, 2}` so both
+/// `BlockPQ2_0` and `BlockPTQ1_0` stay bit-exact with each other and 100% compatible with
+/// `BitcosMatrix::encode_from_pq2_0`).
+///
+/// Uses 4 closed-form Lloyd-Max iterations seeded from the BitNet-1.58 `absmean` scale, then
+/// evaluates the exact `f16`-rounded scale against `f16(amax)` to guarantee strictly non-worse
+/// MSE even on pathological single-spike blocks.
+#[inline]
+fn optimal_ternary_scale_f16(xb: &[f32]) -> (f16, f32) {
+    let mut amax = 0.0f32;
+    let mut asum = 0.0f32;
+    for &v in xb {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+        asum += a;
+    }
+    if amax == 0.0 || !amax.is_finite() {
+        return (f16::from_f32(0.0), 0.0);
+    }
+    let absmean = asum / (xb.len() as f32);
+    let mut d = if absmean > 0.0 { absmean } else { amax };
+    for _ in 0..4 {
+        if d <= 0.0 || !d.is_finite() {
+            d = amax;
+            break;
+        }
+        let inv = 1.0 / d;
+        let mut num = 0.0f32;
+        let mut nnz = 0usize;
+        for &v in xb {
+            let q = (v * inv).round().clamp(-1.0, 1.0);
+            if q != 0.0 {
+                num += q * v;
+                nnz += 1;
+            }
+        }
+        if nnz == 0 || num <= 0.0 {
+            d = amax;
+            break;
+        }
+        d = num / (nnz as f32);
+    }
+    let mse_for = |df16: f16| -> f32 {
+        let df = df16.to_f32();
+        if df <= 0.0 || !df.is_finite() {
+            return f32::INFINITY;
+        }
+        let inv = 1.0 / df;
+        let mut err = 0.0f32;
+        for &v in xb {
+            let q = (v * inv).round().clamp(-1.0, 1.0);
+            let diff = v - q * df;
+            err += diff * diff;
+        }
+        err
+    };
+    let d_lloyd = f16::from_f32(d);
+    let d_amax = f16::from_f32(amax);
+    let best = if mse_for(d_lloyd) <= mse_for(d_amax) {
+        d_lloyd
+    } else {
+        d_amax
+    };
+    let df = best.to_f32();
+    let id = if df > 0.0 { 1.0 / df } else { 0.0 };
+    (best, id)
+}
+
 quant_format! {
     name: BlockPQ2_0,
     dtype: PQ2_0,
@@ -806,18 +877,12 @@ quant_format! {
         let nb = k / QK_PQ2_0;
         for i in 0..nb {
             let xb = &xs[i * QK_PQ2_0..(i + 1) * QK_PQ2_0];
-            let mut amax = 0.0f32;
-            for &v in xb {
-                let a = v.abs();
-                if a > amax {
-                    amax = a;
-                }
-            }
-            let id = if amax > 0.0 { 1.0 / amax } else { 0.0 };
-            ys[i].d = f16::from_f32(amax);
+            let (d, id) = optimal_ternary_scale_f16(xb);
+            ys[i].d = d;
             ys[i].qs = [0u8; QK_PQ2_0 / 4];
             for (j, &v) in xb.iter().enumerate() {
-                let q = ((v * id).round() as i32 + 1).clamp(0, Q2_0_MAX_CODE) as u8;
+                // Clamp strictly to ternary codes {0, 1, 2} (-d, 0, +d) for Bitcos parity.
+                let q = ((v * id).round() as i32 + 1).clamp(0, PTQ1_0_MAX_CODE) as u8;
                 ys[i].qs[j / 4] |= q << ((j % 4) * 2);
             }
         }
@@ -883,15 +948,8 @@ quant_format! {
         let nb = k / QK_PTQ1_0;
         for i in 0..nb {
             let xb = &xs[i * QK_PTQ1_0..(i + 1) * QK_PTQ1_0];
-            let mut amax = 0.0f32;
-            for &v in xb {
-                let a = v.abs();
-                if a > amax {
-                    amax = a;
-                }
-            }
-            let id = if amax > 0.0 { 1.0 / amax } else { 0.0 };
-            ys[i].d = f16::from_f32(amax);
+            let (d, id) = optimal_ternary_scale_f16(xb);
+            ys[i].d = d;
             for m in 0..16 {
                 let mut q = 0u8;
                 for n in 0..5 {
@@ -1470,5 +1528,102 @@ mod pq_ptq_kat_tests {
             rel_scalar < 1e-4,
             "PTQ1_0 scalar vec_dot rel_err {rel_scalar} (scalar={scalar}, ref_q8={ref_q8})"
         );
+    }
+
+    #[test]
+    fn pq2_0_and_ptq1_0_lloyd_max_encoder_sqnr_parity_and_bitcos_compat() {
+        use crate::quantized::bitcos::BitcosMatrix;
+
+        // 1. Pseudo-Gaussian weights across 32 blocks (4096 elems): verify SQNR > 5.8 dB
+        //    (vs ~2.3 dB under naive d = amax) and bit-exact PQ2_0 == PTQ1_0 reconstruction.
+        const NB: usize = 32;
+        const N: usize = NB * QK_PQ2_0;
+        let mut xs = vec![0f32; N];
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        for x in &mut xs {
+            // Irwin-Hall(12) ~ N(0, 1)
+            let mut s = -6.0f32;
+            for _ in 0..12 {
+                s += next_u();
+            }
+            *x = s * 0.25;
+        }
+
+        let mut pq2 = vec![
+            BlockPQ2_0 {
+                d: f16::from_bits(0),
+                qs: [0; 32]
+            };
+            NB
+        ];
+        let mut ptq1 = vec![
+            BlockPTQ1_0 {
+                qs: [0; 24],
+                qh: [0; 2],
+                d: f16::from_bits(0),
+            };
+            NB
+        ];
+        BlockPQ2_0::from_float(&xs, &mut pq2);
+        BlockPTQ1_0::from_float(&xs, &mut ptq1);
+
+        let mut y_pq2 = vec![0f32; N];
+        let mut y_ptq1 = vec![0f32; N];
+        BlockPQ2_0::to_float(&pq2, &mut y_pq2);
+        BlockPTQ1_0::to_float(&ptq1, &mut y_ptq1);
+        assert_eq!(
+            y_pq2, y_ptq1,
+            "PQ2_0 and PTQ1_0 must reconstruct bit-identically"
+        );
+
+        let sig: f64 = xs.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let err: f64 = xs
+            .iter()
+            .zip(&y_pq2)
+            .map(|(&a, &b)| {
+                let d = f64::from(a - b);
+                d * d
+            })
+            .sum();
+        let sqnr_db = 10.0 * (sig / err).log10();
+        assert!(
+            sqnr_db > 5.8,
+            "expected MSE-optimal ternary SQNR > 5.8 dB on Gaussian weights, got {sqnr_db:.2} dB"
+        );
+
+        // 2. Bitcos lossless compatibility (no code 3 emitted).
+        let bitcos = BitcosMatrix::encode_from_pq2_0(&pq2, NB, QK_PQ2_0)
+            .expect("PQ2_0 encoder must emit strictly ternary codes {0,1,2} for Bitcos");
+        assert_eq!(bitcos.rows(), NB);
+
+        // 3. Exact reconstruction on pure ternary inputs (both dense and single-spike sparse).
+        let mut pure = vec![0f32; QK_PQ2_0 * 2];
+        for j in 0..QK_PQ2_0 {
+            pure[j] = match j % 3 {
+                0 => -0.5,
+                1 => 0.0,
+                _ => 0.5,
+            };
+        }
+        pure[QK_PQ2_0 + 7] = 1.25; // single spike block
+        let mut p_pq2 = vec![
+            BlockPQ2_0 {
+                d: f16::from_bits(0),
+                qs: [0; 32]
+            };
+            2
+        ];
+        BlockPQ2_0::from_float(&pure, &mut p_pq2);
+        let mut p_out = vec![0f32; QK_PQ2_0 * 2];
+        BlockPQ2_0::to_float(&p_pq2, &mut p_out);
+        for (a, b) in pure.iter().zip(&p_out) {
+            assert!((a - b).abs() < 1e-3, "pure ternary mismatch: {a} vs {b}");
+        }
     }
 }
