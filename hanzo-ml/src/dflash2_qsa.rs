@@ -56,10 +56,12 @@ pub fn try_dflash2_block_conv(
     group_size: usize,
     half_idx: usize,
 ) -> Result<Option<Tensor>> {
-    if !zen6_dsl_enabled() {
-    if crate::autograd_live::blocked(&[x, dynamic_k, base_kernel]) {
+    if crate::autograd_live::blocked(&[x, dynamic_k, base_kernel])
+        || residual.is_some_and(|r| crate::autograd_live::blocked(&[r]))
+    {
         return Ok(None);
     }
+    if !zen6_dsl_enabled() {
         return Ok(None);
     }
     let dtype = x.dtype();
