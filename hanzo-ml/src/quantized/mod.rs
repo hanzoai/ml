@@ -16,6 +16,8 @@ mod dummy_metal;
 pub mod expert_stream;
 pub mod ggml_file;
 pub mod gguf_file;
+mod resident;
+pub use resident::{resident_count, Sidecar};
 pub mod imatrix_file;
 mod iq_grids;
 pub mod iq_quants;
@@ -95,7 +97,7 @@ struct ResidentBanks {
 }
 
 pub struct QTensor {
-    storage: QStorage,
+    storage: std::sync::Arc<QStorage>,
     shape: Shape,
     // Every field of ResidentBanks is gated on vulkan/wgpu, so without them it is an
     // empty struct and this field is never read. The allowance is scoped to exactly
@@ -963,11 +965,41 @@ impl QTensor {
     // resident-bank slots start empty exactly once, alongside the bytes they are derived from.
     fn make(storage: QStorage, shape: Shape) -> Self {
         Self {
+            storage: std::sync::Arc::new(storage),
+            shape,
+            banks: ResidentBanks::default(),
+            repacked_qs: repack::PackedCache::new(),
+        }
+    }
+
+    /// A second `QTensor` over the SAME device bytes: no copy, no second allocation. Derived
+    /// per-tensor caches (resident banks, repacked blocks) start empty on the new handle.
+    pub fn share(&self) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            shape: self.shape.clone(),
+            banks: ResidentBanks::default(),
+            repacked_qs: repack::PackedCache::new(),
+        }
+    }
+
+    /// A `QTensor` over storage another handle already owns.
+    pub(super) fn from_shared(storage: std::sync::Arc<QStorage>, shape: Shape) -> Self {
+        Self {
             storage,
             shape,
             banks: ResidentBanks::default(),
             repacked_qs: repack::PackedCache::new(),
         }
+    }
+
+    pub(super) fn storage_arc(&self) -> &std::sync::Arc<QStorage> {
+        &self.storage
+    }
+
+    /// True when `self` and `other` read the same underlying storage.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.storage, &other.storage)
     }
 
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
@@ -1117,7 +1149,7 @@ impl QTensor {
     pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
         // In the CUDA case, we have a specialized kernel as this can be useful for volta
         // architectures. https://github.com/hanzoai/ml/issues/2136
-        match &self.storage {
+        match &*self.storage {
             QStorage::Cuda(s) => {
                 let s = s.dequantize_f16(self.shape.elem_count())?;
                 let none = crate::op::BackpropOp::none();
@@ -1147,7 +1179,7 @@ impl QTensor {
             .to_dtype(DType::U32)?
             .flatten_all()?
             .contiguous()?;
-        let storage = match &self.storage {
+        let storage = match &*self.storage {
             QStorage::Cpu(storage) => {
                 let ids = ids.to_vec1::<u32>()?;
                 Storage::Cpu(storage.embedding(&ids, rows, hidden)?)
@@ -1204,7 +1236,7 @@ impl QTensor {
         if dst.len() != m * n {
             crate::bail!("matmul_into: dst of {} values for {m} x {n}", dst.len());
         }
-        let storage = match &self.storage {
+        let storage = match &*self.storage {
             QStorage::Cpu(s) => s,
             _ => crate::bail!("matmul_into: a CPU weight"),
         };
@@ -1246,7 +1278,7 @@ impl QTensor {
         // The fused CUDA path reads ids as a flat row-major [batch*topk] buffer (rank-agnostic since
         // 0.11.17); force dense strides so a non-contiguous router output can't misindex the kernel.
         let ids = &ids.contiguous()?;
-        match &self.storage {
+        match &*self.storage {
             // Only dtypes with a fused CUDA indexed-MoE kernel take the fast path; others (e.g. MXFP4,
             // i-quant/ternary) fall through to the generic per-expert path below, which dequantizes via
             // QMatMul. The supported set is derived from the ONE kernel-name table (cuda.rs), so this gate
@@ -1719,7 +1751,7 @@ impl QTensor {
     }
 
     pub fn device_ptr(&self) -> Result<*const u8> {
-        match &self.storage {
+        match &*self.storage {
             QStorage::Cuda(storage) => storage.device_ptr(),
             #[cfg(feature = "rocm")]
             QStorage::Rocm(..) => crate::bail!("not implemented"),
@@ -2124,7 +2156,7 @@ pub fn try_moe_shared_q4k(
             return Ok(None);
         }
         let banks = |projection: &QMatMul| match projection {
-            QMatMul::QTensor(q) => match &q.storage {
+            QMatMul::QTensor(q) => match &*q.storage {
                 QStorage::Rocm(w) if q.dtype() == GgmlDType::Q4K => {
                     Some((w.resident(), q.shape().dims3()))
                 }
@@ -2261,7 +2293,7 @@ pub fn moe_gate_up(
     #[cfg(feature = "rocm")]
     {
         if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
-            if let (QStorage::Rocm(gs), QStorage::Rocm(us)) = (&gq.storage, &uq.storage) {
+            if let (QStorage::Rocm(gs), QStorage::Rocm(us)) = (&*gq.storage, &*uq.storage) {
                 let dev = gs.device();
                 let dt = gq.storage.dtype();
                 if dt == uq.storage.dtype() {
@@ -2342,7 +2374,7 @@ pub fn moe_gate_up(
     #[cfg(feature = "vulkan")]
     if std::env::var_os("VK_MOE_GU_FUSE_OFF").is_none() {
         if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
-            if let (QStorage::Vulkan(g), QStorage::Vulkan(..)) = (&gq.storage, &uq.storage) {
+            if let (QStorage::Vulkan(g), QStorage::Vulkan(..)) = (&*gq.storage, &*uq.storage) {
                 let dev = g.device();
                 let dt = gq.storage.dtype();
                 if dt == uq.storage.dtype() && dev.has_int_dot8() {
@@ -2498,7 +2530,7 @@ impl QMatMul {
                     | GgmlDType::Q2_0
             );
             if native_vk {
-                if let QStorage::Vulkan(resident) = &qtensor.storage {
+                if let QStorage::Vulkan(resident) = &*qtensor.storage {
                     if let Ok((n, k)) = qtensor.shape().dims2() {
                         if k % dt.block_size() == 0 {
                             // The kernels read the resident blocks, already in their layout; no
@@ -2554,7 +2586,7 @@ impl QMatMul {
             // qmmq_core<WTYPE>. Both cover the SAME wired spread; adding a type is one enum row + the
             // in-kernel decode, no per-quant kernel. Unwired types dequantize-to-f16 in forward().
             if let Some(qt) = crate::RocmQuantType::from_ggml(dt) {
-                if let QStorage::Rocm(resident) = &qtensor.storage {
+                if let QStorage::Rocm(resident) = &*qtensor.storage {
                     if let Ok((n, k)) = qtensor.shape().dims2() {
                         let blk_ok = k % qt.block_elems() == 0;
                         if blk_ok {
@@ -2886,7 +2918,7 @@ impl QTensor {
                 if tk != k {
                     return Ok(None);
                 }
-                let QStorage::Cpu(s) = &t.storage else {
+                let QStorage::Cpu(s) = &*t.storage else {
                     return Ok(None);
                 };
                 ns.push(n);
@@ -3018,7 +3050,7 @@ impl QTensor {
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn storage_ref(&self) -> &dyn QuantizedType {
-        match &self.storage {
+        match &*self.storage {
             QStorage::Cpu(s) => s.as_ref(),
             _ => unreachable!("cpu-only path"),
         }
@@ -3048,7 +3080,7 @@ impl QTensor {
             if xk != k || ids_b != batch || (x_t != 1 && x_t != topk) {
                 return Ok(None);
             }
-            let QStorage::Cpu(storage) = &self.storage else {
+            let QStorage::Cpu(storage) = &*self.storage else {
                 return Ok(None);
             };
             let ids_v: Vec<u32> = ids
@@ -3172,7 +3204,7 @@ impl crate::CustomOp1 for QTensor {
         dst_shape.push(n);
         let dst_shape = Shape::from(dst_shape);
         #[allow(clippy::infallible_destructuring_match)]
-        let self_storage = match &self.storage {
+        let self_storage = match &*self.storage {
             QStorage::Cpu(storage) => storage,
             #[cfg(feature = "rocm")]
             QStorage::Rocm(..) => crate::bail!("Invalid storage"),
@@ -3249,7 +3281,7 @@ impl crate::CustomOp1 for QTensor {
         storage: &crate::MetalStorage,
         layout: &crate::Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        let self_storage = match &self.storage {
+        let self_storage = match &*self.storage {
             QStorage::Metal(metal) => metal,
             _ => unreachable!("Cannot call metal matmul on non metal QTensor"),
         };
@@ -3261,7 +3293,7 @@ impl crate::CustomOp1 for QTensor {
         storage: &crate::CudaStorage,
         layout: &crate::Layout,
     ) -> Result<(crate::CudaStorage, Shape)> {
-        let self_storage = match &self.storage {
+        let self_storage = match &*self.storage {
             QStorage::Cuda(cuda) => cuda,
             _ => unreachable!("Cannot call cuda matmul on non cuda QTensor"),
         };

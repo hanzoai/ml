@@ -132,6 +132,58 @@ impl TensorInfo {
     /// A region whose absolute address is not aligned for the dtype's block type (only possible
     /// with a pathological `general.alignment`) falls back to an owned, naturally-aligned copy on
     /// the CPU -- correctness over the no-copy fast path; the loader never reads misaligned memory.
+    /// Byte range of this tensor inside the mapping, bounds-checked in u64 before narrowing.
+    fn mmap_range(&self, mmap_len: usize, tensor_data_offset: u64) -> Result<(usize, usize)> {
+        let tensor_elems = self.shape.elem_count();
+        let block_size = self.ggml_dtype.block_size();
+        if !tensor_elems.is_multiple_of(block_size) {
+            crate::bail!(
+            "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+        )
+        }
+        let size_in_bytes = tensor_elems / block_size * self.ggml_dtype.type_size();
+        let start = tensor_data_offset
+            .checked_add(self.offset)
+            .context("gguf mmap: tensor offset overflows u64")?;
+        let end = start
+            .checked_add(size_in_bytes as u64)
+            .context("gguf mmap: tensor extent overflows u64")?;
+        if end > mmap_len as u64 {
+            crate::bail!(
+                "gguf mmap: tensor data [{start}, {end}) is out of bounds of the {mmap_len}-byte mapping"
+            )
+        }
+        Ok((start as usize, end as usize))
+    }
+
+    /// blake3 of this tensor's bytes inside the mapping.
+    pub fn digest(&self, mmap: &Arc<memmap2::Mmap>, tensor_data_offset: u64) -> Result<[u8; 32]> {
+        let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
+        Ok(*blake3::hash(&mmap[start..end]).as_bytes())
+    }
+
+    /// Like [`Self::read_mmap`], but a tensor whose bytes, dtype, shape and device match one
+    /// already loaded returns a handle onto that tensor's storage instead of a second copy.
+    /// Two GGUFs that differ in a few tensors therefore hold the shared ones once.
+    /// `digest` is the tensor's [`Self::digest`] when already known (see `Sidecar`); `None`
+    /// hashes the mapped bytes.
+    pub fn read_mmap_shared(
+        &self,
+        mmap: &Arc<memmap2::Mmap>,
+        tensor_data_offset: u64,
+        device: &Device,
+        digest: Option<[u8; 32]>,
+    ) -> Result<QTensor> {
+        let digest = match digest {
+            Some(d) => d,
+            None => self.digest(mmap, tensor_data_offset)?,
+        };
+        let key = super::resident::Key::new(digest, self.ggml_dtype, self.shape.dims(), device);
+        super::resident::get_or_load(key, self.shape.clone(), || {
+            self.read_mmap(mmap, tensor_data_offset, device)
+        })
+    }
+
     pub fn read_mmap(
         &self,
         mmap: &Arc<memmap2::Mmap>,
