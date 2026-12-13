@@ -70,6 +70,13 @@ impl AsRef<Tensor> for Tensor {
 pub struct Tensor(Arc<Tensor_>);
 
 /// A non-owning handle on a [`Tensor`]: it does not keep the tensor alive.
+///
+/// Tracks the [`Tensor_`] wrapper (`Weak<Tensor_>`), while the underlying buffer is separately
+/// reference-counted (`Arc<RwLock<Storage>>`). Views such as `reshape` or `t` share storage
+/// ([`Tensor::shares_storage`]) without keeping the original [`Tensor`] handle alive. Because
+/// `Tensor` permits interior mutability without automatic copy-on-write, shared resident tensors
+/// must be treated as immutable; callers needing mutable weights should copy via [`Tensor::copy`]
+/// or [`crate::Var::from_tensor`].
 #[derive(Clone)]
 pub struct WeakTensor(std::sync::Weak<Tensor_>);
 
