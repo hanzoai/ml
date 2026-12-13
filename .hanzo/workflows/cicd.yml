@@ -30,5 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           . .hanzo/scripts/cargo-env.sh
+          # gemm-f16 emits fullfp16 inline asm; the runner's baseline aarch64 target lacks it.
+          export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+fp16"
           cargo test -p hanzo-ml --lib autograd_live
           cargo test -p hanzo-ml --test custom_op_tests
