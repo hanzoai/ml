@@ -85,6 +85,7 @@ pub mod npy;
 pub mod op;
 pub mod pickle;
 pub mod quantized;
+pub mod resident;
 #[cfg(feature = "rocm")]
 pub mod rocm_backend;
 pub mod safetensors;
@@ -130,7 +131,7 @@ pub use shape::{Shape, D};
 pub use storage::{Storage, StorageMutRef, StorageRef};
 pub use streaming::{StreamTensor, StreamingBinOp, StreamingModule};
 pub use strided_index::{StridedBlocks, StridedIndex};
-pub use tensor::{Tensor, TensorId};
+pub use tensor::{Tensor, TensorId, WeakTensor};
 pub use variable::Var;
 
 #[cfg(feature = "cuda")]
