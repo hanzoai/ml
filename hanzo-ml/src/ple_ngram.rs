@@ -663,7 +663,7 @@ impl ModeBankRegistry {
     /// optional authorized private namespaces to the exact ordered list of banks to compose.
     pub fn route(&self, profile: &str, authorized_private_ns: &[&str]) -> Vec<String> {
         let desired: Vec<&str> = match profile {
-            "zen7" => vec!["identity", "general", "hanzo"],
+            "zen7" | "zen7-mini" => vec!["identity", "general", "hanzo"],
             "zen7-coder" => vec!["identity", "hanzo", "coder", "kernel"],
             "zen7-cyber" => vec!["identity", "hanzo", "coder", "cyber"],
             "zen7-science" => vec!["identity", "general", "science", "kernel"],
