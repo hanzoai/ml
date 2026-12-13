@@ -157,9 +157,36 @@ impl<S: Strong> Registry<S> {
         })
     }
 
-    /// Entries in the map, live or not (dead ones are pruned on the next insert).
+    /// Entries in the map, live or not (dead ones are pruned on the next insert or via [`Self::prune`]).
     pub fn entries(&self) -> usize {
         self.map.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Explicitly remove expired weak entries and return the number of remaining entries.
+    pub fn prune(&self) -> usize {
+        self.map
+            .lock()
+            .map(|mut m| {
+                m.retain(|_, w| S::is_alive(w));
+                m.len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// GPU-only sharing guard: bypasses the registry when `device.is_cpu()` so transient CPU
+    /// staging allocations never enter or pollute the resident cache.
+    pub fn share_non_cpu(
+        &self,
+        device: &crate::Device,
+        fast: Option<Identity>,
+        meta: Meta,
+        slow: impl FnOnce() -> Result<Option<Identity>>,
+        load: impl FnOnce() -> Result<S>,
+    ) -> Result<S> {
+        if device.is_cpu() {
+            return load();
+        }
+        self.share(fast, meta, slow, load)
     }
 
     fn find(&self, id: &Identity, meta: &Meta) -> Result<Option<S>> {
@@ -256,4 +283,210 @@ pub fn path_id(path: &std::path::Path) -> Option<FileId> {
 /// The content identity of `bytes`.
 pub fn content(bytes: &[u8]) -> Identity {
     Identity::Content(*blake3::hash(bytes).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DType, Device};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    fn fid(ino: u64) -> FileId {
+        FileId {
+            dev: 1,
+            ino,
+            size: 1024,
+            mtime_ns: 42,
+        }
+    }
+
+    #[test]
+    fn cpu_staging_is_never_retained() -> Result<()> {
+        let reg: Registry<Tensor> = Registry::default();
+        let cpu = Device::Cpu;
+        let loads = AtomicUsize::new(0);
+        let fast = Some(Identity::Named {
+            file: fid(1),
+            name: "w".into(),
+        });
+        let meta = Meta::new(DType::F32, &[2, 2], &cpu);
+
+        let t1 = reg.share_non_cpu(
+            &cpu,
+            fast.clone(),
+            meta.clone(),
+            || Ok(Some(content(b"staging"))),
+            || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Tensor::ones((2, 2), DType::F32, &cpu)
+            },
+        )?;
+        let t2 = reg.share_non_cpu(
+            &cpu,
+            fast,
+            meta,
+            || Ok(Some(content(b"staging"))),
+            || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Tensor::ones((2, 2), DType::F32, &cpu)
+            },
+        )?;
+
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert!(!t1.shares_storage(&t2));
+        assert_eq!(reg.len(), 0);
+        assert_eq!(reg.entries(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn single_flight_leader_error_wakes_waiters_and_recovers() -> Result<()> {
+        let reg = Arc::new(Registry::<Tensor>::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let key_id = Identity::Named {
+            file: fid(77),
+            name: "w".into(),
+        };
+        let meta = Meta::new(DType::F32, &[2], &Device::Cpu);
+
+        let spawn_worker = |reg: Arc<Registry<Tensor>>,
+                            attempts: Arc<AtomicUsize>,
+                            barrier: Arc<Barrier>,
+                            key_id: Identity,
+                            meta: Meta| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                reg.share(
+                    Some(key_id),
+                    meta,
+                    || Ok(None),
+                    || {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        if n == 0 {
+                            Err(crate::Error::Msg("transient load error".into()))
+                        } else {
+                            Tensor::new(&[9f32, 10.], &Device::Cpu)
+                        }
+                    },
+                )
+            })
+        };
+
+        let h1 = spawn_worker(
+            Arc::clone(&reg),
+            Arc::clone(&attempts),
+            Arc::clone(&barrier),
+            key_id.clone(),
+            meta.clone(),
+        );
+        let h2 = spawn_worker(
+            Arc::clone(&reg),
+            Arc::clone(&attempts),
+            barrier,
+            key_id,
+            meta,
+        );
+
+        let r1 = h1.join().expect("worker 1 panicked");
+        let r2 = h2.join().expect("worker 2 panicked");
+        assert!(r1.is_ok() ^ r2.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        drop((r1, r2));
+        assert_eq!(reg.prune(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_prune_and_weak_storage_release() -> Result<()> {
+        let reg: Registry<Tensor> = Registry::default();
+        let cpu = Device::Cpu;
+        let t1 = reg.share(
+            Some(Identity::Named {
+                file: fid(10),
+                name: "w".into(),
+            }),
+            Meta::new(DType::F32, &[4], &cpu),
+            || Ok(Some(content(b"payload"))),
+            || Tensor::new(&[1f32, 2., 3., 4.], &cpu),
+        )?;
+        let t2 = reg.share(
+            Some(Identity::Named {
+                file: fid(10),
+                name: "w".into(),
+            }),
+            Meta::new(DType::F32, &[4], &cpu),
+            || Ok(None),
+            || Err(crate::Error::Msg("must not reload".into())),
+        )?;
+        assert!(t1.shares_storage(&t2));
+        let weak = t1.downgrade();
+        assert!(weak.is_alive());
+        assert_eq!(reg.len(), 2);
+        assert_eq!(reg.entries(), 2);
+
+        // A reshaped view shares underlying storage, while a full copy gets distinct storage.
+        let view = t1.reshape((2, 2))?;
+        assert!(t1.shares_storage(&view));
+        let copy = t1.copy()?;
+        assert!(!t1.shares_storage(&copy));
+        drop((t1, t2));
+        // View is a distinct Tensor_ holding the same Arc<RwLock<Storage>>; WeakTensor tracks the
+        // registered Tensor_ handle so the registry entry expires once direct owners drop.
+        assert!(!weak.is_alive());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(reg.len(), 0);
+        assert_eq!(reg.prune(), 0);
+        assert_eq!(reg.entries(), 0);
+        drop((view, copy));
+        Ok(())
+    }
+
+    #[test]
+    fn meta_distinguishes_shape_dtype_and_device() -> Result<()> {
+        let reg: Registry<Tensor> = Registry::default();
+        let cpu = Device::Cpu;
+        let id = content(b"same-bytes");
+
+        let mk_meta = |dtype: DType, dims: &[usize], dev_label: &str| Meta {
+            dtype: format!("{dtype:?}"),
+            dims: dims.to_vec(),
+            device: dev_label.to_string(),
+        };
+
+        let a = reg.share(
+            None,
+            mk_meta(DType::F32, &[2, 2], "Cuda(0)"),
+            || Ok(Some(id.clone())),
+            || Tensor::ones((2, 2), DType::F32, &cpu),
+        )?;
+        let diff_shape = reg.share(
+            None,
+            mk_meta(DType::F32, &[4], "Cuda(0)"),
+            || Ok(Some(id.clone())),
+            || Tensor::ones(4, DType::F32, &cpu),
+        )?;
+        let diff_dtype = reg.share(
+            None,
+            mk_meta(DType::F16, &[2, 2], "Cuda(0)"),
+            || Ok(Some(id.clone())),
+            || Tensor::ones((2, 2), DType::F16, &cpu),
+        )?;
+        let diff_dev = reg.share(
+            None,
+            mk_meta(DType::F32, &[2, 2], "Cuda(1)"),
+            || Ok(Some(id)),
+            || Tensor::ones((2, 2), DType::F32, &cpu),
+        )?;
+
+        assert!(!a.shares_storage(&diff_shape));
+        assert!(!a.shares_storage(&diff_dtype));
+        assert!(!a.shares_storage(&diff_dev));
+        assert_eq!(reg.len(), 4);
+        drop((a, diff_shape, diff_dtype, diff_dev));
+        assert_eq!(reg.prune(), 0);
+        Ok(())
+    }
 }

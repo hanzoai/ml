@@ -88,6 +88,11 @@ impl Tensor {
     pub fn downgrade(&self) -> WeakTensor {
         WeakTensor(Arc::downgrade(&self.0))
     }
+
+    /// Returns `true` if `self` and `other` share the exact same underlying storage allocation.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.storage, &other.storage)
+    }
 }
 
 impl std::ops::Deref for Tensor {
