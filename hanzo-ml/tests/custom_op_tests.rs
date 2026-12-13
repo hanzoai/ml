@@ -1,7 +1,7 @@
 use hanzo_ml::backend::BackendStorage;
 use hanzo_ml::cpu_backend;
 use hanzo_ml::test_utils::to_vec1_round;
-use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Error, Layout, Result, Shape, Tensor};
+use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Error, Layout, Result, Shape, Tensor, Var};
 
 fn fwd<T: num_traits::Float>(v: T, alpha: f64) -> T {
     if v.is_sign_positive() {
@@ -206,5 +206,35 @@ fn inplace_op_shared_storage_errors_instead_of_deadlocking() -> Result<()> {
     let b = Tensor::from_vec(vec![10f32, 20.], 2, cpu)?;
     a.inplace_op2(&b, &InplaceAdd)?;
     assert_eq!(a.to_vec1::<f32>()?, [11., 22.]);
+    Ok(())
+}
+
+struct Triple;
+impl CustomOp1 for Triple {
+    fn name(&self) -> &'static str {
+        "triple"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        hanzo_ml::bail!("forward is computed outside the op")
+    }
+    fn bwd(&self, _arg: &Tensor, _res: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
+        Ok(Some((grad * 3.0)?))
+    }
+}
+
+#[test]
+fn with_bwd_routes_the_supplied_gradient() -> Result<()> {
+    let dev = Device::Cpu;
+    let x = Var::new(&[1f32, 2., 3.], &dev)?;
+    let y = (x.as_tensor() * 2.0)?.detach();
+    let node = x
+        .as_tensor()
+        .with_bwd(&y, std::sync::Arc::new(Box::new(Triple)))?;
+    assert_eq!(node.to_vec1::<f32>()?, vec![2., 4., 6.]);
+    let grads = node.sum_all()?.backward()?;
+    assert_eq!(
+        grads.get(x.as_tensor()).unwrap().to_vec1::<f32>()?,
+        vec![3., 3., 3.]
+    );
     Ok(())
 }

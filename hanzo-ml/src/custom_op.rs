@@ -293,6 +293,20 @@ pub trait CustomOp3 {
 }
 
 impl Tensor {
+    /// `out`'s values as a graph node whose parent is `self` and whose backward is `c.bwd`.
+    ///
+    /// For a forward computed outside autograd (a quantized or fused kernel, run on detached
+    /// inputs): `c.bwd(self, node, grad)` supplies `self`'s gradient, so the kernel needs no
+    /// device-specific `CustomOp1` forward. `out` is copied once.
+    pub fn with_bwd(&self, out: &Tensor, c: Arc<Box<dyn CustomOp1 + Send + Sync>>) -> Result<Self> {
+        let out = out.contiguous()?;
+        let storage = out.storage().try_clone(out.layout())?;
+        let op = BackpropOp::new1(self, |s| Op::CustomOp1(s, c.clone()));
+        Ok(from_storage(storage, out.shape().clone(), op, false))
+    }
+}
+
+impl Tensor {
     /// Applies a unary custom op without backward support
     pub fn apply_op1_no_bwd<C: CustomOp1>(&self, c: &C) -> Result<Self> {
         let (storage, shape) = self.storage().apply_op1(self.layout(), c)?;
