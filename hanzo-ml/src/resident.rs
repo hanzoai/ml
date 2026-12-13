@@ -169,6 +169,22 @@ impl<S: Strong> Registry<S> {
             .and_then(S::upgrade))
     }
 
+    /// [`Self::share`] for weights that live on an accelerator. A CPU load bypasses the
+    /// registry: the CPU tensors are transient staging that must never enter or outlive a load.
+    pub fn share_gpu(
+        &self,
+        device: &crate::Device,
+        fast: Option<Identity>,
+        meta: Meta,
+        slow: impl FnOnce() -> Result<Option<Identity>>,
+        load: impl FnOnce() -> Result<S>,
+    ) -> Result<S> {
+        if device.is_cpu() {
+            return load();
+        }
+        self.share(fast, meta, slow, load)
+    }
+
     /// The weight named by `fast`, else by `slow()`, else `load()`ed and registered under both.
     /// `slow` runs only after `fast` misses; it returns `None` when there is no content
     /// identity to try (e.g. the weight is on the CPU, where hashing would fault the file in).
