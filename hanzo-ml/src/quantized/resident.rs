@@ -253,6 +253,96 @@ mod tests {
     }
 
     #[test]
+    fn cpu_staging_is_never_retained() -> Result<()> {
+        use crate::resident::{Identity, Meta, Registry};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        let mut loads = 0;
+        let mut one = || {
+            reg.share_gpu(
+                &dev,
+                Some(Identity::Named {
+                    file: fid(1),
+                    name: "w".into(),
+                }),
+                Meta::new(crate::DType::F32, &[2], &dev),
+                || Ok(None),
+                || {
+                    loads += 1;
+                    Tensor::new(&[1f32, 2.], &dev)
+                },
+            )
+        };
+        let (a, b) = (one()?, one()?);
+        drop(one);
+        assert_eq!(loads, 2, "CPU loads bypass the registry");
+        assert!(!a.shares_storage(&b));
+        assert_eq!((reg.len(), reg.entries()), (0, 0));
+        Ok(())
+    }
+
+    /// Weights match only on identity, shape, dtype and device.
+    #[test]
+    fn key_respects_content_shape_and_dtype() -> Result<()> {
+        use crate::resident::{content, Meta, Registry};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        let get = |bytes: &[u8], dtype: crate::DType, dims: &[usize]| {
+            reg.share(
+                None,
+                Meta::new(dtype, dims, &dev),
+                || Ok(Some(content(bytes))),
+                || Tensor::zeros(dims, dtype, &dev),
+            )
+        };
+        let a = get(b"x", crate::DType::F32, &[4])?;
+        assert!(a.shares_storage(&get(b"x", crate::DType::F32, &[4])?));
+        assert!(!a.shares_storage(&get(b"y", crate::DType::F32, &[4])?));
+        assert!(!a.shares_storage(&get(b"x", crate::DType::F32, &[2, 2])?));
+        assert!(!a.shares_storage(&get(b"x", crate::DType::F16, &[4])?));
+        Ok(())
+    }
+
+    /// A loader that fails wakes its waiters; one of them loads instead.
+    #[test]
+    fn failed_leader_does_not_strand_waiters() -> Result<()> {
+        use crate::resident::{Identity, Meta, Registry};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        let attempts = AtomicUsize::new(0);
+        let results: Vec<Result<Tensor>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..2)
+                .map(|_| {
+                    sc.spawn(|| {
+                        reg.share(
+                            Some(Identity::Named {
+                                file: fid(7),
+                                name: "w".into(),
+                            }),
+                            Meta::new(crate::DType::F32, &[1], &dev),
+                            || Ok(None),
+                            || {
+                                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                                if n == 0 {
+                                    Err(crate::Error::Msg("first load fails".into()))
+                                } else {
+                                    Tensor::new(&[1f32], &dev)
+                                }
+                            },
+                        )
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_loads_of_one_weight_load_once() -> Result<()> {
         use crate::resident::{Identity, Meta, Registry};
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -85,6 +85,11 @@ impl WeakTensor {
 }
 
 impl Tensor {
+    /// True when both tensors read the same underlying storage.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.storage, &other.0.storage)
+    }
+
     pub fn downgrade(&self) -> WeakTensor {
         WeakTensor(Arc::downgrade(&self.0))
     }
