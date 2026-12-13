@@ -52,6 +52,9 @@ pub fn try_hadamard_fwht(
     block_size: usize,
     inverse: bool,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x]) {
+        return Ok(None);
+    }
     if dsl::select_impl(
         dsl::QkBackend::from_device(x.device()),
         dsl::QkOp::Fwht { block_size },

@@ -45,6 +45,9 @@ pub fn try_conv1d_step(
     weight: &Tensor,
     conv_state: &mut Tensor,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x, weight, conv_state]) {
+        return Ok(None);
+    }
     if dsl::select_impl(
         dsl::QkBackend::from_device(x.device()),
         dsl::QkOp::Gdn {
@@ -226,6 +229,9 @@ pub fn try_conv1d_stateful(
     state_in: &Tensor,
     has_state: bool,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::autograd_live::blocked(&[x_t, weight, state_in]) {
+        return Ok(None);
+    }
     let (batch, conv_dim, seq_len) = x_t.dims3()?;
     if dsl::select_impl(
         dsl::QkBackend::from_device(x_t.device()),
@@ -442,6 +448,9 @@ pub fn try_gating(
     a_log: &Tensor,
     dt_bias: &Tensor,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::autograd_live::blocked(&[b, a, a_log, dt_bias]) {
+        return Ok(None);
+    }
     if b.shape() != a.shape() || b.rank() == 0 {
         return Ok(None);
     }
@@ -652,6 +661,9 @@ pub fn try_recurrence(
     state: &mut Tensor,
     apply_q_scale: bool,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[q, k, v, g, beta, state]) {
+        return Ok(None);
+    }
     let (b, seq, nh, kd) = q.dims4()?;
     let vd = v.dim(3)?;
     if dsl::select_impl(
