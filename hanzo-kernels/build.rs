@@ -78,13 +78,139 @@ fn main() {
         builder = builder.arg("-Xcompiler").arg("-fPIC");
     }
 
+    let compute_cap = builder.get_compute_cap().unwrap_or(80);
     let builder = builder.kernel_paths(static_kernels);
     println!("cargo::warning={builder:?}");
     builder.build_lib(out_dir.join("libmoe.a"));
+
+    // Build native Blackwell SM120a/SM121a packed PQ2_0 / PTQ1_0 -> FP4 Tensor Core MMA unit.
+    // On Blackwell (cc >= 120, CUDA >= 12.8), emits hardware `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`
+    // SASS directly over packed 2.125/1.75 bpw weights; on older GPUs compiles a lightweight stub.
+    build_blackwell_ternary_fp4(&out_dir, compute_cap, is_target_msvc);
+
     println!("cargo:rustc-link-search={}", out_dir.display());
     println!("cargo:rustc-link-lib=moe");
+    println!("cargo:rustc-link-lib=static=blackwell_ternary_fp4");
     println!("cargo:rustc-link-lib=dylib=cudart");
     if !is_target_msvc {
         println!("cargo:rustc-link-lib=stdc++");
+    }
+}
+
+fn find_nvcc() -> PathBuf {
+    for var in [
+        "CUDA_HOME",
+        "CUDA_PATH",
+        "CUDA_ROOT",
+        "CUDA_TOOLKIT_ROOT_DIR",
+    ] {
+        if let Ok(root) = env::var(var) {
+            let p = PathBuf::from(root).join("bin").join("nvcc");
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from("nvcc")
+}
+
+fn nvcc_supports_blackwell_fp4(nvcc: &PathBuf) -> bool {
+    let Ok(out) = std::process::Command::new(nvcc).arg("--version").output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Look for "release XX.Y"
+    for line in text.lines() {
+        if let Some(idx) = line.find("release ") {
+            let rest = &line[idx + "release ".len()..];
+            let ver = rest.split([',', ' ']).next().unwrap_or("");
+            let mut parts = ver.split('.');
+            if let (Some(maj), Some(min)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+            ) {
+                return maj > 12 || (maj == 12 && min >= 8);
+            }
+        }
+    }
+    false
+}
+
+fn build_blackwell_ternary_fp4(out_dir: &PathBuf, compute_cap: usize, is_target_msvc: bool) {
+    let src = PathBuf::from("src/blackwell/ternary_fp4_mma.cu");
+    let obj = out_dir.join(if is_target_msvc {
+        "blackwell_ternary_fp4.obj"
+    } else {
+        "blackwell_ternary_fp4.o"
+    });
+    let lib = out_dir.join(if is_target_msvc {
+        "blackwell_ternary_fp4.lib"
+    } else {
+        "libblackwell_ternary_fp4.a"
+    });
+    let nvcc = find_nvcc();
+    let enable_fp4 = compute_cap >= 120 && nvcc_supports_blackwell_fp4(&nvcc);
+
+    let mut cmd = std::process::Command::new(&nvcc);
+    cmd.arg("-c")
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .arg("-std=c++17")
+        .arg("-O3")
+        .arg("--expt-relaxed-constexpr");
+    if !is_target_msvc {
+        cmd.arg("-Xcompiler").arg("-fPIC");
+    }
+    if enable_fp4 {
+        cmd.arg("-DHANZO_HAS_BLACKWELL_FP4_MMA");
+        match compute_cap {
+            121 => {
+                cmd.arg("-gencode=arch=compute_121a,code=sm_121a");
+            }
+            120 => {
+                cmd.arg("-gencode=arch=compute_120a,code=sm_120a");
+            }
+            _ => {
+                cmd.arg("-gencode=arch=compute_120a,code=sm_120a")
+                    .arg("-gencode=arch=compute_120a,code=compute_120a");
+            }
+        }
+    }
+    let status = cmd.status().unwrap_or_else(|e| {
+        panic!(
+            "Failed to run nvcc ({}) for {}: {e}",
+            nvcc.display(),
+            src.display()
+        )
+    });
+    assert!(
+        status.success(),
+        "nvcc failed compiling {} (compute_cap={compute_cap}, enable_fp4={enable_fp4})",
+        src.display()
+    );
+
+    if is_target_msvc {
+        let status = std::process::Command::new("lib.exe")
+            .arg(format!("/OUT:{}", lib.display()))
+            .arg(&obj)
+            .status()
+            .expect("Failed to run lib.exe");
+        assert!(
+            status.success(),
+            "lib.exe failed archiving {}",
+            lib.display()
+        );
+    } else {
+        let status = std::process::Command::new("ar")
+            .arg("crs")
+            .arg(&lib)
+            .arg(&obj)
+            .status()
+            .expect("Failed to run ar");
+        assert!(status.success(), "ar failed archiving {}", lib.display());
     }
 }
