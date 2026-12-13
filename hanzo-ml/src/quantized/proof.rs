@@ -153,11 +153,13 @@ impl AlignedSample {
 fn aligned_sample(nbytes: usize) -> AlignedSample {
     let words = nbytes.div_ceil(16);
     let mut backing = vec![0u128; words];
-    let raw = unsafe {
-        std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 16)
-    };
+    let raw =
+        unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 16) };
     raw[..nbytes].copy_from_slice(&sample_bytes(nbytes));
-    AlignedSample { backing, len: nbytes }
+    AlignedSample {
+        backing,
+        len: nbytes,
+    }
 }
 
 /// Generic equivalence check: same bytes, same byte size, bit-identical dequant.
@@ -248,7 +250,10 @@ fn nvfp4_subblock_scales_and_nibble_order_known_answer() {
     assert_eq!(GgmlDType::NVFP4.type_size(), 36);
 
     // Four UE4M3 scales: 1, 2, 4, 8. E2M1 nibbles 2 and e: +1, -4.
-    let block = BlockNVFP4 { d: [0x38, 0x40, 0x48, 0x50], qs: [0xe2; 32] };
+    let block = BlockNVFP4 {
+        d: [0x38, 0x40, 0x48, 0x50],
+        qs: [0xe2; 32],
+    };
     let mut decoded = [0f32; 64];
     BlockNVFP4::to_float(&[block], &mut decoded);
     for (sub, scale) in [1f32, 2., 4., 8.].into_iter().enumerate() {
