@@ -59,11 +59,16 @@ pub mod utils;
 // Declarative GGUF quant-type formatter (Cut 2). Additive: defines `quant_format!` and a
 // `#[cfg(test)]` equivalence proof; does not alter any existing type or wiring.
 pub mod quant_format;
+pub mod residual_quant;
 use half::{bf16, f16};
 
 pub use cuda::{rms_norm_hadamard_fwht, IqQ8Activation};
 pub use iq_quants::{BlockPQ2_0, BlockPTQ1_0, BlockQ1_0, BlockQ2_0};
 pub use k_quants::GgmlType;
+pub use residual_quant::{
+    fwht_block128_f32_inplace, hadamard_block128_transform, LowRankResidual, ResidualQuantLinear,
+    SparseResidual, HADAMARD_BLOCK_SIZE,
+};
 
 // Borrows `data` (does not consume it) so the returned slice stays valid for the caller's lifetime.
 // Taking `Cow` by value here was a use-after-free: the Cow dropped at return, dangling the slice for
