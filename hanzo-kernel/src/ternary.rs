@@ -2515,3 +2515,259 @@ pub fn ptq1_0_gguf_gemm_board<R: Runtime>(
     }
     res
 }
+
+// =============================================================================
+// Native Packed-Ternary / PQ2_0 -> Blackwell FP4 (E2M1) Tile-Local Expansion
+// =============================================================================
+//
+// Storing Zen 7 Mini weights as full NVFP4 (4.5 bpw) throws away the 2.12x-2.57x
+// storage advantage of PQ2_0 (2.125 bpw) and PTQ1_0 (1.75 bpw). Because every
+// PQ2_0 level {-1, 0, +1, +2} and every PTQ1_0 trit {-1, 0, +1} is *bit-exact*
+// in IEEE/OCP FP4 E2M1:
+//   code 0 (-1.0) -> E2M1 nibble 0xA
+//   code 1 ( 0.0) -> E2M1 nibble 0x0
+//   code 2 (+1.0) -> E2M1 nibble 0x2
+//   code 3 (+2.0) -> E2M1 nibble 0x4
+// we keep weights compressed in VRAM at 1.75-2.125 bpw and expand 8 weights at
+// a time directly into one register-resident `u32` (8 packed E2M1 nibbles — the
+// exact operand layout consumed by Blackwell SM120/SM121 block-scaled FP4 MMA
+// instructions) with exact unit micro-block scale (UE4M3 0x38 = 1.0) and apply
+// the exact f16 128-element block scale `d` in the FP32 accumulator epilogue.
+// Zero full-FP4 weight copy in VRAM, zero weight rounding error.
+
+/// Branchless register-local expansion of 8 packed 2-bit PQ2_0 codes (low 16 bits of `codes16`)
+/// into 8 packed FP4 E2M1 nibbles (`u32`, 4 bits/element, exact for `{-1, 0, +1, +2}`).
+#[device]
+pub fn pq2_8codes_to_e2m1x8(codes16: u32) -> u32 {
+    let lut = 0x420Au32;
+    let mut packed = 0u32;
+    #[unroll]
+    for i in 0usize..8usize {
+        let c = (codes16 >> ((2usize * i) as u32)) & 3u32;
+        let nib = (lut >> (c << 2u32)) & 0xFu32;
+        packed = packed | (nib << ((4usize * i) as u32));
+    }
+    packed
+}
+
+/// Branchless decode of one FP4 E2M1 nibble (`0..=15`) to exact `f32`.
+/// Uses the packed 2x-magnitude table `0xC864_3210` (`[0, 1, 2, 3, 4, 6, 8, 12] * 0.5`)
+/// plus branchless sign bit multiplication.
+#[device]
+pub fn e2m1_nibble_to_f32(nib: u32) -> f32 {
+    let mag_lut = 0xC864_3210u32;
+    let idx = nib & 7u32;
+    let mag2 = (mag_lut >> (idx << 2u32)) & 0xFu32;
+    let mag = f32::cast_from(mag2) * 0.5f32;
+    let sign = 1.0f32 - 2.0f32 * f32::cast_from((nib >> 3u32) & 1u32);
+    sign * mag
+}
+
+/// Host-side exact mirror of [`pq2_8codes_to_e2m1x8`] for unit tests and Blackwell tile inspection.
+#[inline]
+pub fn pq2_8codes_to_e2m1x8_host(codes16: u32) -> u32 {
+    const LUT: u32 = 0x420A;
+    let mut packed = 0u32;
+    for i in 0..8 {
+        let c = (codes16 >> (2 * i)) & 3;
+        let nib = (LUT >> (c << 2)) & 0xF;
+        packed |= nib << (4 * i);
+    }
+    packed
+}
+
+/// Host-side exact mirror of [`e2m1_nibble_to_f32`].
+#[inline]
+pub fn e2m1_nibble_to_f32_host(nib: u32) -> f32 {
+    const MAG_LUT: u32 = 0xC864_3210;
+    let idx = nib & 7;
+    let mag2 = (MAG_LUT >> (idx << 2)) & 0xF;
+    let mag = (mag2 as f32) * 0.5;
+    if (nib & 8) != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// Tile-local PQ2_0 -> FP4 E2M1 decode matvec over native 34 B/block GGUF weights.
+///
+/// Each lane reads 16 packed 2-bit weights (`u32`) from VRAM (`2.125 bpw`), expands them
+/// in registers into two `u32` packed FP4 `E2M1x8` operands (`lo_fp4`, `hi_fp4`) with zero
+/// VRAM materialization, performs the 16-element tile dot product (matching NVFP4's 16-elem
+/// micro-block granularity with exact unit micro-scale `UE4M3=0x38`), and applies the exact
+/// `f16` 128-element block scale `d` in FP32.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn matvec_pq2_0_to_fp4_tile<F: Float>(
+    wq: &Array<u32>,
+    x: &Array<F>,
+    out: &mut Array<F>,
+    meta: &Array<u32>,
+    #[comptime] nsg: usize,
+    #[comptime] nr0: usize,
+    #[comptime] tgt: Target,
+) {
+    let lane = UNIT_POS_X as usize;
+    let sg = UNIT_POS_Y as usize;
+    let k = meta[0] as usize;
+    let nout = meta[1] as usize;
+    let nb = k / 128usize;
+    let first_row = (CUBE_POS as usize * nsg + sg) * nr0;
+    let ix = lane / 8usize;
+    let il = lane % 8usize;
+
+    let mut sumf = Array::<f32>::new(nr0);
+    let mut crows = Array::<usize>::new(nr0);
+    #[unroll]
+    for r in 0usize..nr0 {
+        sumf[r] = 0.0f32;
+        let mut row = first_row + r;
+        if row >= nout {
+            row = nout - 1usize;
+        }
+        crows[r] = row;
+    }
+
+    if first_row < nout {
+        let mut ib = ix;
+        while ib < nb {
+            let xb = ib * 128usize + il * 16usize;
+            let mut y = Array::<f32>::new(16usize);
+            #[unroll]
+            for i in 0usize..16usize {
+                y[i] = f32::cast_from(x[xb + i]);
+            }
+            #[unroll]
+            for r in 0usize..nr0 {
+                let g = crows[r] * nb + ib;
+                let sword = wq[17usize * (g / 2usize) + 8usize * (g % 2usize)];
+                let sbits = (sword >> ((16usize * (g % 2usize)) as u32)) & 0xFFFFu32;
+                let d = island! {
+                    metal | cuda | rocm => {
+                        f32::cast_from(Vector::<half::f16, Const<2>>::reinterpret::<u32>(sbits)[0])
+                    }
+                    default => { crate::quant::f16lo_to_f32(sbits) }
+                };
+                // Register-local expansion: 16 packed 2-bit PQ2_0 weights -> 2x E2M1x8 u32 operands
+                let w32 = pq2_gguf_codes(wq, g, il);
+                let lo_e2m1x8 = pq2_8codes_to_e2m1x8(w32 & 0xFFFFu32);
+                let hi_e2m1x8 = pq2_8codes_to_e2m1x8(w32 >> 16u32);
+                let mut acc = 0.0f32;
+                #[unroll]
+                for i in 0usize..8usize {
+                    let w_lo = e2m1_nibble_to_f32((lo_e2m1x8 >> ((4usize * i) as u32)) & 0xFu32);
+                    let w_hi = e2m1_nibble_to_f32((hi_e2m1x8 >> ((4usize * i) as u32)) & 0xFu32);
+                    acc += w_lo * y[i] + w_hi * y[8usize + i];
+                }
+                sumf[r] += d * acc;
+            }
+            ib += 4usize;
+        }
+    }
+
+    #[unroll]
+    for r in 0usize..nr0 {
+        let tot = plane_sum(sumf[r]);
+        if lane == 0usize && first_row + r < nout {
+            out[first_row + r] = F::cast_from(tot);
+        }
+    }
+}
+
+/// Launch [`matvec_pq2_0_to_fp4_tile`] once and read `rows` outputs back.
+pub fn matvec_pq2_0_to_fp4_tile_run_as<E: Float + CubeElement + Default, R: Runtime>(
+    client: &ComputeClient<R>,
+    words: &[u32],
+    x: &[E],
+    rows: usize,
+    k: usize,
+    nsg: usize,
+    nr0: usize,
+) -> Vec<E> {
+    let tgt = Target::of(client);
+    let wh = client.create_from_slice(u32::as_bytes(words));
+    let xh = client.create_from_slice(E::as_bytes(x));
+    let oh = client.create_from_slice(E::as_bytes(&vec![E::default(); rows]));
+    let mh = client.create_from_slice(u32::as_bytes(&[k as u32, rows as u32, words.len() as u32]));
+    let gx = rows.div_ceil(nsg * nr0) as u32;
+    unsafe {
+        matvec_pq2_0_to_fp4_tile::launch_unchecked::<E, R>(
+            client,
+            Grid::Static(gx, 1, 1),
+            Block::new_2d(32, nsg as u32),
+            ArrayArg::from_raw_parts(wh.clone(), words.len()),
+            ArrayArg::from_raw_parts(xh.clone(), k),
+            ArrayArg::from_raw_parts(oh.clone(), rows),
+            ArrayArg::from_raw_parts(mh.clone(), 3),
+            nsg,
+            nr0,
+            tgt,
+        );
+    }
+    E::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}
+
+#[cfg(test)]
+mod fp4_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn pq2_and_ptq1_codes_expand_bit_exact_to_fp4_e2m1() {
+        // Every PQ2_0 code {0,1,2,3} == {-1,0,+1,+2} (superset of PTQ1_0 trits {-1,0,+1})
+        // must round-trip with 0.0 error through register-local E2M1x8 expansion.
+        let expected = [-1.0f32, 0.0, 1.0, 2.0];
+        let mut codes16 = 0u32;
+        for i in 0..8u32 {
+            let c = i & 3;
+            codes16 |= c << (2 * i);
+        }
+        let e2m1x8 = pq2_8codes_to_e2m1x8_host(codes16);
+        assert_eq!(e2m1x8, 0x420A_420A);
+        for i in 0..8u32 {
+            let nib = (e2m1x8 >> (4 * i)) & 0xF;
+            let got = e2m1_nibble_to_f32_host(nib);
+            assert_eq!(got, expected[(i & 3) as usize], "lane {i}");
+        }
+        // Verify full 16-entry E2M1 decode table parity
+        let full_e2m1: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        for nib in 0..16u32 {
+            assert_eq!(
+                e2m1_nibble_to_f32_host(nib),
+                full_e2m1[nib as usize],
+                "nib={nib:#x}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_pq2_to_fp4_tile_matches_gguf_oracle() {
+        use cubecl::cuda::{CudaDevice, CudaRuntime};
+        let client = CudaRuntime::client(&CudaDevice::new(0));
+        for &(rows, k) in &[(256usize, 2048usize), (1024, 4096)] {
+            let (codes, d) = pq2_0_synth(rows, k, 0xF4_2026 ^ (rows as u64));
+            let bytes = pq2_0_gguf_bytes(&codes, &d, rows, k);
+            let words = pq2_0_gguf_words(&bytes);
+            let x: Vec<f32> = (0..k)
+                .map(|i| (((i * 7919) % 2003) as f32 / 1001.5) - 1.0)
+                .collect();
+            let want = pq2_0_gguf_ref(&bytes, &x, rows, k);
+            let maxref = want.iter().fold(0f32, |m, &v| m.max(v.abs())).max(1e-30);
+            let got = matvec_pq2_0_to_fp4_tile_run_as::<f32, CudaRuntime>(
+                &client, &words, &x, rows, k, 4, 2,
+            );
+            let rel = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max)
+                / maxref;
+            assert!(
+                rel < 1e-5,
+                "PQ2->FP4 tile matvec parity failed for ({rows}, {k}): rel={rel}"
+            );
+        }
+    }
+}
