@@ -17,7 +17,7 @@ pub mod expert_stream;
 pub mod ggml_file;
 pub mod gguf_file;
 mod resident;
-pub use resident::{resident_count, Sidecar};
+pub use resident::Sidecar;
 pub mod imatrix_file;
 mod iq_grids;
 pub mod iq_quants;
@@ -984,7 +984,7 @@ impl QTensor {
     }
 
     /// A `QTensor` over storage another handle already owns.
-    pub(super) fn from_shared(storage: std::sync::Arc<QStorage>, shape: Shape) -> Self {
+    pub(crate) fn from_shared(storage: std::sync::Arc<QStorage>, shape: Shape) -> Self {
         Self {
             storage,
             shape,
@@ -993,7 +993,7 @@ impl QTensor {
         }
     }
 
-    pub(super) fn storage_arc(&self) -> &std::sync::Arc<QStorage> {
+    pub(crate) fn storage_arc(&self) -> &std::sync::Arc<QStorage> {
         &self.storage
     }
 

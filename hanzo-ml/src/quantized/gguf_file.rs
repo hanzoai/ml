@@ -162,26 +162,48 @@ impl TensorInfo {
         Ok(*blake3::hash(&mmap[start..end]).as_bytes())
     }
 
-    /// Like [`Self::read_mmap`], but a tensor whose bytes, dtype, shape and device match one
-    /// already loaded returns a handle onto that tensor's storage instead of a second copy.
-    /// Two GGUFs that differ in a few tensors therefore hold the shared ones once.
-    /// `digest` is the tensor's [`Self::digest`] when already known (see `Sidecar`); `None`
-    /// hashes the mapped bytes.
+    /// Like [`Self::read_mmap`], but a tensor already resident under the same identity returns
+    /// a handle onto that storage instead of a second copy (see [`crate::resident`]).
+    ///
+    /// `file` is the shard's `(st_dev, st_ino)`: the same inode and byte range is the same
+    /// tensor, found without hashing. On a non-CPU device a miss falls back to the blake3 of
+    /// the bytes (`digest`, when already known from a `Sidecar`), which finds identical bytes in
+    /// a different file. On the CPU there is no fallback: hashing would fault the file in.
     pub fn read_mmap_shared(
         &self,
         mmap: &Arc<memmap2::Mmap>,
         tensor_data_offset: u64,
         device: &Device,
+        file: Option<(u64, u64)>,
         digest: Option<[u8; 32]>,
     ) -> Result<QTensor> {
-        let digest = match digest {
-            Some(d) => d,
-            None => self.digest(mmap, tensor_data_offset)?,
-        };
-        let key = super::resident::Key::new(digest, self.ggml_dtype, self.shape.dims(), device);
-        super::resident::get_or_load(key, self.shape.clone(), || {
-            self.read_mmap(mmap, tensor_data_offset, device)
-        })
+        use crate::resident::Identity;
+        let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
+        let fast = file.map(|(dev, ino)| Identity::File {
+            dev,
+            ino,
+            offset: start as u64,
+            len: (end - start) as u64,
+        });
+        let meta = crate::resident::Meta::new(self.ggml_dtype, self.shape.dims(), device);
+        let storage = crate::resident::quantized().share(
+            fast,
+            meta,
+            || {
+                if device.is_cpu() {
+                    return Ok(None);
+                }
+                Ok(Some(Identity::Content(match digest {
+                    Some(d) => d,
+                    None => *blake3::hash(&mmap[start..end]).as_bytes(),
+                })))
+            },
+            || {
+                let t = self.read_mmap(mmap, tensor_data_offset, device)?;
+                Ok(t.storage_arc().clone())
+            },
+        )?;
+        Ok(QTensor::from_shared(storage, self.shape.clone()))
     }
 
     pub fn read_mmap(

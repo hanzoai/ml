@@ -69,6 +69,27 @@ impl AsRef<Tensor> for Tensor {
 /// Tensors are reference counted with [`Arc`] so cloning them is cheap.
 pub struct Tensor(Arc<Tensor_>);
 
+/// A non-owning handle on a [`Tensor`]: it does not keep the tensor alive.
+#[derive(Clone)]
+pub struct WeakTensor(std::sync::Weak<Tensor_>);
+
+impl WeakTensor {
+    /// The tensor, while any strong handle still holds it.
+    pub fn upgrade(&self) -> Option<Tensor> {
+        self.0.upgrade().map(Tensor)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+impl Tensor {
+    pub fn downgrade(&self) -> WeakTensor {
+        WeakTensor(Arc::downgrade(&self.0))
+    }
+}
+
 impl std::ops::Deref for Tensor {
     type Target = Tensor_;
 

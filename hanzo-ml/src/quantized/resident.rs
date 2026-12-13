@@ -1,68 +1,7 @@
-//! Process-wide registry of quantized tensors already resident on a device, keyed by the
-//! blake3 of their bytes plus dtype, shape and device. A hit hands back a [`QTensor::share`]
-//! handle, so models whose checkpoints repeat a tensor hold it once.
-//!
-//! The registry holds weak references: a tensor lives while any model holds it.
+//! Cached per-tensor digests for GGUF files; the registry itself is [`crate::resident`].
 
-use super::{GgmlDType, QStorage, QTensor};
-use crate::{Device, Result, Shape};
+use crate::Result;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, Weak};
-
-#[derive(PartialEq, Eq, Hash)]
-pub(super) struct Key {
-    digest: [u8; 32],
-    dtype: GgmlDType,
-    dims: Vec<usize>,
-    device: String,
-}
-
-impl Key {
-    pub(super) fn new(digest: [u8; 32], dtype: GgmlDType, dims: &[usize], device: &Device) -> Self {
-        Self {
-            digest,
-            dtype,
-            dims: dims.to_vec(),
-            device: format!("{:?}", device.location()),
-        }
-    }
-}
-
-/// Weak, so a tensor no model holds any more is freed and its entry pruned.
-static RESIDENT: LazyLock<Mutex<HashMap<Key, Weak<QStorage>>>> = LazyLock::new(Default::default);
-
-/// Number of distinct tensors still held by at least one model.
-pub fn resident_count() -> usize {
-    RESIDENT
-        .lock()
-        .map(|m| m.values().filter(|w| w.strong_count() > 0).count())
-        .unwrap_or(0)
-}
-
-pub(super) fn get_or_load(
-    key: Key,
-    shape: Shape,
-    load: impl FnOnce() -> Result<QTensor>,
-) -> Result<QTensor> {
-    let lock = || {
-        RESIDENT
-            .lock()
-            .map_err(|e| crate::Error::Msg(format!("resident registry poisoned: {e}")))
-    };
-    if let Some(s) = lock()?.get(&key).and_then(Weak::upgrade) {
-        return Ok(QTensor::from_shared(s, shape));
-    }
-    // Load outside the lock: a device upload must not serialise unrelated loads. A racing
-    // duplicate yields to whichever insert is still alive.
-    let loaded = load()?;
-    let mut map = lock()?;
-    map.retain(|_, w| w.strong_count() > 0);
-    if let Some(s) = map.get(&key).and_then(Weak::upgrade) {
-        return Ok(QTensor::from_shared(s, shape));
-    }
-    map.insert(key, std::sync::Arc::downgrade(loaded.storage_arc()));
-    Ok(loaded)
-}
 
 /// Per-file tensor digests cached at `<file>.blake3.json`, valid while the file's size and
 /// mtime are unchanged, so a restart does not re-hash tens of GB.
@@ -170,7 +109,8 @@ impl Sidecar {
 mod tests {
     use super::*;
     use crate::quantized::gguf_file::Content;
-    use crate::Tensor;
+    use crate::quantized::{GgmlDType, QTensor};
+    use crate::{Device, Tensor};
 
     fn gguf_with(
         dir: &std::path::Path,
@@ -188,38 +128,80 @@ mod tests {
         path
     }
 
+    fn load(p: &std::path::Path, n: &str, dev: &Device) -> Result<QTensor> {
+        let (ct, mm) = Content::read_mmap(p)?;
+        let id = crate::resident::path_id(p);
+        ct.tensor_infos[n].read_mmap_shared(&mm, ct.tensor_data_offset, dev, id, None)
+    }
+
     #[test]
-    fn identical_tensors_share_storage_and_differing_ones_do_not() -> Result<()> {
+    fn same_file_and_cross_file_sharing_and_release() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("hanzo-resident-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let dev = Device::Cpu;
         let same = Tensor::arange(0f32, 64., &dev)?.reshape((2, 32))?;
-        let a_only = (&same + 1.0)?;
-        let b_only = (&same + 2.0)?;
-        // Different files and layouts; one tensor has identical bytes.
-        let pa = gguf_with(&dir, "a.gguf", &[("x", &a_only), ("shared", &same)]);
-        let pb = gguf_with(&dir, "b.gguf", &[("shared", &same), ("x", &b_only)]);
+        let pa = gguf_with(&dir, "a.gguf", &[("x", &(&same + 1.0)?), ("shared", &same)]);
+        let pb = gguf_with(&dir, "b.gguf", &[("shared", &same), ("x", &(&same + 2.0)?)]);
+        let hard = dir.join("a-link.gguf");
+        std::fs::hard_link(&pa, &hard)?;
 
-        let before = resident_count();
-        let load = |p: &std::path::Path, n: &str| -> Result<QTensor> {
-            let (ct, mm) = Content::read_mmap(p)?;
-            ct.tensor_infos[n].read_mmap_shared(&mm, ct.tensor_data_offset, &dev, None)
-        };
-        let sa = load(&pa, "shared")?;
-        let sb = load(&pb, "shared")?;
-        assert!(sa.shares_storage(&sb));
-        let xa = load(&pa, "x")?;
-        let xb = load(&pb, "x")?;
-        assert!(!xa.shares_storage(&xb));
-        assert_eq!(resident_count(), before + 3);
-        assert_eq!(
-            sa.dequantize(&dev)?.to_vec2::<f32>()?,
-            sb.dequantize(&dev)?.to_vec2::<f32>()?
-        );
-        // Dropping every holder frees the tensor; the registry does not keep it alive.
-        drop((sa, sb, xa, xb));
-        assert_eq!(resident_count(), before);
+        // Same inode (hardlink): the fast path shares it without hashing.
+        let a = load(&pa, "shared", &dev)?;
+        let a2 = load(&hard, "shared", &dev)?;
+        assert!(a.shares_storage(&a2));
+        // Different files with identical bytes are NOT shared on CPU (no hashing there)...
+        let b = load(&pb, "shared", &dev)?;
+        assert!(!a.shares_storage(&b));
+        // ...and are on a device where the content fallback runs. Exercised directly:
+        let (ca, ma) = Content::read_mmap(&pa)?;
+        let (cb, mb) = Content::read_mmap(&pb)?;
+        let da = ca.tensor_infos["shared"].digest(&ma, ca.tensor_data_offset)?;
+        let db = cb.tensor_infos["shared"].digest(&mb, cb.tensor_data_offset)?;
+        assert_eq!(da, db);
+        let dx = ca.tensor_infos["x"].digest(&ma, ca.tensor_data_offset)?;
+        assert_ne!(da, dx);
+        // Dropping every holder releases the weight.
+        let before = crate::resident::quantized().len();
+        drop((a, a2));
+        assert!(crate::resident::quantized().len() < before);
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registry_content_fallback_shares_across_files() -> Result<()> {
+        use crate::resident::{content, Identity, Meta, Registry};
+        let reg: Registry<Tensor> = Registry::default();
+        let dev = Device::Cpu;
+        let meta = Meta::new(crate::DType::F32, &[2], &dev);
+        let t = Tensor::new(&[1f32, 2.], &dev)?;
+        let digest = content(b"same bytes");
+        let first = reg.share(
+            Some(Identity::Named {
+                dev: 1,
+                ino: 1,
+                name: "w".into(),
+            }),
+            meta.clone(),
+            || Ok(Some(digest.clone())),
+            || Ok(t.clone()),
+        )?;
+        // A different file (other inode) holding the same bytes loads nothing.
+        let second = reg.share(
+            Some(Identity::Named {
+                dev: 1,
+                ino: 2,
+                name: "w".into(),
+            }),
+            meta.clone(),
+            || Ok(Some(digest.clone())),
+            || Err(crate::Error::Msg("must not load".into())),
+        )?;
+        assert_eq!(first.id(), second.id());
+        // Two file keys and one content key, all on one resident tensor.
+        assert_eq!(reg.len(), 3);
+        drop((first, second, t));
+        assert_eq!(reg.len(), 0);
         Ok(())
     }
 
