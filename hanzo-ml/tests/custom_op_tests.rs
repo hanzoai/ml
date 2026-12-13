@@ -238,3 +238,21 @@ fn with_bwd_routes_the_supplied_gradient() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn with_bwd_copies_a_view_at_an_offset() -> Result<()> {
+    let dev = Device::Cpu;
+    let x = Var::new(&[1f32, 2., 3.], &dev)?;
+    let big = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], &dev)?;
+    let out = big.narrow(0, 1, 1)?.squeeze(0)?;
+    let node = x
+        .as_tensor()
+        .with_bwd(&out, std::sync::Arc::new(Box::new(Triple)))?;
+    assert_eq!(node.to_vec1::<f32>()?, vec![4., 5., 6.]);
+    let other = Tensor::new(&[1f64, 2., 3.], &dev)?;
+    assert!(x
+        .as_tensor()
+        .with_bwd(&other, std::sync::Arc::new(Box::new(Triple)))
+        .is_err());
+    Ok(())
+}

@@ -297,9 +297,16 @@ impl Tensor {
     ///
     /// For a forward computed outside autograd (a quantized or fused kernel, run on detached
     /// inputs): `c.bwd(self, node, grad)` supplies `self`'s gradient, so the kernel needs no
-    /// device-specific `CustomOp1` forward. `out` is copied once.
+    /// device-specific `CustomOp1` forward. `out` is copied once and must match `self`'s dtype.
     pub fn with_bwd(&self, out: &Tensor, c: Arc<Box<dyn CustomOp1 + Send + Sync>>) -> Result<Self> {
-        let out = out.contiguous()?;
+        if out.dtype() != self.dtype() {
+            crate::bail!("with_bwd: out is {:?}, self is {:?}", out.dtype(), self.dtype());
+        }
+        let out = if out.layout().start_offset() == 0 {
+            out.contiguous()?
+        } else {
+            out.force_contiguous()?
+        };
         let storage = out.storage().try_clone(out.layout())?;
         let op = BackpropOp::new1(self, |s| Op::CustomOp1(s, c.clone()));
         Ok(from_storage(storage, out.shape().clone(), op, false))

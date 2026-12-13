@@ -5,7 +5,8 @@
 //! upstream. A kernel therefore declines (`Ok(None)`, and the caller runs its primitive-op
 //! fallback, which is differentiable) when [`blocked`] says an input is part of a graph, or when
 //! a [`live`] scope is open on this thread. Frozen inference tensors are untracked, so serving
-//! keeps every fast path.
+//! keeps every fast path. Kernels over quantized weights (grouped MoE, `try_moe_shared_q4k`) are
+//! reached only through a `QuantMethod`, which training wraps and feeds detached inputs.
 
 use std::cell::Cell;
 

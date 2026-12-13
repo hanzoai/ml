@@ -1871,7 +1871,9 @@ pub fn try_moe_weighted_combine(
     scores: &Tensor,
     shared: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
-    if crate::autograd_live::blocked(&[experts, scores]) {
+    if crate::autograd_live::blocked(&[experts, scores])
+        || shared.is_some_and(|s| crate::autograd_live::blocked(&[s]))
+    {
         return Ok(None);
     }
     if !zen6_dsl_enabled() {
