@@ -300,7 +300,11 @@ impl Tensor {
     /// device-specific `CustomOp1` forward. `out` is copied once and must match `self`'s dtype.
     pub fn with_bwd(&self, out: &Tensor, c: Arc<Box<dyn CustomOp1 + Send + Sync>>) -> Result<Self> {
         if out.dtype() != self.dtype() {
-            crate::bail!("with_bwd: out is {:?}, self is {:?}", out.dtype(), self.dtype());
+            crate::bail!(
+                "with_bwd: out is {:?}, self is {:?}",
+                out.dtype(),
+                self.dtype()
+            );
         }
         let out = if out.layout().start_offset() == 0 {
             out.contiguous()?
