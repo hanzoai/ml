@@ -312,6 +312,9 @@ pub fn try_flash_attn_paged(
     layout: KvCacheLayout,
     cfg: FlashAttnConfig,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[q, k_cache, v_cache]) {
+        return Ok(None);
+    }
     let (batch, n_heads, seq_q, d) = q.dims4()?;
     let seq_k_est = match layout {
         KvCacheLayout::FlatPaged4D => {
@@ -657,6 +660,9 @@ pub fn try_flash_attn_contiguous(
     v: &Tensor,
     cfg: FlashAttnConfig,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[q, k, v]) {
+        return Ok(None);
+    }
     let (batch, n_heads, seq_q, d) = q.dims4()?;
     let (kb, n_kv, seq_k, kd) = k.dims4()?;
     if dsl::select_impl(

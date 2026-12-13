@@ -101,6 +101,7 @@ pub mod test_utils;
 pub mod utils;
 #[allow(unused_imports)]
 pub(crate) use utils::{ml_env_os, ml_env_var};
+pub mod autograd_live;
 pub mod dflash2_qsa;
 pub mod moe_grouped;
 pub mod ple_ngram;

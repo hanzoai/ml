@@ -1038,6 +1038,9 @@ pub fn try_ple_gate_norm(
     norm_conv: &Tensor,
     eps: f32,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::autograd_live::blocked(&[x, key, value, norm_query, norm_key, norm_conv]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -1286,6 +1289,9 @@ pub fn try_ple_dilated_conv_silu_add(
     has_state: bool,
     record_trail: bool,
 ) -> Result<Option<(Tensor, Tensor, Option<Tensor>)>> {
+    if crate::autograd_live::blocked(&[u, gv, conv_w, state_in]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }

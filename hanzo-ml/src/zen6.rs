@@ -58,6 +58,9 @@ fn ensure_dtype(t: &Tensor, dtype: DType) -> Result<Tensor> {
 ///
 /// Supports `F32`/`F16`/`BF16` on CUDA, Metal, and ROCm; `F32` on Vulkan.
 pub fn try_mul_sigmoid(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[a, b]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -175,6 +178,9 @@ pub fn try_mul_sigmoid(a: &Tensor, b: &Tensor) -> Result<Option<Tensor>> {
 /// - `x`: `[..., n_streams, hidden]` (`F32`/`F16`/`BF16` on CUDA/Metal/ROCm; `F32` on Vulkan)
 /// - `weight`: `[n_streams, hidden]` (converted to `F32` if needed)
 pub fn try_hyper_rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x, weight]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -307,6 +313,9 @@ pub fn try_hyper_rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Optio
 /// Fused Hyper-Connections gated stream mean:
 /// `out[t, h] = (1 / n_streams) * sum_s sigmoid(g[t, s, h]) * xn[t, s, h]`.
 pub fn try_hyper_mean(xn: &Tensor, g: &Tensor) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[xn, g]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -436,6 +445,9 @@ pub fn try_hyper_mean(xn: &Tensor, g: &Tensor) -> Result<Option<Tensor>> {
 
 /// Fused Hyper-Connections `silu(r / n_streams)`.
 pub fn try_hyper_silu_div(r: &Tensor, n_streams: usize) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[r]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -537,6 +549,9 @@ pub fn try_hyper_split_silu_inj(
     rank: usize,
     n_streams: usize,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::autograd_live::blocked(&[di]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -648,6 +663,9 @@ pub fn try_hyper_split_silu_inj(
 /// Fused Hyper-Connections residual combine:
 /// `out[t, s, h] = x[t, s, h] + 2 * sigmoid(inj[t, s] / n_streams) * y[t, h]`.
 pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x, y, inj]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -796,6 +814,9 @@ pub fn try_hyper_combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Option<
 /// Fused Hyper-Connections pre-gated residual combine (paired with [`try_hyper_split_silu_inj`]):
 /// `out[t, s, h] = x[t, s, h] + gate[t, s] * y[t, h]`.
 pub fn try_hyper_combine_gated(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x, y, gate]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -951,6 +972,9 @@ pub fn try_qk_norm_partial_rope(
     sin: &Tensor,
     eps: f32,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x, weight, cos, sin]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -1154,6 +1178,9 @@ pub fn try_gdn_decode_mixer_128(
     use_sigmoid: bool,
     out_dtype: DType,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[mixed_qkv, a, b, z, neg_exp_a, dt_bias, norm_w, state]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -1435,6 +1462,9 @@ pub fn try_moe_route(
     topk: usize,
     norm_topk: bool,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::autograd_live::blocked(&[logits]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -1732,6 +1762,9 @@ pub fn try_moe_bin_ids(
 /// Fused MoE SwiGLU over merged `[..., 2 * inter]` gate-up output:
 /// `out[..., i] = silu(gate_up[..., i]) * gate_up[..., inter + i]`.
 pub fn try_moe_swiglu_merged(gate_up: &Tensor) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[gate_up]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -1838,6 +1871,11 @@ pub fn try_moe_weighted_combine(
     scores: &Tensor,
     shared: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[experts, scores])
+        || shared.is_some_and(|s| crate::autograd_live::blocked(&[s]))
+    {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }

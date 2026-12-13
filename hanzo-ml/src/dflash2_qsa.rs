@@ -56,6 +56,11 @@ pub fn try_dflash2_block_conv(
     group_size: usize,
     half_idx: usize,
 ) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[x, dynamic_k, base_kernel])
+        || residual.is_some_and(|r| crate::autograd_live::blocked(&[r]))
+    {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -630,6 +635,9 @@ pub fn try_dflash2_greedy_walk(
 /// - `kc`: `[groups, dim]` (same dtype as `q`)
 /// - Returns `[rows, groups]` (`F32`).
 pub fn try_qsa_index_score(q: &Tensor, kc: &Tensor) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[q, kc]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
@@ -774,6 +782,9 @@ pub fn try_gdn_scan_trail(
     beta: &Tensor,
     state: &mut Tensor,
 ) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::autograd_live::blocked(&[q, k, v, g, beta]) {
+        return Ok(None);
+    }
     if !zen6_dsl_enabled() {
         return Ok(None);
     }
