@@ -17,7 +17,7 @@ pub mod expert_stream;
 pub mod ggml_file;
 pub mod gguf_file;
 mod resident;
-pub use resident::resident_count;
+pub use resident::{resident_count, Sidecar};
 pub mod imatrix_file;
 mod iq_grids;
 pub mod iq_quants;
@@ -981,6 +981,20 @@ impl QTensor {
             banks: ResidentBanks::default(),
             repacked_qs: repack::PackedCache::new(),
         }
+    }
+
+    /// A `QTensor` over storage another handle already owns.
+    pub(super) fn from_shared(storage: std::sync::Arc<QStorage>, shape: Shape) -> Self {
+        Self {
+            storage,
+            shape,
+            banks: ResidentBanks::default(),
+            repacked_qs: repack::PackedCache::new(),
+        }
+    }
+
+    pub(super) fn storage_arc(&self) -> &std::sync::Arc<QStorage> {
+        &self.storage
     }
 
     /// True when `self` and `other` read the same underlying storage.

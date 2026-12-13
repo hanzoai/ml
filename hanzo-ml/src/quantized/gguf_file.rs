@@ -156,23 +156,32 @@ impl TensorInfo {
         Ok((start as usize, end as usize))
     }
 
+    /// blake3 of this tensor's bytes inside the mapping.
+    pub fn digest(&self, mmap: &Arc<memmap2::Mmap>, tensor_data_offset: u64) -> Result<[u8; 32]> {
+        let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
+        Ok(*blake3::hash(&mmap[start..end]).as_bytes())
+    }
+
     /// Like [`Self::read_mmap`], but a tensor whose bytes, dtype, shape and device match one
     /// already loaded returns a handle onto that tensor's storage instead of a second copy.
     /// Two GGUFs that differ in a few tensors therefore hold the shared ones once.
+    /// `digest` is the tensor's [`Self::digest`] when already known (see `Sidecar`); `None`
+    /// hashes the mapped bytes.
     pub fn read_mmap_shared(
         &self,
         mmap: &Arc<memmap2::Mmap>,
         tensor_data_offset: u64,
         device: &Device,
+        digest: Option<[u8; 32]>,
     ) -> Result<QTensor> {
-        let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
-        let key = super::resident::Key::new(
-            &mmap[start..end],
-            self.ggml_dtype,
-            self.shape.dims(),
-            device,
-        );
-        super::resident::get_or_load(key, || self.read_mmap(mmap, tensor_data_offset, device))
+        let digest = match digest {
+            Some(d) => d,
+            None => self.digest(mmap, tensor_data_offset)?,
+        };
+        let key = super::resident::Key::new(digest, self.ggml_dtype, self.shape.dims(), device);
+        super::resident::get_or_load(key, self.shape.clone(), || {
+            self.read_mmap(mmap, tensor_data_offset, device)
+        })
     }
 
     pub fn read_mmap(
