@@ -3426,7 +3426,7 @@ impl super::QMatMul {
             };
         }
         match self {
-            Self::QTensor(qt) => match &qt.storage {
+            Self::QTensor(qt) => match &*qt.storage {
                 QStorage::Cuda(qcuda) if iquant_dp4a_suffix(qcuda.dtype).is_some() => {
                     let (out, out_shape) = qcuda.fwd_shared_q8_dtype(&qt.shape, q8, out_dtype)?;
                     Ok(crate::tensor::from_storage(
