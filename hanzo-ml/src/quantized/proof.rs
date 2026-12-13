@@ -137,19 +137,27 @@ fn as_blocks<T>(bytes: &[u8]) -> &[T] {
     unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, bytes.len() / sz) }
 }
 
-/// Allocate `nbytes` of 16-byte-aligned, deterministically-filled storage.
-fn aligned_sample(nbytes: usize) -> Vec<u8> {
+/// Keep ownership in the original allocation layout; only borrow its bytes.
+struct AlignedSample {
+    backing: Vec<u128>,
+    len: usize,
+}
+
+impl AlignedSample {
+    fn as_bytes(&self) -> &[u8] {
+        // The backing allocation is initialized and outlives the returned slice.
+        unsafe { std::slice::from_raw_parts(self.backing.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+fn aligned_sample(nbytes: usize) -> AlignedSample {
     let words = nbytes.div_ceil(16);
-    let mut backing: Vec<u128> = vec![0u128; words];
-    let raw =
-        unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr() as *mut u8, words * 16) };
-    let src = sample_bytes(nbytes);
-    raw[..nbytes].copy_from_slice(&src);
-    // Move the bytes into a fresh Vec<u8> that keeps the same 16-aligned allocation by
-    // leaking the u128 backing (test-only; process-lifetime).
-    let ptr = backing.as_ptr() as *const u8;
-    std::mem::forget(backing);
-    unsafe { Vec::from_raw_parts(ptr as *mut u8, nbytes, words * 16) }
+    let mut backing = vec![0u128; words];
+    let raw = unsafe {
+        std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), words * 16)
+    };
+    raw[..nbytes].copy_from_slice(&sample_bytes(nbytes));
+    AlignedSample { backing, len: nbytes }
 }
 
 /// Generic equivalence check: same bytes, same byte size, bit-identical dequant.
@@ -166,8 +174,8 @@ where
     let nbytes = n_blocks * std::mem::size_of::<Real>();
     let buf = aligned_sample(nbytes);
 
-    let real: &[Real] = as_blocks(&buf);
-    let demo: &[Demo] = as_blocks(&buf);
+    let real: &[Real] = as_blocks(buf.as_bytes());
+    let demo: &[Demo] = as_blocks(buf.as_bytes());
 
     let n = n_blocks * elems_per_block;
     let mut out_real = vec![0f32; n];
@@ -207,8 +215,8 @@ fn iq4nl_macro_vec_dot_matches_reference() {
     let n_blocks = 4usize;
     let xbytes = aligned_sample(n_blocks * std::mem::size_of::<BlockIQ4nlDemo>());
     let ybytes = aligned_sample(n_blocks * std::mem::size_of::<BlockQ8_0>());
-    let xs: &[BlockIQ4nlDemo] = as_blocks(&xbytes);
-    let ys: &[BlockQ8_0] = as_blocks(&ybytes);
+    let xs: &[BlockIQ4nlDemo] = as_blocks(xbytes.as_bytes());
+    let ys: &[BlockQ8_0] = as_blocks(ybytes.as_bytes());
 
     let n = n_blocks * QK4_NL;
     let got = BlockIQ4nlDemo::vec_dot(n, xs, ys);
@@ -228,4 +236,23 @@ fn iq4nl_macro_vec_dot_matches_reference() {
         want.to_bits(),
         "vec_dot mismatch: {got} vs {want}"
     );
+}
+
+#[test]
+fn nvfp4_subblock_scales_and_nibble_order_known_answer() {
+    use crate::quantized::{iq_quants::BlockNVFP4, GgmlDType};
+
+    assert_eq!(GgmlDType::from_u32(40).unwrap(), GgmlDType::NVFP4);
+    assert_eq!(GgmlDType::NVFP4.to_u32(), 40);
+    assert_eq!(GgmlDType::NVFP4.block_size(), 64);
+    assert_eq!(GgmlDType::NVFP4.type_size(), 36);
+
+    // Four UE4M3 scales: 1, 2, 4, 8. E2M1 nibbles 2 and e: +1, -4.
+    let block = BlockNVFP4 { d: [0x38, 0x40, 0x48, 0x50], qs: [0xe2; 32] };
+    let mut decoded = [0f32; 64];
+    BlockNVFP4::to_float(&[block], &mut decoded);
+    for (sub, scale) in [1f32, 2., 4., 8.].into_iter().enumerate() {
+        assert_eq!(&decoded[sub * 16..sub * 16 + 8], &[scale; 8]);
+        assert_eq!(&decoded[sub * 16 + 8..sub * 16 + 16], &[-4. * scale; 8]);
+    }
 }
