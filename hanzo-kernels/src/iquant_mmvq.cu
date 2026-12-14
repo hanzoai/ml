@@ -2182,6 +2182,508 @@ extern "C" __global__ void rms_norm_hadamard_fwht_f16(
         has_residual, has_residual_out, has_signs, has_dst, has_q8, nrows, total_q8_blocks_padded);
 }
 
+// ============================================================================
+// Native Fused Packed Ternary PTQ1_0 Decode Kernels (M = 1 and small M = 2..8)
+// ============================================================================
+// Reads BlockPTQ1_0 (28B = 7 u32s per 128 trits) directly from global memory
+// without activation Q8 quantization, without dense weight materialization,
+// without shared memory or CTA barriers, and with zero redundant weight loads
+// (7 u32 LDGs per block shared across 8 lanes via __shfl_sync).
+//
+// Exact IEEE-754 {-2.0f, 0.0f, +2.0f} SWAR trit-to-FP32 trick:
+// For any base-3 trit t in {0, 1, 2}, shifting (t - 1) left by 30 bits yields
+// an exact IEEE-754 FP32 float with zero I2F, zero floorf, and zero LUT:
+//   t = 0 -> (0 - 1) << 30 = 0xC0000000 = -2.0f
+//   t = 1 -> (1 - 1) << 30 = 0x00000000 =  0.0f
+//   t = 2 -> (2 - 1) << 30 = 0x40000000 = +2.0f
+// Iterative SWAR base-3 decoding (v * 3u on paired bytes + __vsub4) unpacks
+// all 16 trits per lane in pure full-rate INT/FP32 registers, and multiplying
+// by 0.5f * d at block accumulation recovers exact {-d, 0, +d} with zero
+// rounding error (even for all f16 subnormals).
+
+__device__ __forceinline__ float ptq1_load1(const float* p) { return __ldg(p); }
+__device__ __forceinline__ float ptq1_load1(const __nv_bfloat16* p) { return __bfloat162float(__ldg(p)); }
+__device__ __forceinline__ float ptq1_load1(const __half* p) { return __half2float(__ldg(p)); }
+
+__device__ __forceinline__ float2 ptq1_load2(const float* p) {
+    return __ldg(reinterpret_cast<const float2*>(p));
+}
+__device__ __forceinline__ float2 ptq1_load2(const __nv_bfloat16* p) {
+    const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(p));
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+}
+__device__ __forceinline__ float2 ptq1_load2(const __half* p) {
+    const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(p));
+    return __half22float2(*reinterpret_cast<const __half2*>(&raw));
+}
+
+__device__ __forceinline__ float ptq1_dot16_swar(
+    const uint32_t w01,
+    const uint32_t w2,
+    const uint32_t w6,
+    const uint32_t sel_w01,
+    const int sh_b2,
+    const int sh_bq,
+    const uint32_t pow3_qh,
+    const float2 p0, const float2 p1, const float2 p2, const float2 p3, const float2 p4,
+    const float q0, const float q1, const float q2, const float q3, const float q4,
+    const float yh
+) {
+    const float d_half = 0.5f * __half2float(__ushort_as_half((uint16_t)(w6 >> 16)));
+
+    // Paired SWAR decode of qs[2*it] and qs[2*it + 1] (10 trits -> {-2, 0, +2})
+    // with dual accumulators (s0, s1) to halve the FP32 FMA dependency chain.
+    uint32_t v01 = __byte_perm(w01, 0u, sel_w01);
+    float s0, s1;
+    {
+        const uint32_t p = v01 * 3u;
+        const uint32_t u = __vsub4(p, 0x01000100u);
+        v01 = p & 0x00FF00FFu;
+        s0 = __uint_as_float((u << 22) & 0xC0000000u) * p0.x;
+        s1 = __uint_as_float((u << 6)  & 0xC0000000u) * p0.y;
+    }
+    {
+        const uint32_t p = v01 * 3u;
+        const uint32_t u = __vsub4(p, 0x01000100u);
+        v01 = p & 0x00FF00FFu;
+        s0 = fmaf(__uint_as_float((u << 22) & 0xC0000000u), p1.x, s0);
+        s1 = fmaf(__uint_as_float((u << 6)  & 0xC0000000u), p1.y, s1);
+    }
+    {
+        const uint32_t p = v01 * 3u;
+        const uint32_t u = __vsub4(p, 0x01000100u);
+        v01 = p & 0x00FF00FFu;
+        s0 = fmaf(__uint_as_float((u << 22) & 0xC0000000u), p2.x, s0);
+        s1 = fmaf(__uint_as_float((u << 6)  & 0xC0000000u), p2.y, s1);
+    }
+    {
+        const uint32_t p = v01 * 3u;
+        const uint32_t u = __vsub4(p, 0x01000100u);
+        v01 = p & 0x00FF00FFu;
+        s0 = fmaf(__uint_as_float((u << 22) & 0xC0000000u), p3.x, s0);
+        s1 = fmaf(__uint_as_float((u << 6)  & 0xC0000000u), p3.y, s1);
+    }
+    {
+        const uint32_t p = v01 * 3u;
+        const uint32_t u = __vsub4(p, 0x01000100u);
+        s0 = fmaf(__uint_as_float((u << 22) & 0xC0000000u), p4.x, s0);
+        s1 = fmaf(__uint_as_float((u << 6)  & 0xC0000000u), p4.y, s1);
+    }
+
+    // Decode qs[16 + it] (5 trits) + qh[it & 1] (1 trit) in pure registers.
+    uint32_t v2 = (w2 >> sh_b2) & 0xFFu;
+    const uint32_t bq = (((w6 >> sh_bq) & 0xFFu) * pow3_qh) & 0xFFu;
+    {
+        const uint32_t p = (v2 | (bq << 16)) * 3u;
+        const uint32_t u = __vsub4(p, 0x01000100u);
+        v2 = p & 0xFFu;
+        s0 = fmaf(__uint_as_float((u << 22) & 0xC0000000u), q0, s0);
+        s1 = fmaf(__uint_as_float((u << 6)  & 0xC0000000u), yh, s1);
+    }
+    {
+        const uint32_t p = v2 * 3u;
+        v2 = p & 0xFFu;
+        s0 = fmaf(__uint_as_float(((p >> 8) - 1u) << 30), q1, s0);
+    }
+    {
+        const uint32_t p = v2 * 3u;
+        v2 = p & 0xFFu;
+        s1 = fmaf(__uint_as_float(((p >> 8) - 1u) << 30), q2, s1);
+    }
+    {
+        const uint32_t p = v2 * 3u;
+        v2 = p & 0xFFu;
+        s0 = fmaf(__uint_as_float(((p >> 8) - 1u) << 30), q3, s0);
+    }
+    {
+        const uint32_t p = v2 * 3u;
+        s1 = fmaf(__uint_as_float(((p >> 8) - 1u) << 30), q4, s1);
+    }
+    return (s0 + s1) * d_half;
+}
+
+// Single-token (M = 1) fused PTQ1_0 GEMV: 4 warps/CTA, NR rows/warp, 4 blocks/warp/iter.
+// Zero shared memory, zero CTA barriers, zero Q8 activation quantization.
+template <typename XT, int NR>
+__device__ __forceinline__ void ptq1_0_fused_matvec_core(
+    const int nrows,
+    const int ncols,
+    const uint8_t* __restrict__ wq,
+    const XT* __restrict__ x,
+    XT* __restrict__ y
+) {
+    const int warp_id = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int warps_per_cta = (int)blockDim.x >> 5;
+    const int row0 = ((int)blockIdx.x * warps_per_cta + warp_id) * NR;
+    if (row0 >= nrows) {
+        return;
+    }
+
+    const int nblocks = ncols >> 7; // ncols / 128
+    if (nblocks <= 0) {
+        return;
+    }
+    const size_t row_stride_u32 = (size_t)nblocks * 7;
+    const uint32_t* wq_u32 = reinterpret_cast<const uint32_t*>(wq);
+    const uint32_t* row_u32[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int cr = (row0 + r < nrows) ? (row0 + r) : (nrows - 1);
+        row_u32[r] = wq_u32 + (size_t)cr * row_stride_u32;
+    }
+
+    const int grp = lane >> 3;
+    const int it  = lane & 7;
+    const int base_lane = lane & 24;
+    const int lane_w01 = base_lane | (it >> 1);
+    const int lane_w2  = base_lane | (4 + (it >> 2));
+    const int lane_w6  = base_lane | 6;
+    const uint32_t sel_w01 = (it & 1) ? 0x4342u : 0x4140u;
+    const int sh_b2 = (it & 3) * 8;
+    const int sh_bq = (it & 1) * 8;
+    const uint32_t pow3_qh = (0x1B090301u >> ((it >> 1) * 8)) & 0xFFu;
+
+    float acc[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    int ib0 = 0;
+    for (; ib0 + 4 <= nblocks; ib0 += 4) {
+        const int ib = ib0 + grp;
+        const XT* xb = x + (size_t)ib * 128;
+
+        const float2 p0 = ptq1_load2(xb + 0 * 16 + 2 * it);
+        const float2 p1 = ptq1_load2(xb + 1 * 16 + 2 * it);
+        const float2 p2 = ptq1_load2(xb + 2 * 16 + 2 * it);
+        const float2 p3 = ptq1_load2(xb + 3 * 16 + 2 * it);
+        const float2 p4 = ptq1_load2(xb + 4 * 16 + 2 * it);
+        const float q0 = ptq1_load1(xb + 80 + 0 * 8 + it);
+        const float q1 = ptq1_load1(xb + 80 + 1 * 8 + it);
+        const float q2 = ptq1_load1(xb + 80 + 2 * 8 + it);
+        const float q3 = ptq1_load1(xb + 80 + 3 * 8 + it);
+        const float q4 = ptq1_load1(xb + 80 + 4 * 8 + it);
+        const float yh = ptq1_load1(xb + 120 + it);
+
+        const size_t blk_u32_off = (size_t)ib * 7 + (size_t)it;
+        uint32_t w_raw[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            w_raw[r] = (it < 7) ? __ldg(row_u32[r] + blk_u32_off) : 0u;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint32_t w01 = __shfl_sync(0xffffffffu, w_raw[r], lane_w01);
+            const uint32_t w2  = __shfl_sync(0xffffffffu, w_raw[r], lane_w2);
+            const uint32_t w6  = __shfl_sync(0xffffffffu, w_raw[r], lane_w6);
+            acc[r] += ptq1_dot16_swar(
+                w01, w2, w6, sel_w01, sh_b2, sh_bq, pow3_qh,
+                p0, p1, p2, p3, p4, q0, q1, q2, q3, q4, yh);
+        }
+    }
+
+    // Tail for nblocks % 4 != 0 (e.g. K = 128, 256, 384, 640): all 32 lanes stay active for shfl.
+    if (ib0 < nblocks) {
+        const bool active = (ib0 + grp) < nblocks;
+        const int ib = active ? (ib0 + grp) : (nblocks - 1);
+        const XT* xb = x + (size_t)ib * 128;
+
+        const float2 p0 = ptq1_load2(xb + 0 * 16 + 2 * it);
+        const float2 p1 = ptq1_load2(xb + 1 * 16 + 2 * it);
+        const float2 p2 = ptq1_load2(xb + 2 * 16 + 2 * it);
+        const float2 p3 = ptq1_load2(xb + 3 * 16 + 2 * it);
+        const float2 p4 = ptq1_load2(xb + 4 * 16 + 2 * it);
+        const float q0 = ptq1_load1(xb + 80 + 0 * 8 + it);
+        const float q1 = ptq1_load1(xb + 80 + 1 * 8 + it);
+        const float q2 = ptq1_load1(xb + 80 + 2 * 8 + it);
+        const float q3 = ptq1_load1(xb + 80 + 3 * 8 + it);
+        const float q4 = ptq1_load1(xb + 80 + 4 * 8 + it);
+        const float yh = ptq1_load1(xb + 120 + it);
+
+        const size_t blk_u32_off = (size_t)ib * 7 + (size_t)it;
+        uint32_t w_raw[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            w_raw[r] = (it < 7) ? __ldg(row_u32[r] + blk_u32_off) : 0u;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint32_t w01 = __shfl_sync(0xffffffffu, w_raw[r], lane_w01);
+            const uint32_t w2  = __shfl_sync(0xffffffffu, w_raw[r], lane_w2);
+            const uint32_t w6  = __shfl_sync(0xffffffffu, w_raw[r], lane_w6);
+            const float contrib = ptq1_dot16_swar(
+                w01, w2, w6, sel_w01, sh_b2, sh_bq, pow3_qh,
+                p0, p1, p2, p3, p4, q0, q1, q2, q3, q4, yh);
+            if (active) {
+                acc[r] += contrib;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        float v = acc[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0 && row0 + r < nrows) {
+            qstore(&y[row0 + r], v);
+        }
+    }
+}
+
+// Small-batch (M = 2..8) fused PTQ1_0 GEMM/GEMV with M_TILE in {2, 4} and gridDim.y tiling:
+// Zero shared memory, zero CTA barriers! Hoists ALL M_TILE activation loads into registers
+// ONCE per 4-block K-iteration (reused across all NR rows), and unpacks each weight row's
+// 16 trits ONCE per block (reused across all M_TILE tokens).
+template <typename XT, int M_TILE, int NR>
+__device__ __forceinline__ void ptq1_0_fused_matmul_tile_core(
+    const int nrows,
+    const int ncols,
+    const int b_size,
+    const uint8_t* __restrict__ wq,
+    const XT* __restrict__ x,
+    XT* __restrict__ y
+) {
+    const int warp_id = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int warps_per_cta = (int)blockDim.x >> 5;
+    const int row0 = ((int)blockIdx.x * warps_per_cta + warp_id) * NR;
+    const int m0 = (int)blockIdx.y * M_TILE;
+    if (row0 >= nrows || m0 >= b_size) {
+        return;
+    }
+    const int m_cnt = (b_size - m0 < M_TILE) ? (b_size - m0) : M_TILE;
+
+    const int nblocks = ncols >> 7;
+    if (nblocks <= 0) {
+        return;
+    }
+    const size_t row_stride_u32 = (size_t)nblocks * 7;
+    const uint32_t* wq_u32 = reinterpret_cast<const uint32_t*>(wq);
+    const uint32_t* row_u32[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int cr = (row0 + r < nrows) ? (row0 + r) : (nrows - 1);
+        row_u32[r] = wq_u32 + (size_t)cr * row_stride_u32;
+    }
+
+    const int grp = lane >> 3;
+    const int it  = lane & 7;
+    const int base_lane = lane & 24;
+    const int lane_w01 = base_lane | (it >> 1);
+    const int lane_w2  = base_lane | (4 + (it >> 2));
+    const int lane_w6  = base_lane | 6;
+    const uint32_t sel_w01 = (it & 1) ? 0x4342u : 0x4140u;
+    const int sh_b2 = (it & 3) * 8;
+    const int sh_bq = (it & 1) * 8;
+    const uint32_t pow3_qh = (0x1B090301u >> ((it >> 1) * 8)) & 0xFFu;
+
+    float acc[NR][M_TILE];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) {
+            acc[r][m] = 0.0f;
+        }
+    }
+
+    for (int ib0 = 0; ib0 < nblocks; ib0 += 4) {
+        const bool active = (ib0 + grp) < nblocks;
+        const int ib = active ? (ib0 + grp) : (nblocks - 1);
+
+        // Hoist all M_TILE activation vectors into registers ONCE (reused across all NR rows!).
+        float2 xp0[M_TILE], xp1[M_TILE], xp2[M_TILE], xp3[M_TILE], xp4[M_TILE];
+        float  xq0[M_TILE], xq1[M_TILE], xq2[M_TILE], xq3[M_TILE], xq4[M_TILE], xyh[M_TILE];
+        #pragma unroll
+        for (int m = 0; m < M_TILE; ++m) {
+            const int cm = (m < m_cnt) ? (m0 + m) : (m0 + m_cnt - 1);
+            const XT* xb = x + (size_t)cm * ncols + (size_t)ib * 128;
+            xp0[m] = ptq1_load2(xb + 0 * 16 + 2 * it);
+            xp1[m] = ptq1_load2(xb + 1 * 16 + 2 * it);
+            xp2[m] = ptq1_load2(xb + 2 * 16 + 2 * it);
+            xp3[m] = ptq1_load2(xb + 3 * 16 + 2 * it);
+            xp4[m] = ptq1_load2(xb + 4 * 16 + 2 * it);
+            xq0[m] = ptq1_load1(xb + 80 + 0 * 8 + it);
+            xq1[m] = ptq1_load1(xb + 80 + 1 * 8 + it);
+            xq2[m] = ptq1_load1(xb + 80 + 2 * 8 + it);
+            xq3[m] = ptq1_load1(xb + 80 + 3 * 8 + it);
+            xq4[m] = ptq1_load1(xb + 80 + 4 * 8 + it);
+            xyh[m] = ptq1_load1(xb + 120 + it);
+        }
+
+        const size_t blk_u32_off = (size_t)ib * 7 + (size_t)it;
+        uint32_t w_raw[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            w_raw[r] = (it < 7) ? __ldg(row_u32[r] + blk_u32_off) : 0u;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint32_t w01 = __shfl_sync(0xffffffffu, w_raw[r], lane_w01);
+            const uint32_t w2  = __shfl_sync(0xffffffffu, w_raw[r], lane_w2);
+            const uint32_t w6  = __shfl_sync(0xffffffffu, w_raw[r], lane_w6);
+            const float d_half = 0.5f * __half2float(__ushort_as_half((uint16_t)(w6 >> 16)));
+
+            // Decode each trit plane ONCE and immediately FMA across all M_TILE tokens in registers!
+            float s[M_TILE];
+            uint32_t v01 = __byte_perm(w01, 0u, sel_w01);
+            {
+                const uint32_t p = v01 * 3u;
+                const uint32_t u = __vsub4(p, 0x01000100u);
+                v01 = p & 0x00FF00FFu;
+                const float wa = __uint_as_float((u << 22) & 0xC0000000u);
+                const float wb = __uint_as_float((u << 6)  & 0xC0000000u);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    s[m] = fmaf(wb, xp0[m].y, wa * xp0[m].x);
+                }
+            }
+            {
+                const uint32_t p = v01 * 3u;
+                const uint32_t u = __vsub4(p, 0x01000100u);
+                v01 = p & 0x00FF00FFu;
+                const float wa = __uint_as_float((u << 22) & 0xC0000000u);
+                const float wb = __uint_as_float((u << 6)  & 0xC0000000u);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    s[m] = fmaf(wb, xp1[m].y, fmaf(wa, xp1[m].x, s[m]));
+                }
+            }
+            {
+                const uint32_t p = v01 * 3u;
+                const uint32_t u = __vsub4(p, 0x01000100u);
+                v01 = p & 0x00FF00FFu;
+                const float wa = __uint_as_float((u << 22) & 0xC0000000u);
+                const float wb = __uint_as_float((u << 6)  & 0xC0000000u);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    s[m] = fmaf(wb, xp2[m].y, fmaf(wa, xp2[m].x, s[m]));
+                }
+            }
+            {
+                const uint32_t p = v01 * 3u;
+                const uint32_t u = __vsub4(p, 0x01000100u);
+                v01 = p & 0x00FF00FFu;
+                const float wa = __uint_as_float((u << 22) & 0xC0000000u);
+                const float wb = __uint_as_float((u << 6)  & 0xC0000000u);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    s[m] = fmaf(wb, xp3[m].y, fmaf(wa, xp3[m].x, s[m]));
+                }
+            }
+            {
+                const uint32_t p = v01 * 3u;
+                const uint32_t u = __vsub4(p, 0x01000100u);
+                const float wa = __uint_as_float((u << 22) & 0xC0000000u);
+                const float wb = __uint_as_float((u << 6)  & 0xC0000000u);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    s[m] = fmaf(wb, xp4[m].y, fmaf(wa, xp4[m].x, s[m]));
+                }
+            }
+
+            uint32_t v2 = (w2 >> sh_b2) & 0xFFu;
+            const uint32_t bq = (((w6 >> sh_bq) & 0xFFu) * pow3_qh) & 0xFFu;
+            {
+                const uint32_t p = (v2 | (bq << 16)) * 3u;
+                const uint32_t u = __vsub4(p, 0x01000100u);
+                v2 = p & 0xFFu;
+                const float wa = __uint_as_float((u << 22) & 0xC0000000u);
+                const float wb = __uint_as_float((u << 6)  & 0xC0000000u);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    s[m] = fmaf(wb, xyh[m], fmaf(wa, xq0[m], s[m]));
+                }
+            }
+            {
+                const uint32_t p = v2 * 3u; v2 = p & 0xFFu;
+                const float w = __uint_as_float(((p >> 8) - 1u) << 30);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) { s[m] = fmaf(w, xq1[m], s[m]); }
+            }
+            {
+                const uint32_t p = v2 * 3u; v2 = p & 0xFFu;
+                const float w = __uint_as_float(((p >> 8) - 1u) << 30);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) { s[m] = fmaf(w, xq2[m], s[m]); }
+            }
+            {
+                const uint32_t p = v2 * 3u; v2 = p & 0xFFu;
+                const float w = __uint_as_float(((p >> 8) - 1u) << 30);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) { s[m] = fmaf(w, xq3[m], s[m]); }
+            }
+            {
+                const uint32_t p = v2 * 3u;
+                const float w = __uint_as_float(((p >> 8) - 1u) << 30);
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) { s[m] = fmaf(w, xq4[m], s[m]); }
+            }
+
+            if (active) {
+                #pragma unroll
+                for (int m = 0; m < M_TILE; ++m) {
+                    acc[r][m] = fmaf(s[m], d_half, acc[r][m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        if (row0 + r < nrows) {
+            #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+                if (m < m_cnt) {
+                    float v = acc[r][m];
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        v += __shfl_down_sync(0xffffffffu, v, off);
+                    }
+                    if (lane == 0) {
+                        qstore(&y[(size_t)(m0 + m) * nrows + row0 + r], v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_PTQ1_FUSED_DECODE(SFX, XT)                                                            \
+    extern "C" __global__ void __launch_bounds__(128) ptq1_0_fused_matvec_nr2_##SFX(                 \
+        const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
+        const XT* __restrict__ x, XT* __restrict__ y) {                                              \
+        ptq1_0_fused_matvec_core<XT, 2>(nrows, ncols, wq, x, y);                                     \
+    }                                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) ptq1_0_fused_matvec_nr4_##SFX(                 \
+        const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
+        const XT* __restrict__ x, XT* __restrict__ y) {                                              \
+        ptq1_0_fused_matvec_core<XT, 4>(nrows, ncols, wq, x, y);                                     \
+    }                                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) ptq1_0_fused_matmul_m2_##SFX(                  \
+        const int nrows, const int ncols, const int b_size, const uint8_t* __restrict__ wq,          \
+        const XT* __restrict__ x, XT* __restrict__ y) {                                              \
+        ptq1_0_fused_matmul_tile_core<XT, 2, 4>(nrows, ncols, b_size, wq, x, y);                     \
+    }                                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) ptq1_0_fused_matmul_m4_##SFX(                  \
+        const int nrows, const int ncols, const int b_size, const uint8_t* __restrict__ wq,          \
+        const XT* __restrict__ x, XT* __restrict__ y) {                                              \
+        ptq1_0_fused_matmul_tile_core<XT, 4, 4>(nrows, ncols, b_size, wq, x, y);                     \
+    }
+
+DEFINE_PTQ1_FUSED_DECODE(f32, float)
+DEFINE_PTQ1_FUSED_DECODE(bf16, __nv_bfloat16)
+DEFINE_PTQ1_FUSED_DECODE(f16, __half)
+
+
+
 
 
 
