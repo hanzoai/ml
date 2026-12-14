@@ -58,6 +58,28 @@ pub(crate) fn fast_mmq_enabled() -> bool {
     FAST_MMQ.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Enable/disable the native fused packed-ternary `PTQ1_0` decode kernel (`M = 1..=8`,
+/// enabled by default; override for A/B benchmarking or `ML_PTQ1_FUSED_DECODE=0`).
+static PTQ1_FUSED_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PTQ1_FUSED_DECODE_INIT: std::sync::Once = std::sync::Once::new();
+
+pub fn set_ptq1_fused_decode(enabled: bool) {
+    PTQ1_FUSED_DECODE_INIT.call_once(|| {});
+    PTQ1_FUSED_DECODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ptq1_fused_decode_enabled() -> bool {
+    PTQ1_FUSED_DECODE_INIT.call_once(|| {
+        if matches!(
+            crate::ml_env_var("ML_PTQ1_FUSED_DECODE", "HANZO_PTQ1_FUSED_DECODE").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        ) {
+            PTQ1_FUSED_DECODE.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    PTQ1_FUSED_DECODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaProfileSnapshot {
     pub dp4a_decode_ms: f64,
@@ -1010,6 +1032,112 @@ fn mul_mat_vec_iquant_dp4a(
     )
 }
 
+/// Native fused packed ternary `PTQ1_0` single-token (`b_size == 1`) and small-batch
+/// (`b_size in 2..=8`) GEMV/GEMM directly on `F32`/`BF16`/`F16` activations.
+///
+/// Reads `BlockPTQ1_0` (28 B / 128 trits) straight from global memory into registers with zero
+/// activation Q8 quantization, zero temporary workspace allocations, zero dense weight
+/// materialization, and exact FP32 accumulation.
+#[allow(clippy::too_many_arguments)]
+fn mul_mat_vec_ptq1_0_fused(
+    data: &PaddedCudaSlice,
+    rhs: &CudaStorage,
+    rhs_l: &crate::Layout,
+    ncols: usize,
+    nrows: usize,
+    b_size: usize,
+    dev: &CudaDevice,
+) -> Result<Option<CudaStorage>> {
+    if b_size == 0 || b_size > 8 || ncols == 0 || !ncols.is_multiple_of(128) || nrows == 0 {
+        return Ok(None);
+    }
+    let Some((o1, o2)) = rhs_l.contiguous_offsets() else {
+        return Ok(None);
+    };
+    if !o1.is_multiple_of(4) || o2 - o1 != b_size * ncols {
+        return Ok(None);
+    }
+    let dt_sfx = match rhs.dtype() {
+        crate::DType::F32 => "f32",
+        crate::DType::BF16 => "bf16",
+        crate::DType::F16 => "f16",
+        _ => return Ok(None),
+    };
+    const WARPS_PER_CTA: u32 = 4;
+    let (kernel_name, nr, grid_y): (String, u32, u32) = match b_size {
+        1 => {
+            let nr = if nrows <= 1024 { 2u32 } else { 4u32 };
+            (format!("ptq1_0_fused_matvec_nr{nr}_{dt_sfx}"), nr, 1)
+        }
+        2 => (format!("ptq1_0_fused_matmul_m2_{dt_sfx}"), 4, 1),
+        3..=8 => (
+            format!("ptq1_0_fused_matmul_m4_{dt_sfx}"),
+            4,
+            (b_size as u32).div_ceil(4),
+        ),
+        _ => unreachable!(),
+    };
+    let func = dev.get_or_load_func(&kernel_name, &hanzo_kernels::IQUANT_MMVQ)?;
+    let rows_per_cta = WARPS_PER_CTA * nr;
+    let cfg = cudarc::driver::LaunchConfig {
+        grid_dim: ((nrows as u32).div_ceil(rows_per_cta), grid_y, 1),
+        block_dim: (WARPS_PER_CTA * WARP_SIZE as u32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let nrows_i32 = nrows as i32;
+    let ncols_i32 = ncols as i32;
+    let bsize_i32 = b_size as i32;
+
+    match rhs.dtype() {
+        crate::DType::F32 => {
+            let x = rhs.as_cuda_slice::<f32>()?.slice(o1..o2);
+            let dst = unsafe { dev.alloc::<f32>(nrows * b_size)? };
+            let mut builder = func.builder();
+            builder.arg(&nrows_i32);
+            builder.arg(&ncols_i32);
+            if b_size > 1 {
+                builder.arg(&bsize_i32);
+            }
+            builder.arg(&data.inner);
+            builder.arg(&x);
+            builder.arg(&dst);
+            unsafe { builder.launch(cfg) }.w()?;
+            Ok(Some(CudaStorage::wrap_cuda_slice(dst, dev.clone())))
+        }
+        crate::DType::BF16 => {
+            let x = rhs.as_cuda_slice::<bf16>()?.slice(o1..o2);
+            let dst = unsafe { dev.alloc::<bf16>(nrows * b_size)? };
+            let mut builder = func.builder();
+            builder.arg(&nrows_i32);
+            builder.arg(&ncols_i32);
+            if b_size > 1 {
+                builder.arg(&bsize_i32);
+            }
+            builder.arg(&data.inner);
+            builder.arg(&x);
+            builder.arg(&dst);
+            unsafe { builder.launch(cfg) }.w()?;
+            Ok(Some(CudaStorage::wrap_cuda_slice(dst, dev.clone())))
+        }
+        crate::DType::F16 => {
+            let x = rhs.as_cuda_slice::<f16>()?.slice(o1..o2);
+            let dst = unsafe { dev.alloc::<f16>(nrows * b_size)? };
+            let mut builder = func.builder();
+            builder.arg(&nrows_i32);
+            builder.arg(&ncols_i32);
+            if b_size > 1 {
+                builder.arg(&bsize_i32);
+            }
+            builder.arg(&data.inner);
+            builder.arg(&x);
+            builder.arg(&dst);
+            unsafe { builder.launch(cfg) }.w()?;
+            Ok(Some(CudaStorage::wrap_cuda_slice(dst, dev.clone())))
+        }
+        _ => unreachable!(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mul_mat_via_q8_1(
     data: &PaddedCudaSlice,
@@ -1841,6 +1969,58 @@ impl QCudaStorage {
         // (decode m=1 and prefill m>1), exact w.r.t. the CPU reference, and the only way these types
         // matmul on CUDA until a native mmvq kernel lands. ONE predicate, gated here, one fallback path.
         if !Self::has_native_q8_1_matmul(self.dtype) {
+            // Native fused packed ternary PTQ1_0 decode (M = 1..=8): reads BlockPTQ1_0 directly
+            // with zero Q8 activation quantization, zero temporary allocations, and exact FP32
+            // accumulation.
+            if self.dtype == GgmlDType::PTQ1_0
+                && self_shape.rank() == 2
+                && ptq1_fused_decode_enabled()
+            {
+                let (nrows, ncols) = self_shape.dims2()?;
+                let bm_opt = match layout.shape().dims() {
+                    [b, m, k] if *k == ncols => Some(b * m),
+                    [b, k] if *k == ncols => Some(*b),
+                    _ => None,
+                };
+                if let Some(b_size) = bm_opt {
+                    let fused_limit = if FORCE_DMMV.load(std::sync::atomic::Ordering::Relaxed) {
+                        1
+                    } else {
+                        8
+                    };
+                    if (1..=fused_limit).contains(&b_size) {
+                        let t0 = if cuda_profile_enabled() {
+                            crate::backend::BackendDevice::synchronize(&self.device)?;
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        if let Some(out) = mul_mat_vec_ptq1_0_fused(
+                            &self.data,
+                            storage,
+                            layout,
+                            ncols,
+                            nrows,
+                            b_size,
+                            self.device(),
+                        )? {
+                            if let Some(t0) = t0 {
+                                crate::backend::BackendDevice::synchronize(&self.device)?;
+                                PROF_DP4A_DECODE_NS.fetch_add(
+                                    t0.elapsed().as_nanos() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                PROF_DP4A_DECODE_CALLS
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let mut out_shape = layout.shape().dims().to_vec();
+                            out_shape.pop();
+                            out_shape.push(nrows);
+                            return Ok((out, out_shape.into()));
+                        }
+                    }
+                }
+            }
             // SotA native i-quant DECODE: codebook-decode the weight to int8 grid magnitudes and dp4a
             // against the q8_1-quantized activation directly (no dequant->f32 round-trip) -- the CUDA
             // twin of the ROCm `qdp4a<IQ*>` 2.27x lever. Only the decode/vec shape (small b*m) takes
@@ -4058,7 +4238,8 @@ mod test {
                         let row_cuda =
                             CudaStorage::wrap_cuda_slice(dev.clone_htod(row_inp)?, dev.clone());
                         let row_l = crate::Layout::contiguous((1usize, k));
-                        let (row_out, _) = qcuda.fwd(&self_shape, &row_cuda, &row_l)?;
+                        let (row_out, _) =
+                            qcuda.mul_mat_vec_iquant(&self_shape, &row_cuda, &row_l)?;
                         let row_got = dev.clone_dtoh(&row_out.as_cuda_slice::<f32>()?.as_view())?;
                         for j in 0..n {
                             assert_eq!(

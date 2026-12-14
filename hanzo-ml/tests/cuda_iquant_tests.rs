@@ -807,15 +807,20 @@ fn cuda_bonsai2_q1_pq2_ptq1_comprehensive_oracle() {
                     .unwrap()
                     .to_vec1::<f32>()
                     .unwrap();
-                let x_rt: Vec<f32> = q8_1_roundtrip_f16d(
-                    &x_in
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .flatten_all()
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap(),
-                );
+                let x_in_f32: Vec<f32> = x_in
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let x_rt: Vec<f32> = if dtype == GgmlDType::PTQ1_0 {
+                    // PTQ1_0 single-token decode computes directly against exact FP32/BF16/F16
+                    // activations (no Q8_1/f16-scale quantization error).
+                    x_in_f32
+                } else {
+                    q8_1_roundtrip_f16d(&x_in_f32)
+                };
                 let mut max_err = 0f32;
                 let mut max_ref = 0f32;
                 for r in 0..nout {
@@ -1242,24 +1247,41 @@ fn cuda_shared_iq_q8_sibling_matvec_parity() {
                     .unwrap();
 
             for proj in [&wq, &wk, &wv] {
-                let want = if m == 1 {
-                    proj.forward(&x_rot).unwrap()
-                } else {
-                    // At m=4, PQ2_0 QMatMul::forward may route to MMQ; compare against q8_sep (dp4a).
-                    proj.forward_iq_q8(&q8_sep).unwrap()
-                };
                 let got_sep = proj.forward_iq_q8(&q8_sep).unwrap();
                 let got_fused = proj.forward_iq_q8(&q8_fused).unwrap();
-
-                let v_want = want.flatten_all().unwrap().to_vec1::<f32>().unwrap();
                 let v_sep = got_sep.flatten_all().unwrap().to_vec1::<f32>().unwrap();
                 let v_fused = got_fused.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-                for i in 0..v_want.len() {
-                    assert_eq!(
-                        v_sep[i].to_bits(),
-                        v_want[i].to_bits(),
-                        "{dtype:?} m={m} quantize_iq_q8 mismatch at {i}"
+
+                if m == 1 && dtype != GgmlDType::PTQ1_0 {
+                    // Non-PTQ1_0 dtypes route m=1 QMatMul::forward through the same Q8 dp4a kernel,
+                    // so forward(&x_rot) is bit-identical to forward_iq_q8(&q8_sep).
+                    let want = proj.forward(&x_rot).unwrap();
+                    let v_want = want.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    for i in 0..v_want.len() {
+                        assert_eq!(
+                            v_sep[i].to_bits(),
+                            v_want[i].to_bits(),
+                            "{dtype:?} m={m} quantize_iq_q8 mismatch at {i}"
+                        );
+                    }
+                } else if m == 1 && dtype == GgmlDType::PTQ1_0 {
+                    // PTQ1_0 QMatMul::forward runs the exact FP32 fused ternary decode kernel
+                    // (no Q8 activation quantization), so verify close numerical agreement.
+                    let want = proj.forward(&x_rot).unwrap();
+                    let v_want = want.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    let scale = v_want.iter().fold(0f32, |a, &b| a.max(b.abs())).max(1e-6);
+                    let max_diff = v_want
+                        .iter()
+                        .zip(&v_sep)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    assert!(
+                        max_diff <= 0.05 * scale + 1e-3,
+                        "PTQ1_0 m=1 fused vs iq_q8 max_diff={max_diff:.3e} scale={scale:.3e}"
                     );
+                }
+
+                for i in 0..v_sep.len() {
                     assert_eq!(
                         v_fused[i].to_bits(),
                         v_sep[i].to_bits(),
