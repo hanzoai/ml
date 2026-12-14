@@ -79,3 +79,4 @@ pub mod ple_ngram;
 pub mod rope;
 pub mod route;
 pub mod zen6;
+pub mod zen7;

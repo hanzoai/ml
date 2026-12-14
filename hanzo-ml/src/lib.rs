@@ -110,7 +110,9 @@ mod variable;
 pub mod vulkan_backend;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
+pub mod zen;
 pub mod zen6;
+pub mod zen7;
 
 #[cfg(feature = "cudnn")]
 pub use cuda_backend::cudnn;
