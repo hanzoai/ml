@@ -344,7 +344,12 @@ impl Zen7Model {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let vb_layers = vb.pp("model.layers");
         for i in 0..cfg.num_hidden_layers {
-            layers.push(Zen7Layer::new(cfg, i, Arc::clone(&rotary), vb_layers.pp(i))?);
+            layers.push(Zen7Layer::new(
+                cfg,
+                i,
+                Arc::clone(&rotary),
+                vb_layers.pp(i),
+            )?);
         }
         let head_mixer = HyperStreamMixer::new(
             cfg.num_streams,
@@ -584,8 +589,12 @@ mod tests {
             (2, cfg.linear_num_value_heads * cfg.linear_value_head_dim),
             &dev,
         )?)?;
-        let res = LowRankSparseResidual::low_rank(u_var.as_tensor().clone(), v_var.as_tensor().clone(), 1.0)?
-            .with_sparse(vec![0, 3], vec![1, 2], vec![0.2, -0.15])?;
+        let res = LowRankSparseResidual::low_rank(
+            u_var.as_tensor().clone(),
+            v_var.as_tensor().clone(),
+            1.0,
+        )?
+        .with_sparse(vec![0, 3], vec![1, 2], vec![0.2, -0.15])?;
         let mut bundle = Zen7ResidualBundle::new();
         bundle.insert(2, ResidualTarget::LinearAttnOut, res);
         model.mount_residual_bundle(bundle);
@@ -622,13 +631,8 @@ mod tests {
         let mut c0 = model.new_cache();
         let stock = model.forward(&ids, &[0], &mut c0)?;
 
-        let mixer = LoopRecurrenceMixer::new(
-            1,
-            3,
-            3,
-            Tensor::from_vec(vec![0.0f32, 0.5], 2, &dev)?,
-            None,
-        )?;
+        let mixer =
+            LoopRecurrenceMixer::new(1, 3, 3, Tensor::from_vec(vec![0.0f32, 0.5], 2, &dev)?, None)?;
         model.attach_loop_mixer(mixer);
 
         // passes=1 must match stock bit-for-bit.
@@ -680,7 +684,8 @@ mod tests {
         let base_logits = model.forward(&ids, &[0], &mut c0)?;
 
         // Mount an MVCC SparseMemoryOverlay overriding all 64 table rows with +0.5.
-        let mut ov = SparseMemoryOverlay::new(cfg.ple_head_width, cfg.ple_num_rows, DType::F32, &dev)?;
+        let mut ov =
+            SparseMemoryOverlay::new(cfg.ple_head_width, cfg.ple_num_rows, DType::F32, &dev)?;
         let val = Tensor::full(0.5f32, cfg.ple_head_width, &dev)?;
         for r in 0..cfg.ple_num_rows as u32 {
             ov.write_row(r, &val)?;
@@ -701,4 +706,3 @@ mod tests {
         Ok(())
     }
 }
-

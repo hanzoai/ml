@@ -24,9 +24,9 @@ pub use crate::zen6::{
 /// Multi-stream Hyper-Connections DSL kernels.
 pub mod hyper {
     pub use crate::zen6::{
-        hyper_combine, hyper_combine_gated, hyper_combine_gated_run, hyper_combine_run,
-        hyper_mean, hyper_mean_run, hyper_rms_norm, hyper_rms_norm_run, hyper_silu_div,
-        hyper_silu_div_run, hyper_split_silu_inj, hyper_split_silu_inj_run,
+        hyper_combine, hyper_combine_gated, hyper_combine_gated_run, hyper_combine_run, hyper_mean,
+        hyper_mean_run, hyper_rms_norm, hyper_rms_norm_run, hyper_silu_div, hyper_silu_div_run,
+        hyper_split_silu_inj, hyper_split_silu_inj_run,
     };
 }
 

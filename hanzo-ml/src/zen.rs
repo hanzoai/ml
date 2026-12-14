@@ -245,7 +245,9 @@ pub mod hyper {
     /// `[batch, seq, n_streams, hidden]`.
     pub fn expand_streams(e: &Tensor, n_streams: usize) -> Result<Tensor> {
         let (b, s, h) = e.dims3()?;
-        e.unsqueeze(2)?.broadcast_as((b, s, n_streams, h))?.contiguous()
+        e.unsqueeze(2)?
+            .broadcast_as((b, s, n_streams, h))?
+            .contiguous()
     }
 
     /// Per-stream RMSNorm over `[batch, seq, n_streams, hidden]` with `[n_streams, hidden]` weights.
@@ -443,17 +445,21 @@ pub mod residual {
             if !self.sparse_vals.is_empty() {
                 // Gather active input columns, scale by sparse vals, and scatter-add into rows.
                 let dev = x.device();
-                let cols_t = Tensor::from_vec(self.sparse_cols.clone(), self.sparse_cols.len(), dev)?;
-                let vals_t = Tensor::from_vec(self.sparse_vals.clone(), (1, self.sparse_vals.len()), dev)?;
-                let rows_t = Tensor::from_vec(self.sparse_rows.clone(), self.sparse_rows.len(), dev)?;
+                let cols_t =
+                    Tensor::from_vec(self.sparse_cols.clone(), self.sparse_cols.len(), dev)?;
+                let vals_t =
+                    Tensor::from_vec(self.sparse_vals.clone(), (1, self.sparse_vals.len()), dev)?;
+                let rows_t =
+                    Tensor::from_vec(self.sparse_rows.clone(), self.sparse_rows.len(), dev)?;
                 // x_sel: [leading, nnz]
                 let x_sel = x_f32.index_select(&cols_t, 1)?.broadcast_mul(&vals_t)?;
                 let zeros = Tensor::zeros((leading, n_out), DType::F32, dev)?;
                 // Build dense sparse contribution via index_add along dim 1 on transposed [n_out, leading].
-                let sparse_t = zeros
-                    .t()?
-                    .contiguous()?
-                    .index_add(&rows_t, &x_sel.t()?.contiguous()?, 0)?;
+                let sparse_t =
+                    zeros
+                        .t()?
+                        .contiguous()?
+                        .index_add(&rows_t, &x_sel.t()?.contiguous()?, 0)?;
                 dy = (dy + sparse_t.t()?)?;
             }
             let mut out_dims = orig_dims[..orig_dims.len() - 1].to_vec();
@@ -484,28 +490,62 @@ mod tests {
 
     #[test]
     fn zen_generations_are_ordered_and_orthogonal() {
-        assert_eq!(ZenGeneration::from_model_id("zenlm/zen7-coder-nvfp4"), Some(ZenGeneration::Zen7));
-        assert_eq!(ZenGeneration::from_model_id("zen6-flash"), Some(ZenGeneration::Zen6));
-        assert_eq!(ZenGeneration::from_model_id("zen5-max"), Some(ZenGeneration::Zen5));
-        assert_eq!(ZenGeneration::from_model_id("zen4-next"), Some(ZenGeneration::Zen4));
-        assert_eq!(ZenGeneration::from_model_id("zen3-omni"), Some(ZenGeneration::Zen3));
-        assert_eq!(ZenGeneration::from_model_id("zen2"), Some(ZenGeneration::Zen2));
-        assert_eq!(ZenGeneration::from_model_id("zen1"), Some(ZenGeneration::Zen1));
+        assert_eq!(
+            ZenGeneration::from_model_id("zenlm/zen7-coder-nvfp4"),
+            Some(ZenGeneration::Zen7)
+        );
+        assert_eq!(
+            ZenGeneration::from_model_id("zen6-flash"),
+            Some(ZenGeneration::Zen6)
+        );
+        assert_eq!(
+            ZenGeneration::from_model_id("zen5-max"),
+            Some(ZenGeneration::Zen5)
+        );
+        assert_eq!(
+            ZenGeneration::from_model_id("zen4-next"),
+            Some(ZenGeneration::Zen4)
+        );
+        assert_eq!(
+            ZenGeneration::from_model_id("zen3-omni"),
+            Some(ZenGeneration::Zen3)
+        );
+        assert_eq!(
+            ZenGeneration::from_model_id("zen2"),
+            Some(ZenGeneration::Zen2)
+        );
+        assert_eq!(
+            ZenGeneration::from_model_id("zen1"),
+            Some(ZenGeneration::Zen1)
+        );
 
         let c6 = ZenGeneration::Zen6.capabilities();
         let c7 = ZenGeneration::Zen7.capabilities();
-        assert!(c6.hyper_connections && c6.gated_deltanet && c6.ple_ngram && c6.qsa_sparse_attention);
-        assert!(!c6.mode_programmable_memory && !c6.compressed_deltas && !c6.loop_in_middle_recurrence);
-        assert!(c7.mode_programmable_memory && c7.compressed_deltas && c7.loop_in_middle_recurrence);
+        assert!(
+            c6.hyper_connections && c6.gated_deltanet && c6.ple_ngram && c6.qsa_sparse_attention
+        );
+        assert!(
+            !c6.mode_programmable_memory && !c6.compressed_deltas && !c6.loop_in_middle_recurrence
+        );
+        assert!(
+            c7.mode_programmable_memory && c7.compressed_deltas && c7.loop_in_middle_recurrence
+        );
     }
 
     #[test]
     fn low_rank_sparse_residual_matches_dense_and_preserves_batch_parity() -> crate::Result<()> {
         let dev = Device::Cpu;
         let u = Tensor::from_vec(vec![0.5f32, -0.2, 0.3, 0.1, -0.4, 0.7], (3, 2), &dev)?;
-        let v = Tensor::from_vec(vec![0.2f32, 0.4, -0.1, 0.6, -0.3, 0.5, 0.2, -0.2], (2, 4), &dev)?;
-        let res = LowRankSparseResidual::low_rank(u.clone(), v.clone(), 0.5)?
-            .with_sparse(vec![0, 2], vec![1, 3], vec![1.25, -0.75])?;
+        let v = Tensor::from_vec(
+            vec![0.2f32, 0.4, -0.1, 0.6, -0.3, 0.5, 0.2, -0.2],
+            (2, 4),
+            &dev,
+        )?;
+        let res = LowRankSparseResidual::low_rank(u.clone(), v.clone(), 0.5)?.with_sparse(
+            vec![0, 2],
+            vec![1, 3],
+            vec![1.25, -0.75],
+        )?;
 
         // Dense reference: 0.5 * U @ V + S
         let mut s_dense = vec![0.0f32; 3 * 4];
@@ -524,7 +564,10 @@ mod tests {
 
         let err_ref = (yb.clone() - ref_b)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(err_ref < 1e-6, "dense ref diff {err_ref}");
-        let err_batch = (yb.narrow(0, 0, 1)? - y0)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let err_batch = (yb.narrow(0, 0, 1)? - y0)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
         assert!(err_batch < 1e-6, "batch parity diff {err_batch}");
         Ok(())
     }

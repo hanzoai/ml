@@ -32,14 +32,18 @@ fn silu(x: &Tensor) -> Result<Tensor> {
 
 fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     let x32 = x.to_dtype(DType::F32)?;
-    let inv = (x32.sqr()?.sum_keepdim(D::Minus1)? + eps)?.sqrt()?.recip()?;
+    let inv = (x32.sqr()?.sum_keepdim(D::Minus1)? + eps)?
+        .sqrt()?
+        .recip()?;
     x32.broadcast_mul(&inv)?.to_dtype(x.dtype())
 }
 
 fn rms_norm_weight(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     let dtype = x.dtype();
     let x32 = x.to_dtype(DType::F32)?;
-    let inv = (x32.sqr()?.mean_keepdim(D::Minus1)? + eps)?.sqrt()?.recip()?;
+    let inv = (x32.sqr()?.mean_keepdim(D::Minus1)? + eps)?
+        .sqrt()?
+        .recip()?;
     x32.broadcast_mul(&inv)?
         .broadcast_mul(&weight.to_dtype(DType::F32)?)?
         .to_dtype(dtype)
@@ -182,11 +186,7 @@ impl HyperConnectionBranch {
         Ok(Self { mixer, inject })
     }
 
-    pub fn apply(
-        &self,
-        x: &Tensor,
-        f: impl FnOnce(&Tensor) -> Result<Tensor>,
-    ) -> Result<Tensor> {
+    pub fn apply(&self, x: &Tensor, f: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
         let xn = self.mixer.norm(x)?;
         let (b, s, n, h) = xn.dims4()?;
         let flat = xn.reshape((b, s, n * h))?;
@@ -210,12 +210,7 @@ pub struct PartialRotaryEmbedding {
 }
 
 impl PartialRotaryEmbedding {
-    pub fn new(
-        rot_dim: usize,
-        max_seq_len: usize,
-        theta: f64,
-        device: &Device,
-    ) -> Result<Self> {
+    pub fn new(rot_dim: usize, max_seq_len: usize, theta: f64, device: &Device) -> Result<Self> {
         let half_rot = rot_dim / 2;
         let inv_freq: Vec<f32> = (0..rot_dim)
             .step_by(2)
@@ -234,7 +229,11 @@ impl PartialRotaryEmbedding {
     }
 
     /// Return `(cos, sin)` of shape `[batch, seq_len, half_rot]` for per-sequence start offsets.
-    pub fn cos_sin_for_offsets(&self, offsets: &[usize], seq_len: usize) -> Result<(Tensor, Tensor)> {
+    pub fn cos_sin_for_offsets(
+        &self,
+        offsets: &[usize],
+        seq_len: usize,
+    ) -> Result<(Tensor, Tensor)> {
         let mut cos_rows = Vec::with_capacity(offsets.len());
         let mut sin_rows = Vec::with_capacity(offsets.len());
         for &off in offsets {
@@ -253,13 +252,9 @@ impl PartialRotaryEmbedding {
         sin: &Tensor,
         eps: f64,
     ) -> Result<Tensor> {
-        if let Some(out) = hanzo_ml::zen::attention::try_qk_norm_partial_rope(
-            x,
-            weight,
-            cos,
-            sin,
-            eps as f32,
-        )? {
+        if let Some(out) =
+            hanzo_ml::zen::attention::try_qk_norm_partial_rope(x, weight, cos, sin, eps as f32)?
+        {
             return Ok(out);
         }
         let dtype = x.dtype();
@@ -300,10 +295,9 @@ impl AttentionKvCache {
 
     pub fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
         let (k_all, v_all) = match (&self.k, &self.v) {
-            (Some(prev_k), Some(prev_v)) => (
-                Tensor::cat(&[prev_k, k], 2)?,
-                Tensor::cat(&[prev_v, v], 2)?,
-            ),
+            (Some(prev_k), Some(prev_v)) => {
+                (Tensor::cat(&[prev_k, k], 2)?, Tensor::cat(&[prev_v, v], 2)?)
+            }
             _ => (k.clone(), v.clone()),
         };
         self.k = Some(k_all.clone());
@@ -587,12 +581,18 @@ impl GatedDeltaNetBlock {
         }
         let mixed_qkv = silu(&conv_acc)?.transpose(1, 2)?; // [B, S, conv_dim] F32
 
-        let q = mixed_qkv
-            .narrow(D::Minus1, 0, key_dim)?
-            .reshape((b, s, self.num_k_heads, self.head_k_dim))?;
-        let k = mixed_qkv
-            .narrow(D::Minus1, key_dim, key_dim)?
-            .reshape((b, s, self.num_k_heads, self.head_k_dim))?;
+        let q = mixed_qkv.narrow(D::Minus1, 0, key_dim)?.reshape((
+            b,
+            s,
+            self.num_k_heads,
+            self.head_k_dim,
+        ))?;
+        let k = mixed_qkv.narrow(D::Minus1, key_dim, key_dim)?.reshape((
+            b,
+            s,
+            self.num_k_heads,
+            self.head_k_dim,
+        ))?;
         let v = mixed_qkv
             .narrow(D::Minus1, 2 * key_dim, value_dim)?
             .reshape((b, s, self.num_v_heads, self.head_v_dim))?;
@@ -615,13 +615,16 @@ impl GatedDeltaNetBlock {
         };
 
         let beta = sigmoid(&beta_raw)?;
-        let dt_bias = self.dt_bias.to_dtype(DType::F32)?.reshape((1, 1, self.num_v_heads))?;
-        let neg_exp_a = self
-            .a_log
+        let dt_bias = self
+            .dt_bias
             .to_dtype(DType::F32)?
-            .exp()?
-            .neg()?
             .reshape((1, 1, self.num_v_heads))?;
+        let neg_exp_a =
+            self.a_log
+                .to_dtype(DType::F32)?
+                .exp()?
+                .neg()?
+                .reshape((1, 1, self.num_v_heads))?;
         let xa = alpha_raw.broadcast_add(&dt_bias)?;
         // Numerically stable softplus(xa) = max(xa, 0) + log(1 + exp(-|xa|))
         let abs_xa = xa.abs()?;
@@ -650,8 +653,8 @@ impl GatedDeltaNetBlock {
             let mut ys = Vec::with_capacity(s);
             for t in 0..s {
                 let qt = q_s.i((.., t, .., ..))?.contiguous()?; // [B, H, K]
-                let kt = k.i((.., t, .., ..))?.contiguous()?;   // [B, H, K]
-                let vt = v.i((.., t, .., ..))?.contiguous()?;   // [B, H, V]
+                let kt = k.i((.., t, .., ..))?.contiguous()?; // [B, H, K]
+                let vt = v.i((.., t, .., ..))?.contiguous()?; // [B, H, V]
                 let decay = g.i((.., t, ..))?.exp()?.unsqueeze(2)?.unsqueeze(3)?; // [B, H, 1, 1]
                 let bt = beta.i((.., t, ..))?.unsqueeze(2)?; // [B, H, 1]
                 state = state.broadcast_mul(&decay)?;
@@ -785,7 +788,8 @@ impl SparseMoeWithSharedBlock {
             &flat,
             self.shared_up_proj.forward(&flat)?,
         )?;
-        let sh_act = (silu(&sh_g.to_dtype(DType::F32)?)? * sh_u.to_dtype(DType::F32)?)?.to_dtype(dtype)?;
+        let sh_act =
+            (silu(&sh_g.to_dtype(DType::F32)?)? * sh_u.to_dtype(DType::F32)?)?.to_dtype(dtype)?;
         let sh_out = Zen7ResidualBundle::apply_if_present(
             residuals,
             layer_idx,
@@ -793,7 +797,8 @@ impl SparseMoeWithSharedBlock {
             &sh_act,
             self.shared_down_proj.forward(&sh_act)?,
         )?;
-        let sh_sig = sigmoid(&self.shared_gate.forward(&flat)?.to_dtype(DType::F32)?)?.to_dtype(dtype)?;
+        let sh_sig =
+            sigmoid(&self.shared_gate.forward(&flat)?.to_dtype(DType::F32)?)?.to_dtype(dtype)?;
         let shared = sh_out.broadcast_mul(&sh_sig)?;
 
         // Router logits + top-k selection
