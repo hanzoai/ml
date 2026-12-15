@@ -1030,10 +1030,11 @@ mod bufpool_key_invariant {
     }
 }
 
-// Cap the idle (free, unreferenced) pool so a workload that touches many distinct large size-classes
-// can't retain them all forever. reclaim() destroys real device buffers once free exceeds this. The
-// peak working set of a forward fits well under this; it only bounds the long tail. ~12 GiB.
-const POOL_FREE_CAP_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+// Cap the idle (free, unreferenced) pool so a workload that touches many distinct size-classes
+// (e.g. variable-length decision/attention requests) cannot hoard tens of GiB of unified RAM.
+// reclaim() destroys real device buffers once idle free bytes exceed this cap (2 GiB default;
+// override via `ML_VK_POOL_CAP_GB` / `HANZO_VK_POOL_CAP_GB`).
+const POOL_FREE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 // Idle bytes a trim keeps ([`VulkanDevice::trim`]): ROCm's `POOL_IDLE_BYTES`, 1 GiB.
 const TRIM_KEEP_BYTES: u64 = 1024 * 1024 * 1024;
@@ -7280,28 +7281,19 @@ impl VulkanDevice {
         }
     }
 
-    // Idle buffer-pool cap, sized to the device rather than a fixed constant. Returns 60% of the
-    // largest DEVICE_LOCAL heap, floored at the legacy `POOL_FREE_CAP_BYTES` so constrained GPUs keep
-    // their prior behaviour and only large-memory (UMA) devices raise it. The pool never holds more
-    // than the workload actually allocates and frees; this cap only decides when idle buffers are
-    // destroyed, so a generous value on a big-memory box merely retains the reusable working set.
+    // Idle buffer-pool cap. Defaults to `POOL_FREE_CAP_BYTES` (2 GiB) so small/medium co-hosted
+    // models on large UMA systems (128 GiB Strix Halo / GB10 / Apple Silicon) do not retain tens
+    // of GiB of unreferenced exact-size buffers and starve peer models. Callers that want a larger
+    // idle pool can explicitly set `ML_VK_POOL_CAP_GB` / `HANZO_VK_POOL_CAP_GB`.
     fn pool_free_cap(&self) -> u64 {
-        // Explicit override (GiB) for A/B measurement and constrained deployments.
+        // Explicit override (GiB) for A/B measurement and custom deployments.
         if let Some(gb) = crate::ml_env_var("ML_VK_POOL_CAP_GB", "HANZO_VK_POOL_CAP_GB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
         {
             return gb * 1024 * 1024 * 1024;
         }
-        let mp = &self.inner.mem_props;
-        let mut biggest_device_local = 0u64;
-        for h in 0..mp.memory_heap_count as usize {
-            let heap = mp.memory_heaps[h];
-            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                biggest_device_local = biggest_device_local.max(heap.size);
-            }
-        }
-        (biggest_device_local / 5 * 3).max(POOL_FREE_CAP_BYTES)
+        POOL_FREE_CAP_BYTES
     }
 
     // Allocate an f32 storage holding `count` elements (uninitialized device memory).
