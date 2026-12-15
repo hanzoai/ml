@@ -3302,29 +3302,33 @@ impl crate::CustomOp1 for QTensor {
 }
 
 /// Dense (non-quantized) matmul `xs @ w^T` for the `Tensor`/`TensorF16` `QMatMul` variants, where
-/// the stored weight `w` is `[n, k]` and `xs` is `[.., k]`. On ROCm at decode (a single-row matvec)
-/// this computes the result as `sum_k(xs[k] * w[n, k])` via pooled broadcast-mul + reduce instead of
-/// rocBLAS `gemm_ex`. rocBLAS's GEMM dispatch records a vendor-specific PM4 indirect-buffer packet
-/// that WSL's HSA thunk rejects on hipGraph replay (`VendorSpecificAqlToPm4` assert), so a captured
-/// decode forward containing one (e.g. the MoE F32 router gate) corrupts/aborts on replay. The
-/// reduce path uses only ops already exercised under capture (RMSNorm etc.), so it replays cleanly,
-/// and at M=1 a GEMV-as-reduce is as cheap as the GEMM (it materializes only the `[n, k]` weight).
-/// Prefill (rows > 1, never graph-captured) keeps the rocBLAS GEMM. Non-ROCm devices are unchanged.
+/// the stored weight `w` is `[n, k]` and `xs` is `[.., k]`. On ROCm at decode (up to `MMV_ROWS`
+/// activation rows: one sequence, a batched decode step, a short verify block) this runs the
+/// `dense_gemv` kernel, which reads the weight once for all rows, instead of rocBLAS `gemm_ex`.
+/// rocBLAS's GEMM dispatch records a vendor-specific PM4 indirect-buffer packet that WSL's HSA thunk
+/// rejects on hipGraph replay (`VendorSpecificAqlToPm4` assert), so a captured decode forward
+/// containing one (e.g. the MoE F32 router gate) corrupts/aborts on replay; the gemv is capture-clean,
+/// and a rocBLAS tile at a handful of rows idles most of its lanes. Prefill keeps the rocBLAS GEMM.
+/// Non-ROCm devices are unchanged.
 fn dense_matmul(xs: &Tensor, w: &Tensor) -> Result<Tensor> {
     let k = *w.dims().last().unwrap();
     let rows = xs.elem_count() / k;
-    if rows == 1 && xs.device().is_rocm() {
+    #[cfg(feature = "rocm")]
+    let small_m = rows <= crate::rocm_backend::MMV_ROWS;
+    #[cfg(not(feature = "rocm"))]
+    let small_m = rows == 1;
+    if small_m && xs.device().is_rocm() {
         let n = w.dim(0)?;
         #[cfg(feature = "rocm")]
         {
             // Dense decode GEMV: read the [n,k] weight ONCE (warp/row dot) instead of materializing
             // and re-reading the broadcast_mul product. The activation is matched to the weight dtype
-            // (a [k] cast, negligible); the GEMV stays capture-clean (no rocBLAS).
+            // (a [rows,k] cast, negligible); the GEMV stays capture-clean (no rocBLAS).
             let d = match xs.device() {
                 Device::Rocm(d) => d.clone(),
                 _ => unreachable!(),
             };
-            let xs1 = xs.reshape((k,))?.to_dtype(w.dtype())?.contiguous()?;
+            let xs1 = xs.reshape((rows, k))?.to_dtype(w.dtype())?.contiguous()?;
             let w = w.contiguous()?;
             let w = packed(&w)?;
             let (wstore, _) = w.storage_and_layout();
@@ -3338,7 +3342,7 @@ fn dense_matmul(xs: &Tensor, w: &Tensor) -> Result<Tensor> {
                 crate::Storage::Rocm(r) => r,
                 _ => crate::bail!("dense_matmul: x not on rocm"),
             };
-            let y = d.dense_gemv(wr, xr, n, k)?;
+            let y = d.dense_gemv(wr, xr, rows, n, k)?;
             let mut dims = xs.dims().to_vec();
             *dims.last_mut().unwrap() = n;
             return crate::tensor::from_storage(
@@ -3478,12 +3482,18 @@ impl crate::Module for QMatMul {
                     unified_qt.is_some_and(|qt| qt.qmmq_capable()) && !wq.device.is_gfx1201();
                 #[cfg(not(feature = "rocm"))]
                 let qmmq_ok = false;
-                if rows == 1 && unified_qt.is_some() {
+                #[cfg(feature = "rocm")]
+                let small_m = rows <= crate::rocm_backend::MMV_ROWS;
+                #[cfg(not(feature = "rocm"))]
+                let small_m = rows == 1;
+                if small_m && unified_qt.is_some() {
                     // Decode: weights stay quantized in VRAM; the ONE native on-GPU quant matvec core
                     // dequantizes per-block on-the-fly (no dense f16 copy). Both cores (dp4a and
                     // scalar) take f16, bf16 or f32 activations and return the same dtype, so the
                     // model's working dtype is kept end-to-end with no cast pair around the matvec.
-                    // Only an exotic input dtype is cast to f16.
+                    // Only an exotic input dtype is cast to f16. Up to MMV_ROWS rows (a batched
+                    // decode step) share the one weight pass; a WMMA tile at that many rows idles
+                    // most of its lanes, and each row comes out bit-identical to decoding it alone.
                     let xs = match xs.dtype() {
                         DType::BF16 | DType::F16 | DType::F32 => xs.contiguous()?,
                         _ => xs.to_dtype(DType::F16)?.contiguous()?,
@@ -3501,7 +3511,7 @@ impl crate::Module for QMatMul {
                         };
                         #[cfg(feature = "rocm")]
                         {
-                            d.matvec_quant(unified_qt.unwrap(), wq, xr, *n, *k)?
+                            d.matvec_quant(unified_qt.unwrap(), wq, xr, rows, *n, *k)?
                         }
                         #[cfg(not(feature = "rocm"))]
                         {
@@ -3518,7 +3528,7 @@ impl crate::Module for QMatMul {
                         false,
                     ))
                 } else if let Some(qt) = unified_qt.filter(|_| qmmq_ok) {
-                    // Prefill (rows>1): native int8 WMMA gemm through the ONE unified core
+                    // Prefill (rows > MMV_ROWS): native int8 WMMA gemm through the ONE unified core
                     // (`qmmq_core<WTYPE>` in quant.hip). Weights stay quantized in VRAM (no resident
                     // dense f16, which would slow the memory-bound decode) and the MAC runs on the
                     // RDNA3 int8 matrix cores instead of rocBLAS. The SAME core covers the whole wired

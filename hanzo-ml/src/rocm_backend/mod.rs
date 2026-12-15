@@ -1094,6 +1094,12 @@ impl Act {
     }
 }
 
+/// Most activation rows the quantized matvec (`matvec_quant`) and the dense `dense_gemv` take in one
+/// launch. Up to this many rows (a batched decode step, a short verify block) read the weight once
+/// through the matvec cores, each row bit-identical to the single-row decode; more rows go to the
+/// tiled int8 WMMA GEMM (`qmmq_quant`) or rocBLAS. Mirrors `MMV_ROWS` in quant.hip.
+pub const MMV_ROWS: usize = 8;
+
 impl RocmDevice {
     /// UNIFIED native quant matvec (decode): `y[n] = W_q[n,k] · x[k]`, reading the GGML block
     /// format straight from VRAM for ANY wired quant type via the SINGLE `qmatvec_core<WTYPE>`.
@@ -1177,6 +1183,7 @@ impl RocmDevice {
         qt: RocmQuantType,
         wq: &RocmStorage,
         x: &RocmStorage,
+        m: usize,
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
@@ -1184,6 +1191,11 @@ impl RocmDevice {
         let elems = qt.block_elems();
         if k % elems != 0 {
             crate::bail!("matvec_quant({qt:?}): k={k} not a multiple of block size {elems}");
+        }
+        if m == 0 || m > MMV_ROWS {
+            crate::bail!(
+                "matvec_quant({qt:?}): {m} activation rows, the matvec takes 1..={MMV_ROWS}"
+            );
         }
         let wq_ptr = match &wq.slice {
             RocmStorageSlice::U8(m) => m.as_ptr(),
@@ -1195,39 +1207,52 @@ impl RocmDevice {
         // falls through to the scalar `qmatvec_core` below. ONE dp4a path, one scalar path, chosen
         // by `dp4a_active`.
         if qt.dp4a_active() {
-            return self.matvec_dp4a(qt, wq_ptr, x, n, k);
+            return self.matvec_dp4a(qt, wq_ptr, x, m, n, k);
         }
         let nrows = n as i32;
         let ncols = k as i32;
+        let mi = m as i32;
         // 256 threads = 8 warps = 8 output rows per block (one warp per row).
         let grid = rocm_rs::hip::Dim3::from((n.div_ceil(8)) as u32);
         let block = rocm_rs::hip::Dim3::from(256u32);
 
         macro_rules! launch_matvec {
             ($variant:ident, $ty:ty, $act:expr) => {{
-                let func = qt.decode_kernel($act);
                 let x_ptr = match &x.slice {
                     RocmStorageSlice::$variant(m) => m.as_ptr(),
                     _ => unreachable!(),
                 };
-                let out = self.alloc::<$ty>(n)?;
+                let out = self.alloc::<$ty>(m * n)?;
                 let out_ptr = out.as_ptr();
+                let nrows_p = &nrows as *const i32 as *mut std::ffi::c_void;
+                let ncols_p = &ncols as *const i32 as *mut std::ffi::c_void;
+                let mi_p = &mi as *const i32 as *mut std::ffi::c_void;
+                let wq_p = (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let x_p = (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let out_p = (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let func = qt.decode_kernel($act);
                 unsafe {
-                    launch_kernel(
-                        self,
-                        QuantKernel::NAME,
-                        QuantKernel::CODE,
-                        &func,
-                        grid,
-                        block,
-                        &mut [
-                            &nrows as *const i32 as *mut std::ffi::c_void,
-                            &ncols as *const i32 as *mut std::ffi::c_void,
-                            (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                        ],
-                    )?;
+                    if m == 1 {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &func,
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, wq_p, x_p, out_p],
+                        )?;
+                    } else {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &format!("{func}_mmv"),
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, mi_p, wq_p, x_p, out_p],
+                        )?;
+                    }
                 }
                 Ok(RocmStorage {
                     slice: RocmStorageSlice::$variant(out),
@@ -1260,6 +1285,7 @@ impl RocmDevice {
         qt: RocmQuantType,
         wq_ptr: *mut std::ffi::c_void,
         x: &RocmStorage,
+        m: usize,
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
@@ -1268,15 +1294,15 @@ impl RocmDevice {
         // Quantize the single activation row (m=1) to q8_1. Dispatch the quant kernel on x's dtype so
         // bf16 activations stay bf16 end-to-end (no bf16->f16 cast detour); both emit the SAME int8
         // xq + f16 xd. xs (the int block-sum) is allocated but unused -- the dp4a recomputes the sum.
-        let xq = self.alloc::<u8>(k)?;
-        let xd = self.alloc::<f16>(nblk)?;
-        let xs = self.alloc::<i32>(nblk)?;
+        let xq = self.alloc::<u8>(m * k)?;
+        let xd = self.alloc::<f16>(m * nblk)?;
+        let xs = self.alloc::<i32>(m * nblk)?;
         let xq_ptr = xq.as_ptr();
         let xd_ptr = xd.as_ptr();
         let xs_ptr = xs.as_ptr();
-        let mi = 1i32;
+        let mi = m as i32;
         let ki = k as i32;
-        let qgrid = rocm_rs::hip::Dim3::from((nblk.div_ceil(8)) as u32);
+        let qgrid = rocm_rs::hip::Dim3::from(((m * nblk).div_ceil(8)) as u32);
         let qblock = rocm_rs::hip::Dim3::from(256u32);
         let (act, x_ptr) = match &x.slice {
             RocmStorageSlice::F16(s) => (Act::F16, s.as_ptr()),
@@ -1318,25 +1344,37 @@ impl RocmDevice {
         macro_rules! launch_dp4a {
             ($variant:ident, $ty:ty) => {{
                 let func = qt.dp4a_decode_kernel(act);
-                let out = self.alloc::<$ty>(n)?;
+                let out = self.alloc::<$ty>(m * n)?;
                 let out_ptr = out.as_ptr();
+                let nrows_p = &nrows as *const i32 as *mut std::ffi::c_void;
+                let ncols_p = &ncols as *const i32 as *mut std::ffi::c_void;
+                let mi_p = &mi as *const i32 as *mut std::ffi::c_void;
+                let wq_p = (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let xq_p = (&xq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let xd_p = (&xd_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let out_p = (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
                 unsafe {
-                    launch_kernel(
-                        self,
-                        QuantKernel::NAME,
-                        QuantKernel::CODE,
-                        func,
-                        grid,
-                        block,
-                        &mut [
-                            &nrows as *const i32 as *mut std::ffi::c_void,
-                            &ncols as *const i32 as *mut std::ffi::c_void,
-                            (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&xq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&xd_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                        ],
-                    )?;
+                    if m == 1 {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            func,
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, wq_p, xq_p, xd_p, out_p],
+                        )?;
+                    } else {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &format!("{func}_mmv"),
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, mi_p, wq_p, xq_p, xd_p, out_p],
+                        )?;
+                    }
                 }
                 Ok(RocmStorage {
                     slice: RocmStorageSlice::$variant(out),
@@ -1600,12 +1638,17 @@ impl RocmDevice {
         &self,
         w: &RocmStorage,
         x: &RocmStorage,
+        m: usize,
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
         use hanzo_rocm_kernels::kernel::{KernelSource, QuantKernel};
+        if m == 0 || m > MMV_ROWS {
+            crate::bail!("dense_gemv: {m} activation rows, the gemv takes 1..={MMV_ROWS}");
+        }
         let n_i = n as i32;
         let k_i = k as i32;
+        let m_i = m as i32;
         // One block per output row (DGBLK=256 threads split the k-dot); see dense_gemv_core.
         let grid = rocm_rs::hip::Dim3::from(n as u32);
         let block = rocm_rs::hip::Dim3::from(256u32);
@@ -1619,24 +1662,36 @@ impl RocmDevice {
                     RocmStorageSlice::$variant(m) => m.as_ptr(),
                     other => crate::bail!("dense_gemv: x dtype {:?} != w dtype", other.dtype()),
                 };
-                let out = self.alloc::<$ty>(n)?;
+                let out = self.alloc::<$ty>(m * n)?;
                 let out_ptr = out.as_ptr();
+                let n_p = &n_i as *const i32 as *mut std::ffi::c_void;
+                let k_p = &k_i as *const i32 as *mut std::ffi::c_void;
+                let m_p = &m_i as *const i32 as *mut std::ffi::c_void;
+                let w_p = (&w_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let x_p = (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let out_p = (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
                 unsafe {
-                    launch_kernel(
-                        self,
-                        QuantKernel::NAME,
-                        QuantKernel::CODE,
-                        $func,
-                        grid,
-                        block,
-                        &mut [
-                            &n_i as *const i32 as *mut std::ffi::c_void,
-                            &k_i as *const i32 as *mut std::ffi::c_void,
-                            (&w_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                        ],
-                    )?;
+                    if m == 1 {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            $func,
+                            grid,
+                            block,
+                            &mut [n_p, k_p, w_p, x_p, out_p],
+                        )?;
+                    } else {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &format!("{}_mmv", $func),
+                            grid,
+                            block,
+                            &mut [n_p, k_p, m_p, w_p, x_p, out_p],
+                        )?;
+                    }
                 }
                 Ok(RocmStorage {
                     slice: RocmStorageSlice::$variant(out),
@@ -1663,7 +1718,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
-        self.matvec_quant(RocmQuantType::Q8_0, wq, x, n, k)
+        self.matvec_quant(RocmQuantType::Q8_0, wq, x, 1, n, k)
     }
 
     /// Back-compat thin wrapper: Q4_K decode via the unified core. Kept so existing callers/tests
@@ -1675,7 +1730,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
-        self.matvec_quant(RocmQuantType::Q4K, wq, x, n, k)
+        self.matvec_quant(RocmQuantType::Q4K, wq, x, 1, n, k)
     }
 
     /// Native Q8_0 quant GEMM (prefill): `Y[M,N] = X[M,K] (f16) * W[N,K]^T`, W kept Q8_0 in VRAM.
