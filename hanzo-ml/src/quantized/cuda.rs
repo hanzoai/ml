@@ -278,6 +278,63 @@ fn quantize_q8_1(
     Ok(())
 }
 
+fn quantize_q8_1_f32(
+    src: &CudaView<f32>,
+    dst: &mut CudaSlice<u8>,
+    dst_d_f32: &mut CudaSlice<f32>,
+    k: usize,
+    ky: usize,
+    dev: &CudaDevice,
+) -> Result<()> {
+    let kx_padded = pad(k, MATRIX_ROW_PADDING);
+    let num_blocks = ceil_div(kx_padded, CUDA_QUANTIZE_BLOCK_SIZE);
+
+    let total_rows = ky;
+    let q8_1_block_size = GgmlDType::Q8_1.block_size();
+    let q8_1_type_size = GgmlDType::Q8_1.type_size();
+
+    let num_blocks_per_row = kx_padded / q8_1_block_size;
+    let dst_row_size_bytes = num_blocks_per_row * q8_1_type_size;
+
+    const CHUNK_SIZE: usize = 65535;
+    let func = dev.get_or_load_func("quantize_q8_1_f32", &hanzo_kernels::QUANTIZED)?;
+
+    let mut rows_processed = 0;
+    while rows_processed < total_rows {
+        let remaining_rows = total_rows - rows_processed;
+        let rows_in_chunk = std::cmp::min(CHUNK_SIZE, remaining_rows);
+
+        let src_start_elem = rows_processed * k;
+        let src_num_elems = rows_in_chunk * k;
+        let src_chunk = src.slice(src_start_elem..(src_start_elem + src_num_elems));
+
+        let dst_start_byte = rows_processed * dst_row_size_bytes;
+        let dst_num_bytes = rows_in_chunk * dst_row_size_bytes;
+        let dst_chunk = dst.slice(dst_start_byte..(dst_start_byte + dst_num_bytes));
+
+        let d_start = rows_processed * num_blocks_per_row;
+        let d_num = rows_in_chunk * num_blocks_per_row;
+        let d_chunk = dst_d_f32.slice(d_start..(d_start + d_num));
+
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (num_blocks as u32, rows_in_chunk as u32, 1),
+            block_dim: (CUDA_QUANTIZE_BLOCK_SIZE as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        let mut builder = func.builder();
+        builder.arg(&src_chunk);
+        builder.arg(&dst_chunk);
+        builder.arg(&d_chunk);
+        barg!(builder, k as i32, kx_padded as i32);
+        unsafe { builder.launch(cfg) }.w()?;
+
+        rows_processed += rows_in_chunk;
+    }
+
+    Ok(())
+}
+
 fn dequantize_f32(
     data: &PaddedCudaSlice,
     dtype: GgmlDType,
@@ -1281,14 +1338,35 @@ fn indexed_moe_forward_fused_q8_1_input(
     let y_size_in_bytes = total_rows * dst_row_size_bytes;
     let mut input_quant = dev.alloc_zeros::<u8>(y_size_in_bytes)?;
 
+    let f32_scale_kernel = match w_dtype {
+        GgmlDType::Q3K => Some("indexed_moe_forward_q3k_q8_1_f32"),
+        GgmlDType::Q6K => Some("indexed_moe_forward_q6k_q8_1_f32"),
+        GgmlDType::Q8_0 => Some("indexed_moe_forward_q8_0_q8_1_f32"),
+        _ => None,
+    };
+
     let input_view = input.slice(0..);
-    quantize_q8_1(&input_view, &mut input_quant, k, total_rows, dev)?;
+    let input_d_f32 = if f32_scale_kernel.is_some() {
+        let mut d_f32 = dev.alloc_zeros::<f32>(total_rows * num_blocks_per_row)?;
+        quantize_q8_1_f32(
+            &input_view,
+            &mut input_quant,
+            &mut d_f32,
+            k,
+            total_rows,
+            dev,
+        )?;
+        Some(d_f32)
+    } else {
+        quantize_q8_1(&input_view, &mut input_quant, k, total_rows, dev)?;
+        None
+    };
 
     // output buffer
     let outsize = batch * topk * n;
     let out = dev.alloc_zeros::<f32>(outsize)?;
 
-    let kernel_name = match indexed_moe_kernel_name(w_dtype) {
+    let kernel_name = match f32_scale_kernel.or_else(|| indexed_moe_kernel_name(w_dtype)) {
         Some(name) => name,
         None => crate::bail!("unsupported dtype for indexed_moe_forward {w_dtype:?}"),
     };
@@ -1308,6 +1386,9 @@ fn indexed_moe_forward_fused_q8_1_input(
     let mut builder = func.builder();
     builder.arg(weight);
     builder.arg(&input_quant);
+    if let Some(d_f32) = &input_d_f32 {
+        builder.arg(d_f32);
+    }
     builder.arg(ids);
     builder.arg(&out);
 
@@ -4739,6 +4820,67 @@ mod test {
         let qt_unaligned = crate::quantized::QTensor::new(storage_unaligned, vec![n_elems - 8])?;
         let gpu_unaligned = qt_unaligned.dequantize(&dev_enum)?.to_vec1::<f32>()?;
         assert_eq!(gpu_unaligned, host[8..]);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_moe_batch1_vs_grouped_and_fp32_ref_parity() -> Result<()> {
+        let Ok(dev) = CudaDevice::new(0) else {
+            return Ok(());
+        };
+        let device = crate::Device::Cuda(dev);
+        let (experts, n, k, topk) = (8usize, 256usize, 512usize, 4usize);
+        let w_host: Vec<f32> = (0..experts * n * k)
+            .map(|i| (((i * 2654435761 % 997) as f32) / 997.0 - 0.5) * 0.2)
+            .collect();
+        let w_f32 = crate::Tensor::from_vec(w_host, (experts, n, k), &device)?;
+
+        let x1_host: Vec<f32> = (0..k)
+            .map(|i| (((i * 1103515245 + 12345) % 997) as f32 / 997.0 - 0.5) * 2.0)
+            .collect();
+        let x1 = crate::Tensor::from_vec(x1_host, (1, 1, k), &device)?;
+        let ids1 = crate::Tensor::from_vec(vec![0u32, 3, 5, 7], (1, topk), &device)?;
+
+        for &dt in &[
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8_0,
+        ] {
+            let qt = crate::quantized::QTensor::quantize(&w_f32, dt)?;
+            let w_deq = qt.dequantize(&device)?;
+            let y1 = qt.indexed_moe_forward(&x1, &ids1)?;
+
+            // Independent dequantized FP32 reference for each routed expert.
+            let x1_2d = x1.reshape((1, k))?;
+            for (slot, &exp_id) in [0usize, 3, 5, 7].iter().enumerate() {
+                let we = w_deq.narrow(0, exp_id, 1)?.reshape((n, k))?;
+                let y_ref = x1_2d.matmul(&we.t()?)?;
+                let y1_slot = y1.narrow(1, slot, 1)?.reshape((1, n))?;
+                let ref_err = (&y1_slot - &y_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                let ref_scale = y_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
+                assert!(
+                    ref_err / ref_scale < 0.02,
+                    "{dt:?} slot {slot}: rel err vs FP32 dequant ref = {:.4e}",
+                    ref_err / ref_scale
+                );
+            }
+
+            // Compare batch=1 (per-slot indexed_moe_forward) vs batch=2, 4, 8 (indexed_moe_grouped).
+            for &b in &[2usize, 4, 8] {
+                let xs: Vec<_> = (0..b).map(|_| x1.clone()).collect();
+                let idss: Vec<_> = (0..b).map(|_| ids1.clone()).collect();
+                let xb = crate::Tensor::cat(&xs, 0)?;
+                let idsb = crate::Tensor::cat(&idss, 0)?;
+                let yb = qt.indexed_moe_forward(&xb, &idsb)?;
+                let y0 = yb.narrow(0, 0, 1)?;
+                let max_diff = (&y1 - &y0)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    max_diff < 1e-5,
+                    "{dt:?} batch=1 vs batch={b}: indexed_moe parity max_diff={max_diff:.4e} >= 1e-5"
+                );
+            }
+        }
         Ok(())
     }
 }

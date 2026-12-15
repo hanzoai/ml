@@ -64,12 +64,12 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     char4 q;
-    q.x = roundf(xi.x*d_inv);
-    q.y = roundf(xi.y*d_inv);
-    q.z = roundf(xi.z*d_inv);
-    q.w = roundf(xi.w*d_inv);
+    q.x = (amax > 0.0f) ? (int8_t)roundf(xi.x*d_inv) : 0;
+    q.y = (amax > 0.0f) ? (int8_t)roundf(xi.y*d_inv) : 0;
+    q.z = (amax > 0.0f) ? (int8_t)roundf(xi.z*d_inv) : 0;
+    q.w = (amax > 0.0f) ? (int8_t)roundf(xi.w*d_inv) : 0;
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -86,7 +86,7 @@ static __global__ void quantize_mmq_q8_1(
             return;
         }
 
-        const float d = 1.0f / d_inv;
+        const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
 
         y[ib].d2s6[iqs/64] = d;
 
@@ -97,7 +97,7 @@ static __global__ void quantize_mmq_q8_1(
         return;
     }
 
-    const float d = 1.0f / d_inv;
+    const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
         y[ib].ds4[iqs/32] = make_half2(d, sum);
