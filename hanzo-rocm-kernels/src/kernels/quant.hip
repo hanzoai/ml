@@ -15,6 +15,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Most activation rows one small-m matvec launch carries (the `_mmv` kernels). Below this the weight
+// stream dominates and one pass over it serves every row; above it the tiled int8 WMMA GEMM (qmmq)
+// amortizes better. Mirrors `MMV_ROWS` in hanzo-ml's rocm_backend.
+#define MMV_ROWS 8
+
 // Quantize activations to symmetric int8 with a per-32-block f16 scale (q8_0-style on the
 // activation side, as llama's quantize_q8_1 does; the q8_1 sum term is unused vs symmetric Q8_0
 // weights). x[M,K] f16 -> xq[M,K] int8 + xd[M, K/32] f16. One warp per (row, 32-block).
@@ -575,9 +580,13 @@ template <> struct qdp4a<DW_Q5_K> {
             dot1_hi = hip_dp4a(whi, u_hi[t], dot1_hi);
             dot2_hi = hip_dp4a(0x01010101, u_hi[t], dot2_hi);
         }
-        const float sumf_d = d8_lo * (dot1_lo * sc_lo) + d8_hi * (dot1_hi * sc_hi);
-        const float sumf_m = d8_lo * (dot2_lo * m_lo)  + d8_hi * (dot2_hi * m_hi);
-        return d * sumf_d - dmin * sumf_m;
+        // The fused multiply-adds are spelled out: left to `-ffp-contract`, the compiler fused a
+        // different product of `a*b + c*d` in the single-row and the batched instantiations of the
+        // dp4a core, and a batched row drifted from the same row decoded alone. These are the
+        // products the single-row kernel always fused, so its results are unchanged.
+        const float sumf_d = fmaf(d8_hi, (float)(dot1_hi * sc_hi), d8_lo * (float)(dot1_lo * sc_lo));
+        const float sumf_m = fmaf(d8_lo, (float)(dot2_lo * m_lo), d8_hi * (float)(dot2_hi * m_hi));
+        return fmaf(-sumf_m, dmin, d * sumf_d);
     }
     static __device__ __forceinline__ float block(
             const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq8, const __half* __restrict__ xd8) {
@@ -755,14 +764,22 @@ template <> struct qdp4a_traits<DW_Q5_K> { static constexpr int BYTES = 176; sta
 // THE unified dp4a decode core. Warp per output row; lane-strided over the row's super-blocks;
 // per-type `qdp4a<WTYPE>::partial` does the int8 dot of one sub-block against its pre-quantized q8_1
 // activation slice; warp-shuffle reduces. XT is only the output store type.
-template <int WTYPE, typename XT>
+//
+// SMALL-M: `m` (<= NC) activation rows share ONE pass over the weight row -- each work unit's weight
+// bytes are decoded against all m q8_1 rows (activation row c at xq + c*ncols, xd + c*ncols/32) into
+// m accumulators, so a batch-m decode step reads the weights once instead of m times (llama.cpp's
+// mul_mat_vec_q ncols_dst). Per row c the unit order, the partial math and the shuffle reduce are
+// exactly the m=1 kernel's, so y[c] is bit-identical to running row c alone: batching never changes a
+// sequence's logits. NC=1 is the decode kernel; NC=MMV_ROWS serves 2..MMV_ROWS rows.
+template <int WTYPE, typename XT, int NC>
 __device__ __forceinline__ void qmatvec_dp4a_core(
     const int nrows,
     const int ncols,                  // multiple of WELEMS (256 or 128)
+    const int m,                      // activation rows, 1..NC
     const uint8_t* __restrict__ wq,
-    const int8_t*  __restrict__ xq,   // [ncols] q8_1 int8 quants
-    const __half*  __restrict__ xd,   // [ncols/32] q8_1 f16 scales
-    XT* __restrict__ y
+    const int8_t*  __restrict__ xq,   // [m, ncols] q8_1 int8 quants
+    const __half*  __restrict__ xd,   // [m, ncols/32] q8_1 f16 scales
+    XT* __restrict__ y                // [m, nrows]
 ) {
     constexpr int WBYTES = qdp4a_traits<WTYPE>::BYTES;
     constexpr int WELEMS = qdp4a_traits<WTYPE>::ELEMS;
@@ -783,19 +800,36 @@ __device__ __forceinline__ void qmatvec_dp4a_core(
     // over sub, so this is byte-identical math (f32 reorder only) -- the one lane-coalesced core.
     constexpr int NSUB = qdp4a<WTYPE>::NSUB;
     const int nunits = nblocks * NSUB;
-    float acc = 0.0f;
+    float acc[NC];
+    #pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
+    }
     for (int u = lane; u < nunits; u += 32) {
         const int b = u / NSUB;
         const int sub = u - b * NSUB;
-        acc += qdp4a<WTYPE>::partial(
-            row_ptr + (size_t)b * WBYTES, xq + (size_t)b * WELEMS, xd + (size_t)b * WSUB32, sub);
+        const uint8_t* blk = row_ptr + (size_t)b * WBYTES;
+        // `break`, not `if (c < m)`: row c's block is then dominated by row c-1's, so the weight
+        // loads (and their unpack) of row 0 are reused by every later row instead of re-issued.
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= m) {
+                break;
+            }
+            acc[c] += qdp4a<WTYPE>::partial(blk, xq + (size_t)c * ncols + (size_t)b * WELEMS,
+                                            xd + (size_t)c * (ncols >> 5) + (size_t)b * WSUB32, sub);
+        }
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off);
-    }
-    if (lane == 0) {
-        qstore(&y[row], acc);
+    for (int c = 0; c < NC; ++c) {
+        float a = acc[c];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down(a, off);
+        }
+        if (lane == 0 && c < m) {
+            qstore(&y[(size_t)c * nrows + row], a);
+        }
     }
 }
 
@@ -877,12 +911,32 @@ __device__ __forceinline__ void moe_qmatvec_dp4a_core(
     extern "C" __global__ void qmatvec_dp4a_##NAME##_f16(                                            \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const int8_t* __restrict__ xq, const __half* __restrict__ xd, __half* __restrict__ y) {      \
-        qmatvec_dp4a_core<WTYPE, __half>(nrows, ncols, wq, xq, xd, y);                                \
+        qmatvec_dp4a_core<WTYPE, __half, 1>(nrows, ncols, 1, wq, xq, xd, y);                          \
     }                                                                                                \
     extern "C" __global__ void qmatvec_dp4a_##NAME##_bf16(                                           \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const int8_t* __restrict__ xq, const __half* __restrict__ xd, hip_bfloat16* __restrict__ y) {\
-        qmatvec_dp4a_core<WTYPE, hip_bfloat16>(nrows, ncols, wq, xq, xd, y);                          \
+        qmatvec_dp4a_core<WTYPE, hip_bfloat16, 1>(nrows, ncols, 1, wq, xq, xd, y);                    \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_f32(                                            \
+        const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, float* __restrict__ y) {       \
+        qmatvec_dp4a_core<WTYPE, float, 1>(nrows, ncols, 1, wq, xq, xd, y);                           \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_f16_mmv(                                        \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, __half* __restrict__ y) {      \
+        qmatvec_dp4a_core<WTYPE, __half, MMV_ROWS>(nrows, ncols, m, wq, xq, xd, y);                   \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_bf16_mmv(                                       \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, hip_bfloat16* __restrict__ y) {\
+        qmatvec_dp4a_core<WTYPE, hip_bfloat16, MMV_ROWS>(nrows, ncols, m, wq, xq, xd, y);             \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_f32_mmv(                                        \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, float* __restrict__ y) {       \
+        qmatvec_dp4a_core<WTYPE, float, MMV_ROWS>(nrows, ncols, m, wq, xq, xd, y);                    \
     }                                                                                                \
     extern "C" __global__ void moe_qmatvec_dp4a_##NAME##_f16(                                        \
         const int n, const int ncols, const int nslots, const uint8_t* __restrict__ wbank,           \
@@ -895,11 +949,6 @@ __device__ __forceinline__ void moe_qmatvec_dp4a_core(
         const int* __restrict__ ids, const int8_t* __restrict__ xq, const __half* __restrict__ xd,   \
         hip_bfloat16* __restrict__ y) {                                                              \
         moe_qmatvec_dp4a_core<WTYPE, hip_bfloat16>(n, ncols, nslots, wbank, ids, xq, xd, y);          \
-    }                                                                                                \
-    extern "C" __global__ void qmatvec_dp4a_##NAME##_f32(                                            \
-        const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
-        const int8_t* __restrict__ xq, const __half* __restrict__ xd, float* __restrict__ y) {       \
-        qmatvec_dp4a_core<WTYPE, float>(nrows, ncols, wq, xq, xd, y);                                 \
     }                                                                                                \
     extern "C" __global__ void moe_qmatvec_dp4a_##NAME##_f32(                                        \
         const int n, const int ncols, const int nslots, const uint8_t* __restrict__ wbank,           \
@@ -930,9 +979,13 @@ __device__ __forceinline__ float dgload(const float* p)  { return *p; }
 // nrows blocks * DGBLK threads of memory-level parallelism + a fully coalesced row sweep (thread t
 // reads w[row,t], t+DGBLK, ...), then a warp + shared reduce. Mirrors llama's RDNA nwarps>1 split-k.
 #define DGBLK 256
-template <typename T>
+// SMALL-M: `m` (<= NC) activation rows (x[c] at x + c*ncols) share the one sweep of the weight row,
+// each thread keeping NC accumulators; y[c] is reduced exactly as the m=1 kernel reduces y, so each
+// row is bit-identical to running it alone.
+template <typename T, int NC>
 __device__ __forceinline__ void dense_gemv_core(
-    const int nrows, const int ncols, const T* __restrict__ w, const T* __restrict__ x, T* __restrict__ y
+    const int nrows, const int ncols, const int m,
+    const T* __restrict__ w, const T* __restrict__ x, T* __restrict__ y
 ) {
     const int row = blockIdx.x;
     if (row >= nrows) {
@@ -940,35 +993,58 @@ __device__ __forceinline__ void dense_gemv_core(
     }
     const int t = threadIdx.x;
     const T* wr = w + (size_t)row * (size_t)ncols;
-    float acc = 0.0f;
-    for (int j = t; j < ncols; j += DGBLK) {
-        acc += dgload(wr + j) * dgload(x + j);
-    }
+    float acc[NC];
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off);
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
     }
-    __shared__ float warp_sums[DGBLK / 32];
-    if ((t & 31) == 0) {
-        warp_sums[t >> 5] = acc;
+    for (int j = t; j < ncols; j += DGBLK) {
+        const float wv = dgload(wr + j);
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= m) {
+                break;
+            }
+            acc[c] += wv * dgload(x + (size_t)c * ncols + j);
+        }
+    }
+    __shared__ float warp_sums[NC][DGBLK / 32];
+    #pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float a = acc[c];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down(a, off);
+        }
+        if ((t & 31) == 0) {
+            warp_sums[c][t >> 5] = a;
+        }
     }
     __syncthreads();
-    if (t == 0) {
+    if (t < NC && t < m) {
         float s = 0.0f;
         #pragma unroll
         for (int w_ = 0; w_ < DGBLK / 32; ++w_) {
-            s += warp_sums[w_];
+            s += warp_sums[t][w_];
         }
-        qstore(&y[row], s);
+        qstore(&y[(size_t)t * nrows + row], s);
     }
 }
 extern "C" __global__ void dense_gemv_f16(
     const int nrows, const int ncols, const __half* __restrict__ w, const __half* __restrict__ x, __half* __restrict__ y) {
-    dense_gemv_core<__half>(nrows, ncols, w, x, y);
+    dense_gemv_core<__half, 1>(nrows, ncols, 1, w, x, y);
 }
 extern "C" __global__ void dense_gemv_f32(
     const int nrows, const int ncols, const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y) {
-    dense_gemv_core<float>(nrows, ncols, w, x, y);
+    dense_gemv_core<float, 1>(nrows, ncols, 1, w, x, y);
+}
+extern "C" __global__ void dense_gemv_f16_mmv(
+    const int nrows, const int ncols, const int m, const __half* __restrict__ w, const __half* __restrict__ x, __half* __restrict__ y) {
+    dense_gemv_core<__half, MMV_ROWS>(nrows, ncols, m, w, x, y);
+}
+extern "C" __global__ void dense_gemv_f32_mmv(
+    const int nrows, const int ncols, const int m, const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y) {
+    dense_gemv_core<float, MMV_ROWS>(nrows, ncols, m, w, x, y);
 }
 
 // Q8_0 block layout (GGML): 2-byte f16 scale `d`, then 32 int8 quants. 34 bytes, 32 weights.
@@ -3055,13 +3131,20 @@ __device__ __forceinline__ float qdec_block_full(const uint8_t* __restrict__ blk
 // read-peak). Each lane fully decodes its blocks via `qdec_block_full`; a final warp-shuffle reduces
 // the per-lane partials. Bit-faithful for every WTYPE (Q8_0/Q4_0/Q4_K/Q6_K/IQ4_XS/TQ2_0): only the
 // block-iteration pattern changed, the per-type decode + warp reduce are preserved.
+//
+// SMALL-M: `m` activation rows (x[c] at x + c*ncols) walk the same weight row in turn; the row the
+// warp just streamed is cache-hot, so DRAM sees the weight once per launch. Row c runs exactly the m=1
+// loop, so y[c] is bit-identical to row c alone. The rows stay a runtime loop (not an unrolled
+// accumulator set like the dp4a core) because `qdec_block_full` is already a 32-way unrolled decode
+// per type: replicating it per row would multiply the code of every scalar type.
 template <int WTYPE, typename XT>
 __device__ __forceinline__ void qmatvec_core(
     const int nrows,
     const int ncols,                  // multiple of ELEMS
+    const int m,                      // activation rows
     const uint8_t* __restrict__ wq,
-    const XT* __restrict__ x,
-    XT* __restrict__ y
+    const XT* __restrict__ x,         // [m, ncols]
+    XT* __restrict__ y                // [m, nrows]
 ) {
     constexpr int WBYTES = qdw_traits<WTYPE>::BYTES;
     constexpr int ELEMS  = qdw_traits<WTYPE>::ELEMS;
@@ -3074,17 +3157,20 @@ __device__ __forceinline__ void qmatvec_core(
     const int nblocks = ncols / ELEMS;
     const uint8_t* row_ptr = wq + (size_t)row * (size_t)nblocks * WBYTES;
 
-    float acc = 0.0f;
-    for (int b = lane; b < nblocks; b += 32) {
-        acc += qdec_block_full<WTYPE, XT>(row_ptr + (size_t)b * WBYTES, x + (size_t)b * ELEMS);
-    }
-    // Warp reduction (wave32).
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off);
-    }
-    if (lane == 0) {
-        qstore(&y[row], acc);
+    for (int c = 0; c < m; ++c) {
+        const XT* xc = x + (size_t)c * ncols;
+        float acc = 0.0f;
+        for (int b = lane; b < nblocks; b += 32) {
+            acc += qdec_block_full<WTYPE, XT>(row_ptr + (size_t)b * WBYTES, xc + (size_t)b * ELEMS);
+        }
+        // Warp reduction (wave32).
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down(acc, off);
+        }
+        if (lane == 0) {
+            qstore(&y[(size_t)c * nrows + row], acc);
+        }
     }
 }
 
@@ -3139,17 +3225,32 @@ __device__ __forceinline__ void qdequant_core(
     extern "C" __global__ void qmatvecu_##NAME##_f16(                                                \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const __half* __restrict__ x, __half* __restrict__ y) {                                      \
-        qmatvec_core<WTYPE, __half>(nrows, ncols, wq, x, y);                                          \
+        qmatvec_core<WTYPE, __half>(nrows, ncols, 1, wq, x, y);                                       \
     }                                                                                                \
     extern "C" __global__ void qmatvecu_##NAME##_bf16(                                               \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const hip_bfloat16* __restrict__ x, hip_bfloat16* __restrict__ y) {                          \
-        qmatvec_core<WTYPE, hip_bfloat16>(nrows, ncols, wq, x, y);                                    \
+        qmatvec_core<WTYPE, hip_bfloat16>(nrows, ncols, 1, wq, x, y);                                 \
     }                                                                                                \
     extern "C" __global__ void qmatvecu_##NAME##_f32(                                                \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const float* __restrict__ x, float* __restrict__ y) {                                        \
-        qmatvec_core<WTYPE, float>(nrows, ncols, wq, x, y);                                           \
+        qmatvec_core<WTYPE, float>(nrows, ncols, 1, wq, x, y);                                        \
+    }                                                                                                \
+    extern "C" __global__ void qmatvecu_##NAME##_f16_mmv(                                            \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const __half* __restrict__ x, __half* __restrict__ y) {                                      \
+        qmatvec_core<WTYPE, __half>(nrows, ncols, m, wq, x, y);                                       \
+    }                                                                                                \
+    extern "C" __global__ void qmatvecu_##NAME##_bf16_mmv(                                           \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const hip_bfloat16* __restrict__ x, hip_bfloat16* __restrict__ y) {                          \
+        qmatvec_core<WTYPE, hip_bfloat16>(nrows, ncols, m, wq, x, y);                                 \
+    }                                                                                                \
+    extern "C" __global__ void qmatvecu_##NAME##_f32_mmv(                                            \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const float* __restrict__ x, float* __restrict__ y) {                                        \
+        qmatvec_core<WTYPE, float>(nrows, ncols, m, wq, x, y);                                        \
     }
 
 DEFINE_QMATVECU(q8_0,  DW_Q8_0)

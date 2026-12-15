@@ -101,7 +101,8 @@ fn every_wired_type_dequantizes_on_the_device_as_the_cpu_does() -> Result<()> {
 #[test]
 fn a_multi_row_forward_of_a_decode_only_type_matches_the_cpu() -> Result<()> {
     let gpu = Device::new_rocm(0)?;
-    let (rows, cols, batch) = (96usize, 2048usize, 5usize);
+    // More rows than the small-m matvec takes, so the forward reaches the dequantize path.
+    let (rows, cols, batch) = (96usize, 2048usize, 12usize);
     for dtype in [
         GgmlDType::ROCMFP4,
         GgmlDType::ROCMFP4_FAST,
