@@ -2423,8 +2423,27 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
-    const uint8_t * __restrict__ m, const half2 & dm4, const float * __restrict__ d8) {
+    const uint8_t * __restrict__ m, const half2 & dm4, const float * __restrict__ d8,
+    const float * __restrict__ s8) {
 
+#if __CUDA_ARCH__ >= 750
+    const half2 dm = __hmul2(dm4, make_half2(1.0f, -1.0f));
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const int v0i = (v[0] >> (4*i)) & 0x0F0F0F0F;
+        const int v1i = (v[1] >> (4*i)) & 0x0F0F0F0F;
+
+        const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0));
+        const float2 dms = __half22float2(__hmul2(dm, make_half2((float)sc[i], (float)m[i])));
+
+        sumf += dms.x * d8[i] * dot1;
+        sumf += dms.y * s8[i];
+    }
+
+    return sumf;
+#else
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 
@@ -2433,16 +2452,16 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int v0i = (v[0] >> (4*i)) & 0x0F0F0F0F;
         const int v1i = (v[1] >> (4*i)) & 0x0F0F0F0F;
 
-        const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+1], ggml_cuda_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
+        const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0));
 
         sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        sumf_m += s8[i] * m[i];
     }
 
     const float2 dm4f = __half22float2(dm4);
 
     return dm4f.x*sumf_d - dm4f.y*sumf_m;
+#endif
 }
 
 // contiguous u/y values
@@ -2479,8 +2498,33 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const uint8_t * __restrict__ sc,
-    const uint8_t * __restrict__ m, const half2 & dm5, const float * __restrict__ d8) {
+    const uint8_t * __restrict__ m, const half2 & dm5, const float * __restrict__ d8,
+    const float * __restrict__ s8) {
 
+#if __CUDA_ARCH__ >= 750
+    const half2 dm = __hmul2(dm5, make_half2(1.0f, -1.0f));
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR5_K; ++i) {
+        const int vl0i = (vl[0] >> (4*i)) & 0x0F0F0F0F;
+        const int vl1i = (vl[1] >> (4*i)) & 0x0F0F0F0F;
+
+        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+
+        const int v0i = vl0i | vh0i;
+        const int v1i = vl1i | vh1i;
+
+        const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0));
+        const float2 dms = __half22float2(__hmul2(dm, make_half2((float)sc[i], (float)m[i])));
+
+        sumf += dms.x * d8[i] * dot1;
+        sumf += dms.y * s8[i];
+    }
+
+    return sumf;
+#else
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 
@@ -2495,17 +2539,16 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
 
-        const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
-        const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
+        const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0));
 
         sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
-
+        sumf_m += s8[i] * m[i];
     }
 
     const float2 dm5f = __half22float2(dm5);
 
     return dm5f.x*sumf_d - dm5f.y*sumf_m;
+#endif
 }
 
 // contiguous u/y values
@@ -2741,16 +2784,18 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     int    v[2];
     int    u[2*QR4_K];
     float d8[QR4_K];
+    float s8[QR4_K];
 
     // iqs is in 0,2..30. bq8_offset = iqs/4 -> bq8_offset = 0, 2, 4, 6
     const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    const int sub = (iqs/2) % 4;
 
     // iqs = 0....3 -> bq8_offset = 0, want q4_offset = 0, 4, 8, 12
     // iqs = 4....7 -> bq8_offset = 2, want q4_offset = 32, 36, 40, 44
     // iqs = 8...11 -> bq8_offset = 4, want q4_offset = 64, 68, 72, 76
     // iqs = 12..15 -> bq8_offset = 6, want q4_offset = 96, 100, 104, 108
 
-    const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+    const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * sub);
     v[0] = q4[0];
     v[1] = q4[4];
 
@@ -2770,13 +2815,14 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     for (int i = 0; i < QR4_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
         d8[i] = __low2float(bq8i->ds);
+        s8[i] = (sub == 0) ? __high2float(bq8i->ds) : 0.0f;
 
-        const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
+        const int * q8 = (const int *)bq8i->qs + sub;
         u[2*i+0] = q8[0];
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8, s8);
 
 #else
 
@@ -2829,10 +2875,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     int   vh[2];
     int    u[2*QR5_K];
     float d8[QR5_K];
+    float s8[QR5_K];
 
     const int bq8_offset = QR5_K * ((iqs/2) / (QI8_1/2));
-    const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
-    const int * qh = (const int *)(bq5_K->qh + 4 * ((iqs/2)%4));
+    const int sub = (iqs/2) % 4;
+    const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * sub);
+    const int * qh = (const int *)(bq5_K->qh + 4 * sub);
 
     vl[0] = ql[0];
     vl[1] = ql[4];
@@ -2857,13 +2905,14 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     for (int i = 0; i < QR5_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
         d8[i] = __low2float(bq8i->ds);
+        s8[i] = (sub == 0) ? __high2float(bq8i->ds) : 0.0f;
 
-        const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
+        const int * q8 = (const int *)bq8i->qs + sub;
         u[2*i+0] = q8[0];
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8, s8);
 
 #else
 
@@ -2925,6 +2974,63 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
         d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
     }
 
+    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+}
+
+typedef float (*vec_dot_q_f32_cuda_t)(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const float * __restrict__ d_f32, const int & iqs);
+
+static __device__ __forceinline__ float vec_dot_q8_0_q8_1_f32(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const float * __restrict__ d_f32, const int & iqs) {
+    const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq;
+    int v[VDR_Q8_0_Q8_1_MMVQ];
+    int u[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+        v[i] = get_int_from_int8(bq8_0->qs, iqs + i);
+        u[i] = get_int_from_int8_aligned(bq8_1->qs, iqs + i);
+    }
+    return vec_dot_q8_0_q8_1_impl<VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, d_f32[0]);
+}
+
+static __device__ __forceinline__ float vec_dot_q3_K_q8_1_f32(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const float * __restrict__ d_f32, const int & iqs) {
+    const block_q3_K * bq3_K = (const block_q3_K *) vbq;
+    const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
+    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
+    const float d = bq3_K->d;
+    const int vl = get_int_from_uint8(bq3_K->qs, iqs);
+    const int vh = ~get_int_from_uint8(bq3_K->hmask, iqs % (QI3_K/2)) >> bq8_offset;
+    int u[QR3_K];
+    float d8[QR3_K];
+#pragma unroll
+    for (int i = 0; i < QR3_K; ++i) {
+        u[i]  = get_int_from_int8_aligned(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
+        d8[i] = d_f32[bq8_offset + i];
+    }
+    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
+}
+
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_f32(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+    const float * __restrict__ d_f32, const int & iqs) {
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq;
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+    const int vl = get_int_from_uint8(bq6_K->ql, iqs);
+    const int vh = get_int_from_uint8(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+    const int8_t * scales = bq6_K->scales + scale_offset;
+    int u[QR6_K];
+    float d8[QR6_K];
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        u[i]  = get_int_from_int8_aligned(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1);
+        d8[i] = d_f32[bq8_offset + 2*i];
+    }
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
 
@@ -3676,8 +3782,8 @@ extern "C" __global__ void quantize_q8_1(const float * __restrict__ x, void * __
     amax = warp_reduce_max(amax);
     sum = warp_reduce_sum(sum);
 
-    const float d = amax / 127;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int8_t q = (amax > 0.0f) ? (int8_t)roundf(xi * d_inv) : 0;
 
     y[ib].qs[iqs] = q;
 
@@ -3685,8 +3791,47 @@ extern "C" __global__ void quantize_q8_1(const float * __restrict__ x, void * __
         return;
     }
 
-    reinterpret_cast<half&>(y[ib].ds.x) = d;
-    reinterpret_cast<half&>(y[ib].ds.y) = sum;
+    const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
+    y[ib].ds = make_half2(d, sum);
+}
+
+extern "C" __global__ void quantize_q8_1_f32(
+    const float * __restrict__ x, void * __restrict__ vy, float * __restrict__ vd_f32,
+    const int kx, const int kx_padded) {
+    const int ix = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (ix >= kx_padded) {
+        return;
+    }
+
+    const int iy = blockDim.y*blockIdx.y + threadIdx.y;
+
+    const int i_padded = iy*kx_padded + ix;
+
+    block_q8_1 * y = (block_q8_1 *) vy;
+
+    const int ib = i_padded / QK8_1;
+    const int iqs = i_padded % QK8_1;
+
+    const float xi = ix < kx ? x[iy*kx + ix] : 0.0f;
+    float amax = fabsf(xi);
+    float sum = xi;
+
+    amax = warp_reduce_max(amax);
+    sum = warp_reduce_sum(sum);
+
+    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int8_t q = (amax > 0.0f) ? (int8_t)roundf(xi * d_inv) : 0;
+
+    y[ib].qs[iqs] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
+    y[ib].ds = make_half2(d, sum);
+    vd_f32[ib] = d;
 }
 
 // Kernels from https://github.com/ggerganov/llama.cpp/blob/master/ggml-cuda/mmq.cu
@@ -4909,6 +5054,126 @@ extern "C" __global__ void indexed_moe_forward_q8_0_q8_1(
     const int input_dim1) {
     indexed_moe_forward<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>
         (all_weights, all_inputs, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);     
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_f32_cuda_t vec_dot_q_cuda>
+__device__ void indexed_moe_forward_f32(
+    const void * __restrict__ all_weights,
+    const void * __restrict__ all_inputs,
+    const float * __restrict__ all_d_f32,
+    const unsigned int * __restrict__ indices,
+    float * __restrict__ all_outputs,
+    const int n,
+    const int k,
+    const int batch,
+    const int topk,
+    const int k_padded,
+    const int input_dim1) {
+
+    const int current_batch = blockIdx.y;
+    const int current_topk = blockIdx.z;
+    const int task_id = current_batch * gridDim.z + current_topk;
+    if (task_id >= gridDim.y * gridDim.z) {
+        return;
+    }
+    const int input_idx = (input_dim1 == 1) ? current_batch : task_id;
+    const unsigned int expert_id = indices[task_id];
+
+    const size_t weight_block_size = sizeof(block_q_t);
+    const size_t input_block_size = sizeof(block_q8_1);
+    const size_t blocks_per_col_y = (size_t)k_padded / QK8_1;
+    const size_t weight_expert_stride_bytes = (size_t)(n * k) / qk * weight_block_size;
+    const size_t input_task_stride_bytes = blocks_per_col_y * input_block_size;
+    const size_t output_task_stride_elems = n;
+
+    const void * current_input_ptr  = (const char *)all_inputs  + input_idx * input_task_stride_bytes;
+    const float * current_d_ptr     = all_d_f32 + input_idx * blocks_per_col_y;
+    const void * current_weight_ptr = (const char *)all_weights + expert_id * weight_expert_stride_bytes;
+    float * current_output_ptr = all_outputs + task_id * output_task_stride_elems;
+
+    constexpr int nwarps = 4;
+    const int tid = WARP_SIZE * threadIdx.y + threadIdx.x;
+    const int row0 = blockIdx.x;
+    if (row0 >= n) {
+        return;
+    }
+
+    const int blocks_per_row_x = k / qk;
+    constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
+
+    float tmp = 0.0f;
+    const block_q_t * w = (const block_q_t *) current_weight_ptr;
+    const block_q8_1 * x = (const block_q8_1 *) current_input_ptr;
+
+    for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const int kqs = vdr * (tid % (qi / vdr));
+        tmp += vec_dot_q_cuda(&w[kbx + row0 * blocks_per_row_x], &x[kby], &current_d_ptr[kby], kqs);
+    }
+
+    __shared__ float tmp_shared[nwarps - 1][WARP_SIZE];
+    if (threadIdx.y > 0) {
+        tmp_shared[threadIdx.y - 1][threadIdx.x] = tmp;
+    }
+    __syncthreads();
+
+    if (threadIdx.y == 0) {
+        for (int l = 0; l < nwarps - 1; ++l) {
+            tmp += tmp_shared[l][threadIdx.x];
+        }
+        tmp = warp_reduce_sum(tmp);
+        if (threadIdx.x == 0) {
+            current_output_ptr[row0] = tmp;
+        }
+    }
+}
+
+extern "C" __global__ void indexed_moe_forward_q3k_q8_1_f32(
+    const void * __restrict__ all_weights,
+    const void * __restrict__ all_inputs,
+    const float * __restrict__ all_d_f32,
+    const unsigned int * __restrict__ indices,
+    float * __restrict__ all_outputs,
+    const int n,
+    const int k,
+    const int batch,
+    const int topk,
+    const int k_padded,
+    const int input_dim1) {
+    indexed_moe_forward_f32<QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1_f32>
+        (all_weights, all_inputs, all_d_f32, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);
+}
+
+extern "C" __global__ void indexed_moe_forward_q6k_q8_1_f32(
+    const void * __restrict__ all_weights,
+    const void * __restrict__ all_inputs,
+    const float * __restrict__ all_d_f32,
+    const unsigned int * __restrict__ indices,
+    float * __restrict__ all_outputs,
+    const int n,
+    const int k,
+    const int batch,
+    const int topk,
+    const int k_padded,
+    const int input_dim1) {
+    indexed_moe_forward_f32<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1_f32>
+        (all_weights, all_inputs, all_d_f32, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);
+}
+
+extern "C" __global__ void indexed_moe_forward_q8_0_q8_1_f32(
+    const void * __restrict__ all_weights,
+    const void * __restrict__ all_inputs,
+    const float * __restrict__ all_d_f32,
+    const unsigned int * __restrict__ indices,
+    float * __restrict__ all_outputs,
+    const int n,
+    const int k,
+    const int batch,
+    const int topk,
+    const int k_padded,
+    const int input_dim1) {
+    indexed_moe_forward_f32<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1_f32>
+        (all_weights, all_inputs, all_d_f32, indices, all_outputs, n, k, batch, topk, k_padded, input_dim1);
 }
 
 // ---------------------------------------------------------------------------
