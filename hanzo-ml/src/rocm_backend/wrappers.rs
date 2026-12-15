@@ -63,6 +63,105 @@ impl Default for PoolInner {
 
 pub type DevicePool = Arc<Mutex<PoolInner>>;
 
+/// True while a hipGraph capture is in flight on this pool's device.
+pub fn capturing(pool: &DevicePool) -> bool {
+    pool.lock().map(|p| p.capture_depth > 0).unwrap_or(false)
+}
+
+/// Pinned host ring that uploads pass through. A pageable `hipMemcpy` holds the host until the
+/// device queue drains; a copy from pinned memory is enqueued on the stream and returns at once.
+pub struct Staging {
+    base: *mut u8,
+    chunk: usize,
+    used: usize,
+    /// Per chunk: recorded on the stream when the ring moves past it, waited on before reuse.
+    left: Vec<bindings::hipEvent_t>,
+    pending: Vec<bool>,
+}
+
+unsafe impl Send for Staging {}
+
+impl Staging {
+    pub const CHUNK: usize = 1 << 20;
+    const CHUNKS: usize = 8;
+    const ALIGN: usize = 256;
+
+    /// Process-lifetime, like the device's handles: never freed.
+    pub fn new() -> Result<Self, HipError> {
+        let mut base = std::ptr::null_mut();
+        let err = unsafe {
+            bindings::hipHostMalloc(
+                &mut base,
+                Self::CHUNK * Self::CHUNKS,
+                bindings::hipHostMallocDefault,
+            )
+        };
+        if err != bindings::hipError_t_hipSuccess {
+            return Err(HipError::new(err));
+        }
+        let mut left = Vec::with_capacity(Self::CHUNKS);
+        for _ in 0..Self::CHUNKS {
+            let mut ev = std::ptr::null_mut();
+            let err = unsafe {
+                bindings::hipEventCreateWithFlags(&mut ev, bindings::hipEventDisableTiming)
+            };
+            if err != bindings::hipError_t_hipSuccess {
+                return Err(HipError::new(err));
+            }
+            left.push(ev);
+        }
+        Ok(Self {
+            base: base as *mut u8,
+            chunk: 0,
+            used: 0,
+            left,
+            pending: vec![false; Self::CHUNKS],
+        })
+    }
+
+    /// Copies `src` (at most [`Self::CHUNK`] bytes) into the ring and enqueues ring -> `dst`.
+    ///
+    /// # Safety
+    /// `dst` must hold `src.len()` bytes and be used only by work ordered after this on `stream`.
+    pub unsafe fn upload(
+        &mut self,
+        dst: *mut std::ffi::c_void,
+        src: &[u8],
+        stream: bindings::hipStream_t,
+    ) -> Result<(), HipError> {
+        let n = src.len();
+        if self.used + n > Self::CHUNK {
+            let err = bindings::hipEventRecord(self.left[self.chunk], stream);
+            if err != bindings::hipError_t_hipSuccess {
+                return Err(HipError::new(err));
+            }
+            self.pending[self.chunk] = true;
+            self.chunk = (self.chunk + 1) % Self::CHUNKS;
+            self.used = 0;
+            if std::mem::take(&mut self.pending[self.chunk]) {
+                let err = bindings::hipEventSynchronize(self.left[self.chunk]);
+                if err != bindings::hipError_t_hipSuccess {
+                    return Err(HipError::new(err));
+                }
+            }
+        }
+        let slot = self.base.add(self.chunk * Self::CHUNK + self.used);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), slot, n);
+        self.used += n.next_multiple_of(Self::ALIGN);
+        let err = bindings::hipMemcpyAsync(
+            dst,
+            slot as *const std::ffi::c_void,
+            n,
+            bindings::hipMemcpyKind_hipMemcpyHostToDevice,
+            stream,
+        );
+        if err != bindings::hipError_t_hipSuccess {
+            return Err(HipError::new(err));
+        }
+        Ok(())
+    }
+}
+
 /// Return the pool's idle buffers to the driver, keeping at most `keep` bytes.
 pub fn trim_pool(pool: &DevicePool, keep: usize) {
     let freed = pool

@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "rocm-miopen")]
 use super::wrappers::SendSyncMIOpenHandle;
 use super::wrappers::{
-    DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng, SendSyncRocblasHandle, SendSyncStream,
+    capturing, DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng, SendSyncRocblasHandle,
+    SendSyncStream, Staging,
 };
 use super::{Affine, RocmError, RocmStorage, RocmStorageSlice};
 use rocm_rs::hip::Device as HipDevice;
@@ -44,6 +45,8 @@ pub struct RocmDevice {
     pub(super) grouped_q4k: Option<GroupedQ4kKernel>,
     /// Caching allocator pool (avoids the synchronizing per-op hipMalloc).
     pool: DevicePool,
+    /// Pinned ring for uploads, made on first use.
+    staging: Arc<Mutex<Option<Staging>>>,
 }
 
 impl std::fmt::Debug for RocmDevice {
@@ -299,6 +302,7 @@ impl RocmDevice {
             gfx1201,
             grouped_q4k,
             pool: Arc::new(Mutex::new(super::wrappers::PoolInner::default())),
+            staging: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -350,11 +354,31 @@ impl RocmDevice {
         Ok(mem)
     }
 
+    /// Uploads through the pinned ring, so the host does not wait for the queue to drain. Large
+    /// copies and copies under a graph capture keep the blocking `hipMemcpy`.
     pub fn clone_htod<T: Clone>(&self, src: &[T]) -> Result<SendSyncDeviceMemory<T>> {
-        let count = src.len();
-        let mut dst = self.alloc::<T>(count)?;
-        dst.copy_from_host(src)
-            .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
+        let mut dst = self.alloc::<T>(src.len())?;
+        let bytes = std::mem::size_of_val(src);
+        if bytes == 0 || bytes > Staging::CHUNK || capturing(&self.pool) {
+            dst.copy_from_host(src)
+                .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
+            return Ok(dst);
+        }
+        let mut staging = self.staging.lock().unwrap();
+        if staging.is_none() {
+            *staging = Some(
+                Staging::new()
+                    .map_err(|e| crate::Error::Msg(format!("Failed to pin staging: {e}")))?,
+            );
+        }
+        let src = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, bytes) };
+        unsafe {
+            staging
+                .as_mut()
+                .unwrap()
+                .upload(dst.as_ptr(), src, self.stream.0.as_raw())
+        }
+        .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
         Ok(dst)
     }
 
