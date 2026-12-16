@@ -229,10 +229,10 @@ fn read_impl_env_default(
 /// Qualified hardware-, phase-, context-, and shape-specific kernel policy (active by default;
 /// disable globally via `ML_DSL_POLICY=legacy` or per-op via `ML_*_IMPL=legacy`):
 /// - **FWHT**: `Dsl` across all GPU backends (`Metal`, `Cuda`, `Rocm`, `Vulkan`) for supported power-of-two blocks (`64..=2048`).
-/// - **PQ2_0**: `Dsl` on `Metal` (`+37.1%` decode, `+10.1%` prefill) and `Vulkan` (`23x` prefill, `185x-249x` decode across 2B/9B/27B); `Legacy` on `Cuda` and `Rocm` unless overridden.
-/// - **PTQ1_0**: `Dsl` on `Vulkan` (`15.6x` prefill, `138x` decode) and on `Metal` for prefill GEMM (`m > 1`, `+5.3%`, keeping `Legacy` decode on Metal to avoid `-3.6%`); `Legacy` on `Cuda` and `Rocm`.
+/// - **PQ2_0**: `Dsl` on `Metal` (`+37.1%` decode, `+10.1%` prefill), `Vulkan` (`655x-2367x` Wave64 / `185x-249x` Wave32 decode, `15x-398x` prefill), and `Rocm` for small-batch/short-prefill (`2 <= m <= 64`, `1.56x-1.84x` over rocBLAS on `gfx1151`, keeping `m == 1` on native 8-row matvec and `m > 64` on rocBLAS); `Legacy` on `Cuda` (Blackwell FP4 Tensor Core MMA) unless overridden.
+/// - **PTQ1_0**: `Dsl` on `Vulkan` (`298x-1525x` Wave64 / `138x` Wave32 decode), `Metal` prefill GEMM (`m > 1`, `+5.3%`, keeping `Legacy` decode on Metal), and `Rocm` for small-batch/short-prefill (`2 <= m <= 64`, `1.57x-2.30x` over rocBLAS on `gfx1151`); `Legacy` on `Cuda` (native fused PTQ1 decode + Blackwell FP4 MMA) unless overridden.
 /// - **GDN**: `Dsl` on `Metal` (`+35.8%` decode, `+7.5%` prefill) and `Vulkan` (`9.6x` prefill speedup) for supported head dimensions (`(128, 128)` and `(64, 64)`); `Legacy` on `Cuda` and `Rocm`.
-/// - **FlashAttention**: `Dsl` on `Vulkan` for head dims `{64, 128, 256}` (`22x` end-to-end speedup), and on `Metal` for short-context single-request decode (`batch == 1`, `seq_q <= 4`, `0 < seq_k <= 128`, `head_dim in {64, 128, 256}`, `+10.3%` on M4 Max 27B); `Legacy` at longer Metal contexts and on `Cuda` and `Rocm`.
+/// - **FlashAttention**: `Dsl` on `Vulkan` for head dims `{64, 128, 256}` (`22x` end-to-end speedup), on `Cuda` and `Rocm` for Split-KV decode (`seq_q <= 4`, `2.3x-7.8x` over CUDA paged / `25.7x-70.7x` over CUDA eager / `32.5x` ROCm Split-KV, keeping prefill `seq_q > 4` on `Legacy`), and on `Metal` for short-context single-request decode (`batch == 1`, `seq_q <= 4`, `0 < seq_k <= 128`, `+10.3%` on M4 Max 27B).
 pub fn qualified_policy_impl(backend: QkBackend, op: QkOp) -> QkImpl {
     match op {
         QkOp::Fwht { block_size } => {
@@ -248,12 +248,9 @@ pub fn qualified_policy_impl(backend: QkBackend, op: QkOp) -> QkImpl {
             }
         }
         QkOp::Pq2 { m, n, k } => {
-            if matches!(backend, QkBackend::Metal | QkBackend::Vulkan)
-                && m > 0
-                && n > 0
-                && k >= 128
-                && k.is_multiple_of(128)
-            {
+            let phase_ok = matches!(backend, QkBackend::Metal | QkBackend::Vulkan)
+                || (backend == QkBackend::Rocm && (2..=64).contains(&m));
+            if phase_ok && m > 0 && n > 0 && k >= 128 && k.is_multiple_of(128) {
                 QkImpl::Dsl
             } else {
                 QkImpl::Legacy
@@ -261,7 +258,8 @@ pub fn qualified_policy_impl(backend: QkBackend, op: QkOp) -> QkImpl {
         }
         QkOp::Ptq1 { m, n, k } => {
             let phase_ok = backend == QkBackend::Vulkan
-                || (backend == QkBackend::Metal && QkPhase::from_m(m) == QkPhase::Prefill);
+                || (backend == QkBackend::Metal && QkPhase::from_m(m) == QkPhase::Prefill)
+                || (backend == QkBackend::Rocm && (2..=64).contains(&m));
             if phase_ok && m > 0 && n > 0 && k >= 128 && k.is_multiple_of(128) {
                 QkImpl::Dsl
             } else {
@@ -294,11 +292,14 @@ pub fn qualified_policy_impl(backend: QkBackend, op: QkOp) -> QkImpl {
                 && seq_q > 0
                 && seq_k > 0
                 && matches!(head_dim, 64 | 128 | 256);
-            let metal_short_decode = backend == QkBackend::Metal
-                && batch == 1
-                && QkPhase::from_seq_q(seq_q) == QkPhase::Decode
-                && seq_k <= 128;
-            if valid_dims && (backend == QkBackend::Vulkan || metal_short_decode) {
+            let is_decode = QkPhase::from_seq_q(seq_q) == QkPhase::Decode;
+            let metal_short_decode =
+                backend == QkBackend::Metal && batch == 1 && is_decode && seq_k <= 128;
+            let cuda_or_rocm_decode =
+                matches!(backend, QkBackend::Cuda | QkBackend::Rocm) && is_decode;
+            if valid_dims
+                && (backend == QkBackend::Vulkan || metal_short_decode || cuda_or_rocm_decode)
+            {
                 QkImpl::Dsl
             } else {
                 QkImpl::Legacy
@@ -1049,7 +1050,79 @@ mod tests {
                 ),
                 QkImpl::Legacy
             );
+            // Split-KV FlashAttention decode (seq_q <= 4) is promoted on CUDA & ROCm; prefill stays Legacy.
+            assert_eq!(
+                select_impl(
+                    b,
+                    QkOp::FlashAttn {
+                        batch: 1,
+                        n_heads: 24,
+                        seq_q: 1,
+                        seq_k: 4096,
+                        head_dim: 256,
+                    }
+                ),
+                QkImpl::Dsl
+            );
+            assert_eq!(
+                select_impl(
+                    b,
+                    QkOp::FlashAttn {
+                        batch: 1,
+                        n_heads: 24,
+                        seq_q: 32,
+                        seq_k: 4096,
+                        head_dim: 256,
+                    }
+                ),
+                QkImpl::Legacy
+            );
         }
+        // ROCm small-batch/short-prefill ternary (2 <= m <= 64) selects Dsl; CUDA keeps Legacy (Blackwell FP4 MMA).
+        assert_eq!(
+            select_impl(
+                QkBackend::Rocm,
+                QkOp::Pq2 {
+                    m: 32,
+                    n: 5120,
+                    k: 5120
+                }
+            ),
+            QkImpl::Dsl
+        );
+        assert_eq!(
+            select_impl(
+                QkBackend::Rocm,
+                QkOp::Ptq1 {
+                    m: 32,
+                    n: 5120,
+                    k: 5120
+                }
+            ),
+            QkImpl::Dsl
+        );
+        assert_eq!(
+            select_impl(
+                QkBackend::Cuda,
+                QkOp::Pq2 {
+                    m: 32,
+                    n: 5120,
+                    k: 5120
+                }
+            ),
+            QkImpl::Legacy
+        );
+        assert_eq!(
+            select_impl(
+                QkBackend::Cuda,
+                QkOp::Ptq1 {
+                    m: 32,
+                    n: 5120,
+                    k: 5120
+                }
+            ),
+            QkImpl::Legacy
+        );
 
         // Vulkan Gate 3 promoted operators: FWHT, PQ2, PTQ1, GDN, and FlashAttn all select Dsl.
         assert_eq!(
