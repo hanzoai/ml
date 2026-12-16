@@ -2707,6 +2707,7 @@ fn main() {
                     is_zen6_vk
                         || (s.artifact.ends_with("_f32")
                             && (plane == 32
+                                || s.artifact.starts_with("matvec_")
                                 || s.artifact.starts_with("matmul_")
                                 || s.artifact.starts_with("gdn_")
                                 || s.artifact.starts_with("flash_attn_paged_")

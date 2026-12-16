@@ -138,19 +138,23 @@ fn vulkan_pq2_and_ptq1_dsl_matvec_match_oracle_and_legacy() {
     }
 
     let st = dsl::stats();
-    let pq2_art = dsl::pq2_matvec_artifact(5120, false).0;
-    let ptq1_art = dsl::ptq1_matvec_artifact(5120, false).0;
-    let is_wave32 = matches!(&dev, Device::Vulkan(v) if v.subgroup_size() == 32);
-    if is_wave32 {
-        assert_eq!(dispatches_of(&st, pq2_art), 6);
-        assert_eq!(dispatches_of(&st, ptq1_art), 6);
-        assert_eq!(compiles_of(&st, pq2_art), 1);
-        assert_eq!(compiles_of(&st, ptq1_art), 1);
+    let is_wave64 = matches!(&dev, Device::Vulkan(v) if v.subgroup_size() == 64);
+    let pq2_base = dsl::pq2_matvec_artifact(5120, false).0;
+    let ptq1_base = dsl::ptq1_matvec_artifact(5120, false).0;
+    let pq2_art = if is_wave64 {
+        format!("{pq2_base}_p64")
     } else {
-        // Wave64 Vulkan adapters cleanly fall back to legacy matvec for M=1.
-        assert_eq!(dispatches_of(&st, pq2_art), 0);
-        assert_eq!(dispatches_of(&st, ptq1_art), 0);
-    }
+        pq2_base.to_string()
+    };
+    let ptq1_art = if is_wave64 {
+        format!("{ptq1_base}_p64")
+    } else {
+        ptq1_base.to_string()
+    };
+    assert_eq!(dispatches_of(&st, &pq2_art), 6);
+    assert_eq!(dispatches_of(&st, &ptq1_art), 6);
+    assert_eq!(compiles_of(&st, &pq2_art), 1);
+    assert_eq!(compiles_of(&st, &ptq1_art), 1);
     dsl::set_pq2_impl(QkImpl::Legacy);
     dsl::set_ptq1_impl(QkImpl::Legacy);
 }

@@ -636,8 +636,9 @@ pub fn pq2_gguf_scale(wq: &Array<u32>, g: usize) -> f32 {
 /// are branch-free (`bi = ai + (1 - h)`). The block scale is hardware f16->f32 on `metal | cuda | rocm`,
 /// with the portable `f16lo_to_f32` fallback elsewhere.
 ///
-/// Launch: `Block::new_2d(32, nsg)`, `Grid::Static(rows.div_ceil(nsg*nr0), 1, 1)`,
-/// `meta = [k, rows, nwords]` with `nwords = ceil(34 * rows * k/128 / 4)`.
+/// Launch: `Block::new_2d(plane, nsg)` (`plane` = 32 on Wave32/Metal/CUDA/ROCm, 64 on Vulkan Wave64),
+/// `Grid::Static(rows.div_ceil(nsg*nr0), 1, 1)`, `meta = [k, rows, nwords]` with
+/// `nwords = ceil(34 * rows * k/128 / 4)`.
 #[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
 pub fn matvec_pq2_0_gguf<F: Float>(
     wq: &Array<u32>,
@@ -646,6 +647,7 @@ pub fn matvec_pq2_0_gguf<F: Float>(
     meta: &Array<u32>,
     #[comptime] nsg: usize,
     #[comptime] nr0: usize,
+    #[comptime] plane: usize,
     #[comptime] tgt: Target,
 ) {
     let lane = UNIT_POS_X as usize;
@@ -698,7 +700,7 @@ pub fn matvec_pq2_0_gguf<F: Float>(
                 }
                 sumf[r] += d * acc;
             }
-            ib += 4usize;
+            ib += comptime!(plane / 8usize);
         }
     }
 
@@ -790,6 +792,12 @@ pub fn matvec_pq2_0_gguf_run_as<E: Float + CubeElement + Default, R: Runtime>(
     nsg: usize,
     nr0: usize,
 ) -> Vec<E> {
+    let tgt = Target::of(client);
+    let plane = if matches!(tgt, Target::Vulkan) {
+        client.properties().hardware.plane_size_max as usize
+    } else {
+        32usize
+    };
     let wh = client.create_from_slice(u32::as_bytes(words));
     let xh = client.create_from_slice(E::as_bytes(x));
     let oh = client.create_from_slice(E::as_bytes(&vec![E::default(); rows]));
@@ -798,14 +806,15 @@ pub fn matvec_pq2_0_gguf_run_as<E: Float + CubeElement + Default, R: Runtime>(
         matvec_pq2_0_gguf::launch_unchecked::<E, R>(
             client,
             Grid::Static(rows.div_ceil(nsg * nr0) as u32, 1, 1),
-            Block::new_2d(32, nsg as u32),
+            Block::new_2d(plane as u32, nsg as u32),
             ArrayArg::from_raw_parts(wh.clone(), words.len()),
             ArrayArg::from_raw_parts(xh.clone(), x.len()),
             ArrayArg::from_raw_parts(oh.clone(), rows),
             ArrayArg::from_raw_parts(mh.clone(), 3),
             nsg,
             nr0,
-            Target::of(client),
+            plane,
+            tgt,
         );
     }
     E::from_bytes(&client.read_one_unchecked(oh)).to_vec()
@@ -1666,8 +1675,9 @@ fn ptq1_dot_5_collapsed(b: u32, c0: f32, c1: f32, c2: f32, c3: f32, c4: f32) -> 
 /// (`c_n = y_n - 3*y_{n+1}`, `sumy = Σ y`) outside the `NR0` output-row loop (~4x fewer inner-loop
 /// ALU ops than per-trit integer extraction).
 ///
-/// Launch: `Block::new_2d(32, nsg)`, `Grid::Static(rows.div_ceil(nsg*nr0), 1, 1)`,
-/// `meta = [k, rows, nwords]` with `nwords = 7 * rows * (k / 128)`.
+/// Launch: `Block::new_2d(plane, nsg)` (`plane` = 32 on Wave32/Metal/CUDA/ROCm, 64 on Vulkan Wave64),
+/// `Grid::Static(rows.div_ceil(nsg*nr0), 1, 1)`, `meta = [k, rows, nwords]` with
+/// `nwords = 7 * rows * (k / 128)`.
 #[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
 pub fn matvec_ptq1_0_gguf<F: Float>(
     wq: &Array<u32>,
@@ -1676,6 +1686,7 @@ pub fn matvec_ptq1_0_gguf<F: Float>(
     meta: &Array<u32>,
     #[comptime] nsg: usize,
     #[comptime] nr0: usize,
+    #[comptime] plane: usize,
     #[comptime] tgt: Target,
 ) {
     let lane = UNIT_POS_X as usize;
@@ -1781,7 +1792,7 @@ pub fn matvec_ptq1_0_gguf<F: Float>(
                     + tail_t * yt;
                 sumf[r] += (acc - sumy) * d;
             }
-            ib += 4usize;
+            ib += comptime!(plane / 8usize);
         }
     }
 
@@ -2386,6 +2397,12 @@ pub fn matvec_ptq1_0_gguf_run_as<E: Float + CubeElement + Default, R: Runtime>(
     nsg: usize,
     nr0: usize,
 ) -> Vec<E> {
+    let tgt = Target::of(client);
+    let plane = if matches!(tgt, Target::Vulkan) {
+        client.properties().hardware.plane_size_max as usize
+    } else {
+        32usize
+    };
     let wh = client.create_from_slice(u32::as_bytes(words));
     let xh = client.create_from_slice(E::as_bytes(x));
     let oh = client.create_from_slice(E::as_bytes(&vec![E::default(); rows]));
@@ -2394,14 +2411,15 @@ pub fn matvec_ptq1_0_gguf_run_as<E: Float + CubeElement + Default, R: Runtime>(
         matvec_ptq1_0_gguf::launch_unchecked::<E, R>(
             client,
             Grid::Static((rows as u32).div_ceil((nsg * nr0) as u32), 1, 1),
-            Block::new_2d(32, nsg as u32),
+            Block::new_2d(plane as u32, nsg as u32),
             ArrayArg::from_raw_parts(wh.clone(), words.len()),
             ArrayArg::from_raw_parts(xh.clone(), k),
             ArrayArg::from_raw_parts(oh.clone(), rows),
             ArrayArg::from_raw_parts(mh.clone(), 3),
             nsg,
             nr0,
-            Target::of(client),
+            plane,
+            tgt,
         );
     }
     E::from_bytes(&client.read_one_unchecked(oh)).to_vec()
