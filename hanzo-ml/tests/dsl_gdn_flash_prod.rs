@@ -1452,12 +1452,15 @@ fn run_split_kv_32k_and_policy_rollback_suite(dev: &Device, dtypes: &[DType], la
         "[{label}] flash prefill should remain DSL while decode rolled back"
     );
 
-    // Policy auto mode: Metal enables short decode (seq_k <= 128) and rolls back at seq_k = 512;
-    // non-Metal backends stay conservatively on Legacy until end-to-end qualified.
+    // Policy auto mode:
+    // - Metal: enables short decode (seq_k <= 128) and rolls back at seq_k = 512.
+    // - Vulkan: enables both decode and prefill.
+    // - CUDA / ROCm: enables Split-KV decode (short & long seq_k) and keeps prefill on Legacy.
     dsl::clear_op_overrides();
     dsl::set_dsl_policy_auto(true);
     let short_auto = try_flash_attn_contiguous(&q_dec, &k_s, &v_s, cfg).unwrap();
     let long_auto = try_flash_attn_contiguous(&q_dec, &k_l, &v_l, cfg).unwrap();
+    let pref_auto = try_flash_attn_contiguous(&q_pre, &k_s, &v_s, cfg).unwrap();
     if dev.is_metal() {
         assert!(
             short_auto.is_some(),
@@ -1467,10 +1470,19 @@ fn run_split_kv_32k_and_policy_rollback_suite(dev: &Device, dtypes: &[DType], la
             long_auto.is_none(),
             "[{label}] auto policy must preserve legacy Metal attention at seq_k=512"
         );
+    } else if dev.is_vulkan() {
+        assert!(
+            short_auto.is_some() && long_auto.is_some() && pref_auto.is_some(),
+            "[{label}] auto policy must enable Vulkan DSL FlashAttention across decode and prefill"
+        );
     } else {
         assert!(
-            short_auto.is_none() && long_auto.is_none(),
-            "[{label}] auto policy must keep non-Metal FlashAttention conservatively on Legacy"
+            short_auto.is_some() && long_auto.is_some(),
+            "[{label}] auto policy must enable Split-KV FlashAttention decode on CUDA/ROCm"
+        );
+        assert!(
+            pref_auto.is_none(),
+            "[{label}] auto policy must keep FlashAttention prefill conservatively on Legacy for CUDA/ROCm"
         );
     }
 

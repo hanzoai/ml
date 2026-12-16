@@ -270,13 +270,13 @@ pub fn choose_flash_split_kv_for(
         }
         dsl::QkBackend::Rocm | dsl::QkBackend::Cpu => {
             if active_ctx <= 1024 {
-                (32usize, 384usize, 16usize)
+                (16usize, 768usize, 32usize)
             } else if active_ctx <= 4096 {
                 (128usize, 768usize, 32usize)
-            } else if active_ctx <= 8192 {
-                (128usize, 1536usize, 64usize)
+            } else if active_ctx <= 16384 {
+                (64usize, 3072usize, 128usize)
             } else {
-                (128usize, 3072usize, 128usize)
+                (128usize, 6144usize, 256usize)
             }
         }
     };

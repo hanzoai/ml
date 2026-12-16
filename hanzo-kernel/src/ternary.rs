@@ -1182,8 +1182,27 @@ pub fn matmul_pq2_0_gguf<F: Float>(
     let m = meta[0] as usize;
     let n = meta[1] as usize;
     let k = meta[2] as usize;
-    let m0 = CUBE_POS_X as usize * bm;
-    let n0 = CUBE_POS_Y as usize * 64usize;
+    let mut m0 = CUBE_POS_X as usize * bm;
+    let mut n0 = CUBE_POS_Y as usize * 64usize;
+    island! {
+        cuda | rocm | vulkan => {
+            let grid_m = CUBE_COUNT_X as usize;
+            let grid_n = CUBE_COUNT_Y as usize;
+            let pid = CUBE_POS_Y as usize * grid_m + CUBE_POS_X as usize;
+            let group_m = comptime!(256usize / bm);
+            let num_pid_in_group = group_m * grid_n;
+            let group_id = pid / num_pid_in_group;
+            let first_pid_m = group_id * group_m;
+            let mut cur_group_m = grid_m - first_pid_m;
+            if cur_group_m > group_m {
+                cur_group_m = group_m;
+            }
+            let pid_in_group = pid % num_pid_in_group;
+            m0 = (first_pid_m + (pid_in_group % cur_group_m)) * bm;
+            n0 = (pid_in_group / cur_group_m) * 64usize;
+        }
+        default => {}
+    }
     let nb = k / 128usize;
     let k4 = k / 4usize;
     let warp_rows = bm / 2usize;
@@ -1906,8 +1925,27 @@ pub fn matmul_ptq1_0_gguf<F: Float>(
     let m = meta[0] as usize;
     let n = meta[1] as usize;
     let k = meta[2] as usize;
-    let m0 = CUBE_POS_X as usize * bm;
-    let n0 = CUBE_POS_Y as usize * 64usize;
+    let mut m0 = CUBE_POS_X as usize * bm;
+    let mut n0 = CUBE_POS_Y as usize * 64usize;
+    island! {
+        cuda | rocm | vulkan => {
+            let grid_m = CUBE_COUNT_X as usize;
+            let grid_n = CUBE_COUNT_Y as usize;
+            let pid = CUBE_POS_Y as usize * grid_m + CUBE_POS_X as usize;
+            let group_m = comptime!(256usize / bm);
+            let num_pid_in_group = group_m * grid_n;
+            let group_id = pid / num_pid_in_group;
+            let first_pid_m = group_id * group_m;
+            let mut cur_group_m = grid_m - first_pid_m;
+            if cur_group_m > group_m {
+                cur_group_m = group_m;
+            }
+            let pid_in_group = pid % num_pid_in_group;
+            m0 = (first_pid_m + (pid_in_group % cur_group_m)) * bm;
+            n0 = (pid_in_group / cur_group_m) * 64usize;
+        }
+        default => {}
+    }
     let nb = k / 128usize;
     let k4 = k / 4usize;
     let warp_rows = bm / 2usize;

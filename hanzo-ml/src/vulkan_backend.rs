@@ -7083,8 +7083,11 @@ impl VulkanDevice {
                             .load(std::sync::atomic::Ordering::Relaxed),
                     ),
                 )?;
-                drop(s);
+                // Reclaim BEFORE releasing `submitter` so no other thread can record dispatches
+                // into a new command buffer and drop their transients into `pool.pending` before
+                // this post-fence reclaim moves `pending` -> `free`.
                 self.reclaim();
+                drop(s);
             }
         }
         Ok(())
@@ -7112,8 +7115,10 @@ impl VulkanDevice {
                         .load(std::sync::atomic::Ordering::Relaxed),
                 ),
             )?;
+            // Hold `submitter` across `reclaim()` so buffers dropped by concurrent threads after
+            // recording into the NEXT batch cannot be prematurely recycled into `free`.
+            self.reclaim();
         }
-        self.reclaim();
         Ok(())
     }
 
@@ -7122,11 +7127,28 @@ impl VulkanDevice {
     /// flushes and waits for the device, so never mid-forward, and does nothing while a command
     /// graph is captured (its buffers are reserved, not pooled).
     pub fn trim(&self) -> Result<()> {
-        if self.inner.submitter.lock().unwrap().capturing {
+        let dev = self.dev();
+        let queue = self.inner.queue;
+        let profile = self.inner.profile;
+        let mut s = self.inner.submitter.lock().unwrap();
+        if s.capturing {
             return Ok(());
         }
-        self.flush()?;
-        unsafe { self.dev().device_wait_idle().map_err(vkerr)? };
+        flush_locked(
+            dev,
+            queue,
+            &mut s,
+            profile,
+            self.inner.gpu_profile,
+            self.inner.timestamp_period,
+            self.inner.roofline,
+            f32::from_bits(
+                self.inner
+                    .peak_bw_gbps
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        )?;
+        unsafe { dev.device_wait_idle().map_err(vkerr)? };
         self.reclaim_to(TRIM_KEEP_BYTES);
         Ok(())
     }

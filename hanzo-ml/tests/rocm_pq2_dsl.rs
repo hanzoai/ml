@@ -234,3 +234,75 @@ fn rocm_pq2_and_ptq1_dsl_gemm_prefill_match_oracle_and_offset() {
     dsl::set_pq2_impl(QkImpl::Legacy);
     dsl::set_ptq1_impl(QkImpl::Legacy);
 }
+
+#[test]
+#[ignore]
+fn rocm_pq2_and_ptq1_dsl_vs_legacy_bench() {
+    use std::time::Instant;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::new_rocm(0).unwrap();
+    let shapes = [
+        (5120usize, 5120usize),
+        (17408, 5120),
+        (5120, 17408),
+        (1024, 5120),
+    ];
+    let ms = [1usize, 32, 128, 512, 2048];
+    for &(dt, dt_name) in &[(DType::BF16, "bf16"), (DType::F32, "f32")] {
+        for dtype in [GgmlDType::PQ2_0, GgmlDType::PTQ1_0] {
+            eprintln!("\n=== ROCm gfx1151 Matched A/B ({dtype:?}, {dt_name}) ===");
+            eprintln!(
+                "{:>12} {:>5} {:>10} {:>10} {:>9} {:>9}",
+                "NxK", "M", "DSL(us)", "LEG(us)", "Speedup", "DSL(TF)"
+            );
+            for &(n, k) in &shapes {
+                let raw = match dtype {
+                    GgmlDType::PQ2_0 => raw_pq2(n, k, (n * 7 + k) as u64),
+                    GgmlDType::PTQ1_0 => raw_ptq1(n, k, (n * 11 + k) as u64),
+                    _ => unreachable!(),
+                };
+                let mm = matmul(&dev, dtype, &raw, n, k);
+                for &m in &ms {
+                    let x = Tensor::from_vec(act(m * k), (m, k), &dev)
+                        .unwrap()
+                        .to_dtype(dt)
+                        .unwrap();
+                    let iters = if m >= 512 { 5 } else { 15 };
+                    let measure = |imp: QkImpl| -> f64 {
+                        match dtype {
+                            GgmlDType::PQ2_0 => dsl::set_pq2_impl(imp),
+                            GgmlDType::PTQ1_0 => dsl::set_ptq1_impl(imp),
+                            _ => unreachable!(),
+                        }
+                        let _ = mm.forward(&x).unwrap();
+                        dev.synchronize().unwrap();
+                        let mut ts = Vec::with_capacity(iters);
+                        for _ in 0..iters {
+                            let t0 = Instant::now();
+                            let _ = mm.forward(&x).unwrap();
+                            dev.synchronize().unwrap();
+                            ts.push(t0.elapsed().as_secs_f64() * 1e6);
+                        }
+                        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        ts[iters / 2]
+                    };
+                    let dsl_us = measure(QkImpl::Dsl);
+                    let leg_us = measure(QkImpl::Legacy);
+                    let speedup = leg_us / dsl_us;
+                    let tflops = (2.0 * m as f64 * n as f64 * k as f64) / (dsl_us * 1e6);
+                    eprintln!(
+                        "{:>12} {:>5} {:>10.1} {:>10.1} {:>8.2}x {:>9.2}",
+                        format!("{n}x{k}"),
+                        m,
+                        dsl_us,
+                        leg_us,
+                        speedup,
+                        tflops
+                    );
+                }
+            }
+        }
+    }
+    dsl::set_pq2_impl(QkImpl::Legacy);
+    dsl::set_ptq1_impl(QkImpl::Legacy);
+}
