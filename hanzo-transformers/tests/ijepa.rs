@@ -18,9 +18,13 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use hanzo_ml::{DType, Device, Result, Tensor};
-use hanzo_nn::VarBuilder;
-use hanzo_transformers::models::ijepa::{Config, IJepaModel};
+use hanzo_ml::{DType, Device, Result, Tensor, Var};
+use hanzo_nn::{VarBuilder, VarMap};
+use hanzo_transformers::models::ijepa::{
+    ema_update_params, vicreg_loss, Config, IJepaModel, IJepaPredictor, PredictorConfig,
+    SaccadeConfig, SaccadePredictor,
+};
+use hanzo_transformers::utils::bidirectional_sdpa;
 
 const TINY_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -159,5 +163,377 @@ fn ijepa_real_vith14_matches_hf() -> Result<()> {
         "pooled relative error {:.3e} >= 1e-4",
         pooled.rel
     );
+    Ok(())
+}
+
+fn test_devices() -> Result<Vec<Device>> {
+    #[allow(unused_mut)]
+    let mut devs = vec![Device::Cpu];
+    #[cfg(feature = "metal")]
+    {
+        if let Ok(metal) = Device::new_metal(0) {
+            devs.push(metal);
+        }
+    }
+    Ok(devs)
+}
+
+fn assert_all_finite(t: &Tensor, label: &str) -> Result<()> {
+    let vals = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    assert!(
+        vals.iter().all(|v| v.is_finite()),
+        "{label} contains non-finite values"
+    );
+    Ok(())
+}
+
+/// Small SDPA-aligned ViT config (`head_dim = 64` so Metal hits fused `hanzo_nn::ops::sdpa`).
+fn sdpa_small_encoder_cfg() -> Config {
+    Config {
+        hidden_size: 128,
+        num_hidden_layers: 2,
+        num_attention_heads: 2, // head_dim = 64
+        intermediate_size: 256,
+        hidden_act: hanzo_nn::Activation::Gelu,
+        layer_norm_eps: 1e-6,
+        image_size: 56,
+        patch_size: 14, // 4x4 = 16 patches
+        num_channels: 3,
+        qkv_bias: true,
+    }
+}
+
+fn sdpa_small_predictor_cfg() -> PredictorConfig {
+    PredictorConfig {
+        encoder_hidden_size: 128,
+        predictor_hidden_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 2, // head_dim = 32 (Metal SDPA supported)
+        intermediate_size: 128,
+        hidden_act: hanzo_nn::Activation::Gelu,
+        layer_norm_eps: 1e-6,
+        num_patches: 16,
+        qkv_bias: true,
+    }
+}
+
+#[test]
+fn ijepa_forward_and_masked_context() -> Result<()> {
+    let cfg = sdpa_small_encoder_cfg();
+    assert_eq!(cfg.num_patches(), 16);
+
+    for dev in test_devices()? {
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let model = IJepaModel::new(&cfg, vb)?;
+        let pixels = Tensor::randn(0f32, 1f32, (2, 3, 56, 56), &dev)?;
+
+        let full = model.forward(&pixels)?;
+        assert_eq!(full.dims(), &[2, 16, 128]);
+        assert_all_finite(&full, "ijepa full forward")?;
+
+        let pooled = model.forward_pooled(&pixels)?;
+        assert_eq!(pooled.dims(), &[2, 128]);
+        assert_all_finite(&pooled, "ijepa pooled forward")?;
+
+        // 1D shared context indices across the batch.
+        let ctx_1d = Tensor::from_slice(&[0u32, 1, 2, 4, 5, 6], 6, &dev)?;
+        let ctx_out_1d = model.forward_masked(&pixels, &ctx_1d)?;
+        assert_eq!(ctx_out_1d.dims(), &[2, 6, 128]);
+        assert_all_finite(&ctx_out_1d, "ijepa masked 1d")?;
+
+        // 2D per-sample context indices.
+        let ctx_2d =
+            Tensor::from_slice(&[0u32, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15], (2, 6), &dev)?;
+        let ctx_out_2d = model.forward_masked(&pixels, &ctx_2d)?;
+        assert_eq!(ctx_out_2d.dims(), &[2, 6, 128]);
+        assert_all_finite(&ctx_out_2d, "ijepa masked 2d")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ijepa_predictor_masked_rollout() -> Result<()> {
+    let enc_cfg = sdpa_small_encoder_cfg();
+    let pred_cfg = sdpa_small_predictor_cfg();
+
+    for dev in test_devices()? {
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let encoder = IJepaModel::new(&enc_cfg, vb.pp("encoder_root"))?;
+        let predictor = IJepaPredictor::new(&pred_cfg, vb.pp("predictor"))?;
+
+        let pixels = Tensor::randn(0f32, 1f32, (2, 3, 56, 56), &dev)?;
+
+        // 1D shared context & target masks.
+        let ctx_idx = Tensor::from_slice(&[0u32, 1, 2, 3, 4, 5, 6, 7], 8, &dev)?;
+        let tgt_idx_a = Tensor::from_slice(&[8u32, 9, 10, 11], 4, &dev)?;
+        let tgt_idx_b = Tensor::from_slice(&[12u32, 13, 14, 15], 4, &dev)?;
+
+        let ctx_latents = encoder.forward_masked(&pixels, &ctx_idx)?;
+        assert_eq!(ctx_latents.dims(), &[2, 8, 128]);
+
+        let pred_a = predictor.forward(&ctx_latents, &ctx_idx, &tgt_idx_a)?;
+        let pred_b = predictor.forward(&ctx_latents, &ctx_idx, &tgt_idx_b)?;
+        assert_eq!(pred_a.dims(), &[2, 4, 128]);
+        assert_eq!(pred_b.dims(), &[2, 4, 128]);
+        assert_all_finite(&pred_a, "predictor 1d rollout a")?;
+        assert_all_finite(&pred_b, "predictor 1d rollout b")?;
+
+        // Distinct target positions must produce distinct latent predictions.
+        let diff = (&pred_a - &pred_b)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            diff > 1e-4,
+            "predictor ignored target positional embeddings (diff={diff})"
+        );
+
+        // 2D per-sample context & target indices.
+        let ctx_2d = Tensor::from_slice(&[0u32, 1, 2, 3, 4, 5, 6, 7], (2, 4), &dev)?;
+        let tgt_2d = Tensor::from_slice(&[8u32, 9, 10, 11, 12, 13], (2, 3), &dev)?;
+        let ctx_latents_2d = encoder.forward_masked(&pixels, &ctx_2d)?;
+        let pred_2d = predictor.forward(&ctx_latents_2d, &ctx_2d, &tgt_2d)?;
+        assert_eq!(pred_2d.dims(), &[2, 3, 128]);
+        assert_all_finite(&pred_2d, "predictor 2d rollout")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn saccade_predictor_forward_and_cycle_consistency() -> Result<()> {
+    let cfg = SaccadeConfig {
+        latent_dim: 64,
+        action_dim: 6,
+        num_fourier_bands: 4,
+        hidden_dim: 64,
+        num_layers: 2,
+        layer_norm_eps: 1e-6,
+    };
+    assert_eq!(cfg.pose_dim(), 6 * (1 + 2 * 4));
+
+    for dev in test_devices()? {
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let saccade = SaccadePredictor::new(&cfg, vb.pp("saccade"))?;
+
+        let z_t = Tensor::randn(0f32, 1f32, (4, 64), &dev)?;
+        let fwd_action = Tensor::randn(0f32, 0.25f32, (4, 6), &dev)?;
+        let inv_action = fwd_action.neg()?;
+
+        let (z_next, cycle_loss) =
+            saccade.cycle_consistency_loss(&z_t, &fwd_action, &inv_action)?;
+        assert_eq!(z_next.dims(), &[4, 64]);
+        assert_all_finite(&z_next, "saccade z_next")?;
+
+        let cyc_val = cycle_loss.to_scalar::<f32>()?;
+        assert!(
+            cyc_val.is_finite() && cyc_val >= 0.0,
+            "invalid cycle loss: {cyc_val}"
+        );
+
+        // Verify autograd backprop flows through SaccadePredictor cycle loss into weights.
+        let grads = cycle_loss.backward()?;
+        let has_nonzero_grad = varmap.all_vars().iter().any(|v| {
+            grads
+                .get(v)
+                .and_then(|g| g.abs().ok())
+                .and_then(|g| g.max_all().ok())
+                .and_then(|m| m.to_scalar::<f32>().ok())
+                .map(|m| m > 0.0)
+                .unwrap_or(false)
+        });
+        assert!(
+            has_nonzero_grad,
+            "expected non-zero gradients through SaccadePredictor cycle loss"
+        );
+    }
+    Ok(())
+}
+
+/// Deterministic orthogonal matrix of shape `(n, d)` (`n >= d`, `n` a power of two) whose
+/// columns have zero mean, exact sample std = 1, and zero off-diagonal sample covariance.
+fn isotropic_embeddings(n: usize, d: usize, dev: &Device) -> Result<Tensor> {
+    assert!(n.is_power_of_two() && n > d);
+    // Walsh-Hadamard columns 1..=d (skipping the all-ones column 0) are pairwise orthogonal
+    // and zero-mean with entries in {-1, +1}. Scale by sqrt((n - 1) / n) so sample std = 1.
+    let scale = ((n - 1) as f32 / n as f32).sqrt();
+    let mut data = Vec::with_capacity(n * d);
+    for r in 0..n {
+        for c in 1..=d {
+            let sign = if (r & c).count_ones() % 2 == 0 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
+            data.push(sign * scale);
+        }
+    }
+    Tensor::from_vec(data, (n, d), dev)
+}
+
+#[test]
+fn vicreg_loss_detects_collapse_vs_isotropic() -> Result<()> {
+    let eps = 1e-4;
+    for dev in test_devices()? {
+        // 1. Collapsed constant embeddings: variance loss ~ 1 - sqrt(eps) ~ 0.99.
+        let collapsed = Tensor::full(2.5f32, (32, 16), &dev)?;
+        let loss_c = vicreg_loss(&collapsed, &collapsed, 25.0, 25.0, 1.0, eps)?;
+        let inv_c = loss_c.invariance.to_scalar::<f32>()?;
+        let var_c = loss_c.variance.to_scalar::<f32>()?;
+        let cov_c = loss_c.covariance.to_scalar::<f32>()?;
+        assert!(
+            inv_c < 1e-6,
+            "collapsed invariance expected ~0, got {inv_c}"
+        );
+        assert!(
+            var_c > 0.95,
+            "collapsed variance loss must detect collapse (>0.95), got {var_c}"
+        );
+        assert!(
+            cov_c < 1e-6,
+            "collapsed covariance expected ~0, got {cov_c}"
+        );
+
+        // 2. Correlated embeddings (all columns identical to a zero-mean unit-std column):
+        //    variance loss ~ 0, covariance loss high (> 10).
+        let base_col: Vec<f32> = (0..32)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 } * (31.0f32 / 32.0).sqrt())
+            .collect();
+        let col = Tensor::from_vec(base_col, (32, 1), &dev)?;
+        let correlated = col.broadcast_as((32, 16))?.contiguous()?;
+        let loss_corr = vicreg_loss(&correlated, &correlated, 25.0, 25.0, 1.0, eps)?;
+        let var_corr = loss_corr.variance.to_scalar::<f32>()?;
+        let cov_corr = loss_corr.covariance.to_scalar::<f32>()?;
+        assert!(
+            var_corr < 1e-3,
+            "unit-std correlated variance expected ~0, got {var_corr}"
+        );
+        assert!(
+            cov_corr > 10.0,
+            "redundant correlated dims must produce high cov loss (>10), got {cov_corr}"
+        );
+
+        // 3. Isotropic uncorrelated unit-variance embeddings: both var & cov ~ 0.
+        let iso = isotropic_embeddings(32, 16, &dev)?;
+        let loss_iso = vicreg_loss(&iso, &iso, 25.0, 25.0, 1.0, eps)?;
+        let inv_iso = loss_iso.invariance.to_scalar::<f32>()?;
+        let var_iso = loss_iso.variance.to_scalar::<f32>()?;
+        let cov_iso = loss_iso.covariance.to_scalar::<f32>()?;
+        assert!(
+            inv_iso < 1e-6,
+            "isotropic invariance expected ~0, got {inv_iso}"
+        );
+        assert!(
+            var_iso < 1e-4,
+            "isotropic variance expected ~0, got {var_iso}"
+        );
+        assert!(
+            cov_iso < 1e-4,
+            "isotropic covariance expected ~0, got {cov_iso}"
+        );
+
+        // 4. 3D (B, T, D) input + autograd check.
+        let z_var = Var::from_tensor(&iso.reshape((4, 8, 16))?)?;
+        let z_tgt = (&iso.reshape((4, 8, 16))? + 0.1)?;
+        let loss_3d = vicreg_loss(z_var.as_tensor(), &z_tgt, 25.0, 25.0, 1.0, eps)?;
+        let grads = loss_3d.total.backward()?;
+        let g = grads
+            .get(&z_var)
+            .expect("gradient must flow into vicreg_loss input");
+        assert_all_finite(g, "vicreg_loss grad")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ema_update_params_interpolates_correctly() -> Result<()> {
+    for dev in test_devices()? {
+        let t0 = Var::from_tensor(&Tensor::full(1.0f32, (4, 8), &dev)?)?;
+        let o0 = Var::from_tensor(&Tensor::full(5.0f32, (4, 8), &dev)?)?;
+
+        ema_update_params(std::slice::from_ref(&t0), std::slice::from_ref(&o0), 0.75)?;
+        let vals = t0.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+        for v in vals {
+            assert!(
+                (v - 2.0).abs() < 1e-5,
+                "expected 0.75*1 + 0.25*5 = 2.0, got {v}"
+            );
+        }
+
+        // Reject invalid momentum & mismatched slices.
+        assert!(
+            ema_update_params(std::slice::from_ref(&t0), std::slice::from_ref(&o0), 1.5).is_err()
+        );
+        assert!(ema_update_params(std::slice::from_ref(&t0), &[], 0.99).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn bidirectional_sdpa_matches_reference_attention() -> Result<()> {
+    for dev in test_devices()? {
+        for head_dim in [64usize, 80] {
+            let (b, h, l) = (2, 4, 32);
+            let q = Tensor::randn(0f32, 0.5f32, (b, h, l, head_dim), &dev)?;
+            let k = Tensor::randn(0f32, 0.5f32, (b, h, l, head_dim), &dev)?;
+            let v = Tensor::randn(0f32, 0.5f32, (b, h, l, head_dim), &dev)?;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+
+            let fast = bidirectional_sdpa(&q, &k, &v, scale)?;
+            let scores = (q.matmul(&k.t()?)? * (scale as f64))?;
+            let ref_out = hanzo_nn::ops::softmax_last_dim(&scores)?.matmul(&v)?;
+
+            let m = compare(&fast, &ref_out)?;
+            assert!(
+                m.max_abs < 1e-4,
+                "bidirectional_sdpa mismatch on {dev:?} head_dim={head_dim}: {m}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ijepa_fused_inference_matches_autograd_path() -> Result<()> {
+    let enc_cfg = sdpa_small_encoder_cfg();
+    let pred_cfg = sdpa_small_predictor_cfg();
+
+    for dev in test_devices()? {
+        let varmap = VarMap::new();
+        let vb_train = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let enc_train = IJepaModel::new(&enc_cfg, vb_train.pp("enc"))?;
+        let pred_train = IJepaPredictor::new(&pred_cfg, vb_train.pp("pred"))?;
+
+        // Detach weights so `track_op() == false`, exercising fused Metal SDPA during inference.
+        let detached: HashMap<String, Tensor> = varmap
+            .data()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_detached_tensor()))
+            .collect();
+        let vb_infer = VarBuilder::from_tensors(detached, DType::F32, &dev);
+        let enc_infer = IJepaModel::new(&enc_cfg, vb_infer.pp("enc"))?;
+        let pred_infer = IJepaPredictor::new(&pred_cfg, vb_infer.pp("pred"))?;
+
+        let pixels = Tensor::randn(0f32, 1f32, (2, 3, 56, 56), &dev)?;
+        let ctx_idx = Tensor::from_slice(&[0u32, 1, 2, 3, 4, 5, 6, 7], 8, &dev)?;
+        let tgt_idx = Tensor::from_slice(&[8u32, 9, 10, 11], 4, &dev)?;
+
+        let ctx_t = enc_train.forward_masked(&pixels, &ctx_idx)?;
+        let ctx_i = enc_infer.forward_masked(&pixels, &ctx_idx)?;
+        let enc_m = compare(&ctx_i, &ctx_t)?;
+        assert!(
+            enc_m.max_abs < 1e-4,
+            "encoder fused vs autograd mismatch on {dev:?}: {enc_m}"
+        );
+
+        let out_t = pred_train.forward(&ctx_t, &ctx_idx, &tgt_idx)?;
+        let out_i = pred_infer.forward(&ctx_i, &ctx_idx, &tgt_idx)?;
+        let pred_m = compare(&out_i, &out_t)?;
+        assert!(
+            pred_m.max_abs < 1e-4,
+            "predictor fused vs autograd mismatch on {dev:?}: {pred_m}"
+        );
+    }
     Ok(())
 }
