@@ -325,6 +325,42 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "fwht_hadamard_b1024_f32" => include_bytes!("vulkan/dsl/fwht_hadamard_b1024_f32.spv"),
         "fwht_hadamard_b2048_f32" => include_bytes!("vulkan/dsl/fwht_hadamard_b2048_f32.spv"),
         // AMD Wave64 (subgroup_size == 64) canonical DSL SPIR-V artifacts (generated on gfx1151).
+        "matvec_pq2_0_gguf_nsg2_nr2_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_pq2_0_gguf_nsg2_nr2_f32_p64.spv")
+        }
+        "matvec_pq2_0_gguf_nsg2_nr4_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_pq2_0_gguf_nsg2_nr4_f32_p64.spv")
+        }
+        "matvec_pq2_0_gguf_nsg2_nr8_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_pq2_0_gguf_nsg2_nr8_f32_p64.spv")
+        }
+        "matvec_pq2_0_gguf_nsg4_nr2_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_pq2_0_gguf_nsg4_nr2_f32_p64.spv")
+        }
+        "matvec_pq2_0_gguf_nsg4_nr4_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_pq2_0_gguf_nsg4_nr4_f32_p64.spv")
+        }
+        "matvec_pq2_0_gguf_nsg4_nr8_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_pq2_0_gguf_nsg4_nr8_f32_p64.spv")
+        }
+        "matvec_ptq1_0_gguf_nsg2_nr2_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_ptq1_0_gguf_nsg2_nr2_f32_p64.spv")
+        }
+        "matvec_ptq1_0_gguf_nsg2_nr4_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_ptq1_0_gguf_nsg2_nr4_f32_p64.spv")
+        }
+        "matvec_ptq1_0_gguf_nsg2_nr8_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_ptq1_0_gguf_nsg2_nr8_f32_p64.spv")
+        }
+        "matvec_ptq1_0_gguf_nsg4_nr2_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_ptq1_0_gguf_nsg4_nr2_f32_p64.spv")
+        }
+        "matvec_ptq1_0_gguf_nsg4_nr4_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_ptq1_0_gguf_nsg4_nr4_f32_p64.spv")
+        }
+        "matvec_ptq1_0_gguf_nsg4_nr8_f32_p64" => {
+            include_bytes!("vulkan/dsl/matvec_ptq1_0_gguf_nsg4_nr8_f32_p64.spv")
+        }
         "matmul_pq2_0_gguf_bm32_f32_p64" => {
             include_bytes!("vulkan/dsl/matmul_pq2_0_gguf_bm32_f32_p64.spv")
         }
@@ -4356,13 +4392,32 @@ impl VulkanDevice {
 
         let (artifact_name, groups, meta_words): (&'static str, (u32, u32, u32), [u32; 3]) =
             if m == 1 {
-                if is_wave64 || !self.inner.subgroup_matvec {
+                if !self.inner.subgroup_matvec {
                     return Ok(None);
                 }
-                let (art, nsg, nr0) = match dtype {
+                let (art_base, nsg, nr0) = match dtype {
                     GgmlDType::PQ2_0 => dsl::pq2_matvec_artifact(n, false),
                     GgmlDType::PTQ1_0 => dsl::ptq1_matvec_artifact(n, false),
                     _ => return Ok(None),
+                };
+                let art = if is_wave64 {
+                    match art_base {
+                        "matvec_pq2_0_gguf_nsg2_nr2_f32" => "matvec_pq2_0_gguf_nsg2_nr2_f32_p64",
+                        "matvec_pq2_0_gguf_nsg2_nr4_f32" => "matvec_pq2_0_gguf_nsg2_nr4_f32_p64",
+                        "matvec_pq2_0_gguf_nsg2_nr8_f32" => "matvec_pq2_0_gguf_nsg2_nr8_f32_p64",
+                        "matvec_pq2_0_gguf_nsg4_nr2_f32" => "matvec_pq2_0_gguf_nsg4_nr2_f32_p64",
+                        "matvec_pq2_0_gguf_nsg4_nr4_f32" => "matvec_pq2_0_gguf_nsg4_nr4_f32_p64",
+                        "matvec_pq2_0_gguf_nsg4_nr8_f32" => "matvec_pq2_0_gguf_nsg4_nr8_f32_p64",
+                        "matvec_ptq1_0_gguf_nsg2_nr2_f32" => "matvec_ptq1_0_gguf_nsg2_nr2_f32_p64",
+                        "matvec_ptq1_0_gguf_nsg2_nr4_f32" => "matvec_ptq1_0_gguf_nsg2_nr4_f32_p64",
+                        "matvec_ptq1_0_gguf_nsg2_nr8_f32" => "matvec_ptq1_0_gguf_nsg2_nr8_f32_p64",
+                        "matvec_ptq1_0_gguf_nsg4_nr2_f32" => "matvec_ptq1_0_gguf_nsg4_nr2_f32_p64",
+                        "matvec_ptq1_0_gguf_nsg4_nr4_f32" => "matvec_ptq1_0_gguf_nsg4_nr4_f32_p64",
+                        "matvec_ptq1_0_gguf_nsg4_nr8_f32" => "matvec_ptq1_0_gguf_nsg4_nr8_f32_p64",
+                        _ => return Ok(None),
+                    }
+                } else {
+                    art_base
                 };
                 let rows_per_wg = nsg * nr0;
                 (
