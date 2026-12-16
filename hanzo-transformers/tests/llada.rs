@@ -1,4 +1,4 @@
-//! Integration tests for native LLaDA / Jin 1 masked diffusion language model.
+//! Integration tests for native LLaDA masked diffusion language model (dLLM).
 
 use std::collections::HashMap;
 
@@ -167,7 +167,6 @@ fn config_parses_real_llada_8b_instruct_and_1_5_schema() -> Result<()> {
 
     let parsed: Config = serde_json::from_str(hf_json).expect("parse LLaDA-8B/1.5 config.json");
     let preset = Config::llada_8b();
-    let jin1 = Config::jin1_8b();
 
     assert_eq!(parsed.d_model, preset.d_model);
     assert_eq!(parsed.n_heads, preset.n_heads);
@@ -187,7 +186,6 @@ fn config_parses_real_llada_8b_instruct_and_1_5_schema() -> Result<()> {
     assert_eq!(parsed.eos_token_id, 126_081);
     assert!((parsed.rms_norm_eps - 1e-5).abs() < 1e-12);
     assert!((parsed.rope_theta - 500_000.0).abs() < 1e-6);
-    assert_eq!(jin1.d_model, parsed.d_model);
 
     // Minimal config verifying serde defaults (n_kv_heads, mask_token_id, eos_token_id).
     let minimal_json = r#"{
