@@ -1,8 +1,8 @@
-//! LLaDA / Jin 1 (Masked Diffusion Language Model) implementation.
+//! LLaDA (Masked Diffusion Language Model, dLLM) implementation.
 //!
 //! Native implementation of the LLaDA bidirectional masked diffusion transformer
-//! (used by `GSAI-ML/LLaDA-8B-Base`, `GSAI-ML/LLaDA-8B-Instruct`, `GSAI-ML/LLaDA-1.5`,
-//! and Hanzo Jin 1) with Fast-dLLM Prefix & Dual Block KV-Caching and modernized
+//! (used by `GSAI-ML/LLaDA-8B-Base`, `GSAI-ML/LLaDA-8B-Instruct`, `GSAI-ML/LLaDA-1.5`)
+//! with Fast-dLLM Prefix & Dual Block KV-Caching and modernized
 //! parallel confidence-threshold unmasking.
 //!
 //! Weight layout matches the published Hugging Face `LLaDAModelLM` checkpoints directly
@@ -60,7 +60,7 @@ fn default_eos_token_id() -> u32 {
     126_081
 }
 
-/// Configuration for LLaDA / Jin 1 masked diffusion models.
+/// Configuration for LLaDA masked diffusion language models (dLLMs).
 ///
 /// Deserializes directly from OLMo/LLaDA `config.json` files shipped with
 /// `GSAI-ML/LLaDA-8B-Base`, `GSAI-ML/LLaDA-8B-Instruct`, and `GSAI-ML/LLaDA-1.5`.
@@ -124,11 +124,6 @@ impl Config {
             weight_tying: false,
             scale_logits: false,
         }
-    }
-
-    /// Alias for [`Config::llada_8b`] (Hanzo Jin 1 8B architecture).
-    pub fn jin1_8b() -> Self {
-        Self::llada_8b()
     }
 
     /// Tiny configuration for fast CPU unit and integration tests.
@@ -627,7 +622,7 @@ impl LLaDABlock {
     }
 }
 
-/// Native LLaDA / Jin 1 bidirectional masked diffusion language model.
+/// Native LLaDA bidirectional masked diffusion language model (dLLM).
 #[derive(Debug, Clone)]
 pub struct LLaDA {
     wte: Embedding,
@@ -642,7 +637,7 @@ pub struct LLaDA {
 pub type Model = LLaDA;
 
 impl LLaDA {
-    /// Load a LLaDA / Jin 1 model from a `VarBuilder` rooted at the HF checkpoint
+    /// Load a LLaDA model from a `VarBuilder` rooted at the HF checkpoint
     /// (`model.transformer.{wte, blocks.N.*, ln_f, ff_out}`).
     pub fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         cfg.validate()?;
@@ -1124,7 +1119,7 @@ mod tests {
     #[test]
     fn presets_match_llada_8b() {
         let a = Config::llada_8b();
-        let b = Config::jin1_8b();
+        let b = Config::llada_8b();
         assert_eq!(a.d_model, 4096);
         assert_eq!(a.n_heads, 32);
         assert_eq!(a.effective_n_kv_heads(), 32);
