@@ -7926,53 +7926,12 @@ impl BackendDevice for VulkanDevice {
                 .queue_family_index(qfi)
                 .queue_priorities(&prios)];
 
-            // Probe cooperative-matrix support: need the device extension AND a config with
-            // fp16 A/B, fp32 C/result at subgroup scope. Guard the query on the extension being
-            // advertised (the loader's fn pointer is only valid then) so WSL/Dozen stays on the
-            // plain tiled path.
             let dev_exts = instance
                 .enumerate_device_extension_properties(pdev)
                 .unwrap_or_default();
             let has_cm_ext = dev_exts.iter().any(|e| {
                 CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::cooperative_matrix::NAME
             });
-            let (cm_mnk, coopmat_i8_16x16x16) = if has_cm_ext {
-                let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
-                let props = cm
-                    .get_physical_device_cooperative_matrix_properties(pdev)
-                    .unwrap_or_default();
-                let f16_mnk = props
-                    .iter()
-                    .find(|p| {
-                        p.a_type == vk::ComponentTypeKHR::FLOAT16
-                            && p.b_type == vk::ComponentTypeKHR::FLOAT16
-                            && p.c_type == vk::ComponentTypeKHR::FLOAT32
-                            && p.result_type == vk::ComponentTypeKHR::FLOAT32
-                            && p.scope == vk::ScopeKHR::SUBGROUP
-                    })
-                    .map(|p| (p.m_size, p.n_size, p.k_size));
-                let has_i8_16 = props.iter().any(|p| {
-                    p.a_type == vk::ComponentTypeKHR::SINT8
-                        && p.b_type == vk::ComponentTypeKHR::SINT8
-                        && p.c_type == vk::ComponentTypeKHR::SINT32
-                        && p.result_type == vk::ComponentTypeKHR::SINT32
-                        && (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
-                        && p.scope == vk::ScopeKHR::SUBGROUP
-                });
-                (f16_mnk, has_i8_16)
-            } else {
-                (None, false)
-            };
-            let coopmat = cm_mnk.is_some();
-            let cm_mnk = cm_mnk.unwrap_or((0, 0, 0));
-            // Default ON when the device advertises coopmat: the register-blocked kernel
-            // (bmm_coopmat_rb) measured 1.3-2.7x over the fp32 bmm_reg on the real AMD driver and a
-            // full Qwen3-0.6B forward's argmax matched CPU exactly (fp16 inputs, fp32 accumulate).
-            // Set VK_COOPMAT=0 to force the fp32 path (e.g. if precision matters).
-            let cm_use = coopmat
-                && std::env::var("VK_COOPMAT")
-                    .map(|v| v != "0")
-                    .unwrap_or(true);
 
             // VK_KHR_push_descriptor: lets `dispatch` push buffer handles inline into the command
             // buffer (vkCmdPushDescriptorSetKHR) instead of allocating + updating + binding a
@@ -8021,7 +7980,9 @@ impl BackendDevice for VulkanDevice {
             // Vulkan 1.3 / `VK_EXT_subgroup_size_control` negotiation for GPUs whose default
             // subgroup width is neither 32 nor 64 (e.g. Intel Arc / Xe / Core Ultra reporting 8 or
             // 16 natively while supporting minSubgroupSize=8..maxSubgroupSize=32).
-            let pdev_api_version = instance.get_physical_device_properties(pdev).api_version;
+            let pdev_props = instance.get_physical_device_properties(pdev);
+            let pdev_api_version = pdev_props.api_version;
+            let pdev_vendor_id = pdev_props.vendor_id;
             let has_sg_size_control_ext = dev_exts.iter().any(|e| {
                 CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::subgroup_size_control::NAME
             });
@@ -8088,6 +8049,65 @@ impl BackendDevice for VulkanDevice {
             }
             let int_dot8 = idot_feat.shader_integer_dot_product != 0
                 && std::env::var("VK_INT_DOT")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+
+            // Probe cooperative-matrix support AFTER subgroup-size negotiation and int_dot8 query:
+            // - Explicitly select 16x16x16 f16 x f16 -> f32 at SUBGROUP scope (Intel Arc / Xe2
+            //   Battlemage B60/B70 advertises 8x16x16 SIMD16 DPAS before 16x16x16 SIMD32 DPAS, so
+            //   picking the first entry broke 16x16x16 coopmat shaders on Intel Xe2!).
+            // - Query the 4 required Vulkan feature flags before enabling them in DeviceCreateInfo
+            //   so drivers advertising the extension without float16/memory-model never fail
+            //   vkCreateDevice, and skip AMD RDNA2 (vendor 0x1002 without int_dot8 / WMMA).
+            let (cm_mnk, coopmat_i8_16x16x16) = if has_cm_ext {
+                let mut q_cm_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+                let mut q_mm_feat = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+                let mut q_f16_feat = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+                let mut q_s16_feat = vk::PhysicalDevice16BitStorageFeatures::default();
+                {
+                    let mut f2 = vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut q_cm_feat)
+                        .push_next(&mut q_mm_feat)
+                        .push_next(&mut q_f16_feat)
+                        .push_next(&mut q_s16_feat);
+                    instance.get_physical_device_features2(pdev, &mut f2);
+                }
+                let cm = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+                let props = cm
+                    .get_physical_device_cooperative_matrix_properties(pdev)
+                    .unwrap_or_default();
+                let f16_mnk = select_coopmat_f16_16x16x16(
+                    &props,
+                    q_cm_feat.cooperative_matrix != 0,
+                    q_mm_feat.vulkan_memory_model != 0
+                        && q_mm_feat.vulkan_memory_model_device_scope != 0,
+                    q_f16_feat.shader_float16 != 0,
+                    q_s16_feat.storage_buffer16_bit_access != 0,
+                    subgroup_size,
+                    pdev_vendor_id,
+                    idot_feat.shader_integer_dot_product != 0,
+                );
+                let has_i8_16 = f16_mnk.is_some()
+                    && props.iter().any(|p| {
+                        p.a_type == vk::ComponentTypeKHR::SINT8
+                            && p.b_type == vk::ComponentTypeKHR::SINT8
+                            && p.c_type == vk::ComponentTypeKHR::SINT32
+                            && p.result_type == vk::ComponentTypeKHR::SINT32
+                            && (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                            && p.scope == vk::ScopeKHR::SUBGROUP
+                    });
+                (f16_mnk, has_i8_16)
+            } else {
+                (None, false)
+            };
+            let coopmat = cm_mnk.is_some();
+            let cm_mnk = cm_mnk.unwrap_or((0, 0, 0));
+            // Default ON when the device advertises 16x16x16 f16->f32 coopmat: the register-blocked
+            // kernel (bmm_coopmat_rb) measured 1.3-2.7x over fp32 bmm_reg on AMD RDNA3.5 and
+            // unlocks Intel Xe2 Battlemage (Arc Pro B60/B70) SIMD32 16x16x16 DPAS.
+            // Set VK_COOPMAT=0 to force the fp32 path.
+            let cm_use = coopmat
+                && std::env::var("VK_COOPMAT")
                     .map(|v| v != "0")
                     .unwrap_or(true);
 
@@ -13551,6 +13571,49 @@ fn negotiate_subgroup_size(
     }
 }
 
+/// Select the subgroup-scope `16x16x16` `FLOAT16 x FLOAT16 -> FLOAT32` cooperative-matrix config
+/// used by all coopmat SPIR-V kernels (`bmm_coopmat*`, `mul_mm_q4k_coopmat`, `mul_mm_q6k_coopmat`,
+/// DSL FlashAttention).
+///
+/// Intel Arc / Xe2 (Battlemage B580 / Arc Pro B60 / B70) advertises `(8, 16, 16)` (SIMD16 DPAS)
+/// ahead of `(16, 16, 16)` (SIMD32 DPAS); explicitly matching `(16, 16, 16)` prevents grabbing
+/// `(8, 16, 16)` while requiring all 4 Vulkan features and a 32/64-lane effective subgroup width.
+/// Also filters out AMD RDNA2 (`vendor_id == 0x1002` without `shader_integer_dot_product`), which
+/// lacks hardware WMMA even on drivers that expose the extension.
+#[allow(clippy::too_many_arguments)]
+fn select_coopmat_f16_16x16x16(
+    props: &[vk::CooperativeMatrixPropertiesKHR<'_>],
+    has_cm_feat: bool,
+    has_vmm_feat: bool,
+    has_f16_feat: bool,
+    has_s16_feat: bool,
+    effective_subgroup_size: u32,
+    vendor_id: u32,
+    has_int_dot8: bool,
+) -> Option<(u32, u32, u32)> {
+    const AMD_VENDOR_ID: u32 = 0x1002;
+    if !(has_cm_feat && has_vmm_feat && has_f16_feat && has_s16_feat) {
+        return None;
+    }
+    if !matches!(effective_subgroup_size, 32 | 64) {
+        return None;
+    }
+    if vendor_id == AMD_VENDOR_ID && !has_int_dot8 {
+        return None;
+    }
+    props
+        .iter()
+        .find(|p| {
+            p.scope == vk::ScopeKHR::SUBGROUP
+                && (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                && p.a_type == vk::ComponentTypeKHR::FLOAT16
+                && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                && p.result_type == vk::ComponentTypeKHR::FLOAT32
+        })
+        .map(|p| (p.m_size, p.n_size, p.k_size))
+}
+
 /// Extract `local_size_x` from SPIR-V `OpExecutionMode LocalSize` (opcode 16, mode 17).
 fn spirv_local_size_x(spv: &[u32]) -> Option<u32> {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -13699,6 +13762,58 @@ mod subgroup_size_control_tests {
         );
         assert_eq!(neg_small.effective_subgroup_size, 8);
         assert_eq!(neg_small.required_subgroup_size, None);
+    }
+
+    #[test]
+    fn select_coopmat_intel_xe2_picks_16x16x16_over_8x16x16_and_guards_features() {
+        let mk = |m: u32, n: u32, k: u32| {
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .m_size(m)
+                .n_size(n)
+                .k_size(k)
+                .a_type(vk::ComponentTypeKHR::FLOAT16)
+                .b_type(vk::ComponentTypeKHR::FLOAT16)
+                .c_type(vk::ComponentTypeKHR::FLOAT32)
+                .result_type(vk::ComponentTypeKHR::FLOAT32)
+                .scope(vk::ScopeKHR::SUBGROUP)
+        };
+        // Intel Arc Pro B60/B70 (Xe2 Battlemage, vendor 0x8086): advertises 8x16x16 before 16x16x16.
+        let xe2_props = [mk(8, 16, 16), mk(16, 16, 16)];
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&xe2_props, true, true, true, true, 32, 0x8086, true),
+            Some((16, 16, 16)),
+            "Intel Xe2 must select 16x16x16 SIMD32 DPAS rather than 8x16x16"
+        );
+        // Device advertising only 8x16x16 must NOT enable 16x16x16 coopmat kernels.
+        let only_8x16 = [mk(8, 16, 16)];
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&only_8x16, true, true, true, true, 32, 0x8086, true),
+            None
+        );
+        // Unpinned 16-lane subgroup cannot run 32/64-lane coopmat kernels.
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&xe2_props, true, true, true, true, 16, 0x8086, true),
+            None
+        );
+        // Missing float16 / memory-model feature must fail closed rather than fail vkCreateDevice.
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&xe2_props, true, true, false, true, 32, 0x8086, true),
+            None
+        );
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&xe2_props, true, false, true, true, 32, 0x8086, true),
+            None
+        );
+        // AMD RDNA2 (0x1002 without int_dot8) stays off; RDNA3/3.5 (with int_dot8) enables 16x16x16.
+        let amd_props = [mk(16, 16, 16)];
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&amd_props, true, true, true, true, 64, 0x1002, false),
+            None
+        );
+        assert_eq!(
+            select_coopmat_f16_16x16x16(&amd_props, true, true, true, true, 64, 0x1002, true),
+            Some((16, 16, 16))
+        );
     }
 
     #[test]

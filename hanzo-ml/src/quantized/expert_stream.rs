@@ -29,9 +29,14 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-/// Reserved out of the RAM budget for page cache and activations.
+/// Reserved out of the RAM budget for page cache and activations (desktop Linux/macOS).
 const PAGE_CACHE_RESERVE: u64 = 2_500_000_000;
 const ACTIVATION_RESERVE: u64 = 1_200_000_000;
+/// On iOS, `F_NOCACHE` bypasses the file page cache so page-cache reserve is 0, and Jetsam
+/// headroom (`os_proc_available_memory()`) is typically 2-6 GB; reserving 384 MB for activations
+/// and Metal command buffers leaves real room for the expert LRU instead of clamping to cap=1.
+const IOS_PAGE_CACHE_RESERVE: u64 = 0;
+const IOS_ACTIVATION_RESERVE: u64 = 384_000_000;
 /// Fraction of MemAvailable the cache may claim.
 const BUDGET_FRACTION: f64 = 0.88;
 /// Fraction of a bank's cap auto-pinned from the learned usage sidecar.
@@ -91,6 +96,7 @@ impl ExpertStreamBank {
         k: usize,
     ) -> Result<Arc<Self>> {
         let file = File::open(path)?;
+        set_ios_nocache(&file);
         let bank = Arc::new(Self {
             name,
             file,
@@ -483,13 +489,14 @@ pub fn finalize() {
         Some(gb) => (gb * 1e9) as u64,
         None => mem_available_bytes(),
     };
-    let budget = (avail as f64 * BUDGET_FRACTION) as u64;
-    let slack = PAGE_CACHE_RESERVE + ACTIVATION_RESERVE;
-    let for_cache = budget.saturating_sub(slack);
-    let mut cap = (for_cache / (n_banks * expert_bytes as u64)) as usize;
-
     let max_experts = banks.iter().map(|b| b.n_experts).max().unwrap_or(1);
-    cap = cap.clamp(1, max_experts);
+    let cap = compute_bank_cap(
+        avail,
+        n_banks,
+        expert_bytes,
+        max_experts,
+        cfg!(target_os = "ios"),
+    );
     for b in &banks {
         b.set_cap(cap);
     }
@@ -644,9 +651,41 @@ fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> Result<()> {
     crate::bail!("streaming experts require a unix positional-read (pread) platform")
 }
 
+/// Compute per-bank LRU capacity from available RAM bytes.
+fn compute_bank_cap(
+    avail: u64,
+    n_banks: u64,
+    expert_bytes: usize,
+    max_experts: usize,
+    is_ios: bool,
+) -> usize {
+    let budget = (avail as f64 * BUDGET_FRACTION) as u64;
+    let slack = if is_ios {
+        IOS_PAGE_CACHE_RESERVE + IOS_ACTIVATION_RESERVE
+    } else {
+        PAGE_CACHE_RESERVE + ACTIVATION_RESERVE
+    };
+    let for_cache = budget.saturating_sub(slack);
+    let denom = n_banks.max(1).saturating_mul((expert_bytes as u64).max(1));
+    let cap = (for_cache / denom) as usize;
+    cap.clamp(1, max_experts.max(1))
+}
+
+/// On iOS, bypass the unified page cache (`F_NOCACHE`) on streaming expert file descriptors so
+/// GBs of NVMe reads never inflate Jetsam footprint.
+#[cfg(target_os = "ios")]
+fn set_ios_nocache(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn set_ios_nocache(_file: &File) {}
+
 /// Drop the just-read file pages so the page cache stays bounded. Best-effort; no alignment needed.
-/// Linux-only: Darwin has no `posix_fadvise` (its nearest hint, `F_NOCACHE`, changes fd semantics
-/// rather than advising a range), so everywhere else this is a no-op and the page cache self-evicts.
+/// Linux-only: iOS sets `F_NOCACHE` on open; macOS self-evicts page cache without Jetsam kills.
 #[cfg(target_os = "linux")]
 fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
     use std::os::unix::io::AsRawFd;
@@ -663,8 +702,19 @@ fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
 #[cfg(not(target_os = "linux"))]
 fn fadvise_dontneed(_file: &File, _offset: u64, _len: u64) {}
 
-/// MemAvailable in bytes: `/proc/meminfo` on Linux, a conservative fallback elsewhere.
+/// MemAvailable in bytes: `/proc/meminfo` on Linux, `os_proc_available_memory()` (Jetsam headroom)
+/// on iOS, and a conservative fallback elsewhere.
 fn mem_available_bytes() -> u64 {
+    #[cfg(target_os = "ios")]
+    {
+        extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        let avail = unsafe { os_proc_available_memory() } as u64;
+        if avail > 0 {
+            return avail;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
@@ -690,7 +740,7 @@ fn mem_available_bytes() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{tier_decay, tier_pick_swap, REPIN_MAX_SWAPS};
+    use super::{compute_bank_cap, tier_decay, tier_pick_swap, REPIN_MAX_SWAPS};
 
     /// Apply the swap policy to a pinned set exactly as `repin` does (cold slot -> hot expert),
     /// minus the disk I/O, so we can assert on convergence and the swap cap in isolation.
@@ -802,5 +852,110 @@ mod tests {
         assert_eq!(simulate(&heat, &mut pinned, REPIN_MAX_SWAPS), 1);
         pinned.sort_unstable();
         assert_eq!(pinned, vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn ios_jetsam_budget_sizes_real_lru_cap() {
+        // 8 GB iPhone with 3.5 GB Jetsam headroom (`os_proc_available_memory()`), 60 banks x 2 MB.
+        // Desktop reserves (3.7 GB) would wipe out the entire budget and clamp to cap=1; iOS
+        // reserves (0 page cache with F_NOCACHE + 384 MB activations) size a 22-expert/bank LRU.
+        let avail = 3_500_000_000u64;
+        assert_eq!(compute_bank_cap(avail, 60, 2_000_000, 128, false), 1);
+        let ios_cap = compute_bank_cap(avail, 60, 2_000_000, 128, true);
+        assert_eq!(ios_cap, 22);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn stream_bank_indexed_moe_forward_direct_metal_matches_cpu() -> crate::Result<()> {
+        let Ok(metal_dev) = crate::Device::new_metal(0) else {
+            return Ok(());
+        };
+        let (n_experts, n_out, k_in) = (4usize, 32usize, 64usize);
+        let dtype = super::GgmlDType::Q4_0;
+        let expert_elems = n_out * k_in;
+        let mut all_bytes = Vec::new();
+        for e in 0..n_experts {
+            let vals: Vec<f32> = (0..expert_elems)
+                .map(|i| (((i * 13 + e * 29 + 7) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let t = crate::Tensor::from_vec(vals, (n_out, k_in), &crate::Device::Cpu)?;
+            let qt = super::super::QTensor::quantize(&t, dtype)?;
+            all_bytes.extend_from_slice(&qt.data()?);
+        }
+        let expert_bytes = all_bytes.len() / n_experts;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "hanzo_ml_stream_metal_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &all_bytes)?;
+
+        let bank = super::ExpertStreamBank::open(
+            "blk.0.ffn_gate_exps".into(),
+            &tmp_path,
+            0,
+            expert_bytes,
+            n_experts,
+            dtype,
+            n_out,
+            k_in,
+        )?;
+        bank.set_cap(2);
+
+        let stream_qt = super::super::QTensor::new(
+            super::super::QStorage::Stream(bank),
+            vec![n_experts, n_out, k_in],
+        )?;
+        let metal_resident_qt = super::super::QTensor::new(
+            super::super::QStorage::from_data(
+                std::borrow::Cow::Borrowed(&all_bytes),
+                &metal_dev,
+                dtype,
+            )?,
+            vec![n_experts, n_out, k_in],
+        )?;
+        let cpu_qt = super::super::QTensor::new(
+            super::super::QStorage::from_data(
+                std::borrow::Cow::Owned(all_bytes),
+                &crate::Device::Cpu,
+                dtype,
+            )?,
+            vec![n_experts, n_out, k_in],
+        )?;
+
+        let x_vals: Vec<f32> = (0..2 * k_in)
+            .map(|i| (((i * 17 + 3) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let x_cpu = crate::Tensor::from_vec(x_vals.clone(), (2, 1, k_in), &crate::Device::Cpu)?;
+        let ids_cpu = crate::Tensor::from_vec(vec![3u32, 1, 0, 2], (2, 2), &crate::Device::Cpu)?;
+        let x_metal = x_cpu.to_device(&metal_dev)?;
+        let ids_metal = ids_cpu.to_device(&metal_dev)?;
+
+        let y_cpu = cpu_qt.indexed_moe_forward(&x_cpu, &ids_cpu)?;
+        let y_metal_res = metal_resident_qt
+            .indexed_moe_forward(&x_metal, &ids_metal)?
+            .to_device(&crate::Device::Cpu)?;
+        let y_metal_stream = stream_qt
+            .indexed_moe_forward(&x_metal, &ids_metal)?
+            .to_device(&crate::Device::Cpu)?;
+
+        let _ = std::fs::remove_file(&tmp_path);
+        let diff_vs_resident = (&y_metal_res - &y_metal_stream)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        let diff_vs_cpu = (&y_cpu - &y_metal_stream)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff_vs_resident < 1e-5,
+            "QStorage::Stream on Metal must match resident QStorage::Metal: diff={diff_vs_resident}"
+        );
+        assert!(
+            diff_vs_cpu < 5e-2,
+            "QStorage::Stream on Metal diverged from CPU: diff={diff_vs_cpu}"
+        );
+        Ok(())
     }
 }
