@@ -2559,6 +2559,154 @@ pub fn moe_gate_up(
     ))
 }
 
+/// Fused MoE gate + up + SiLU projection: computes `silu(gate(x)) * up(x)` in a single pass.
+///
+/// On CUDA for `Q4_K`, `Q6_K`, and `Q8_0` at `1 <= batch <= 16` (decode `M = 1` and speculative
+/// verify `M <= 16`), this quantizes `x` directly from `BF16`/`F16`/`F32` into Q8_1 once and
+/// fuses `gate`, `up`, and `silu(gate) * up` in registers without materializing intermediate
+/// `gate` or `up` tensors to DRAM. For `2 <= batch <= 16`, an on-GPU warp-ballot gather
+/// deduplicates expert weight loads across tokens sharing the same expert with zero host sync.
+///
+/// All other backends, dtypes, and large-batch prefill (`batch > 16`) cleanly fall back to
+/// `moe_gate_up(x, ids, gate, up)` followed by `silu * up`.
+pub fn moe_gate_up_silu(x: &Tensor, ids: &Tensor, gate: &QMatMul, up: &QMatMul) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+            if let (QStorage::Cuda(gs), QStorage::Cuda(us)) = (&*gq.storage, &*uq.storage) {
+                let dt = gq.storage.dtype();
+                let batch = x.dim(0)?;
+                let in_dtype = x.dtype();
+                if (1..=16).contains(&batch)
+                    && x.rank() == 3
+                    && matches!(in_dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && dt == uq.storage.dtype()
+                    && cuda::QCudaStorage::supports_fused_moe_gguf(dt)
+                    && gq.shape() == uq.shape()
+                {
+                    if let Ok((_e, _n, k)) = gq.shape().dims3() {
+                        if x.dim(2)? == k && k.is_multiple_of(dt.block_size()) {
+                            let xc_t = x.contiguous()?;
+                            let ids_u32 = if ids.dtype() == DType::U32 {
+                                ids.contiguous()?
+                            } else {
+                                ids.to_dtype(DType::U32)?.contiguous()?
+                            };
+                            let (x_s, x_l) = xc_t.storage_and_layout();
+                            let (i_s, i_l) = ids_u32.storage_and_layout();
+                            if let (Storage::Cuda(xc), Storage::Cuda(ic)) = (&*x_s, &*i_s) {
+                                let (out_s, out_shape) = gs.indexed_moe_gate_up_silu(
+                                    gq.shape(),
+                                    us,
+                                    uq.shape(),
+                                    xc,
+                                    x_l,
+                                    ic,
+                                    i_l,
+                                )?;
+                                return Ok(crate::tensor::from_storage(
+                                    Storage::Cuda(out_s),
+                                    out_shape,
+                                    crate::op::BackpropOp::none(),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (g, u) = moe_gate_up(x, ids, gate, up)?;
+    g.silu()?.mul(&u)
+}
+
+/// Fused MoE down projection + routing-weighted top-k combine: computes
+/// `sum_{k=0}^{topk-1} weights[t, k] * down(x[t, k], ids[t, k])` into `[batch, hidden]`.
+///
+/// On CUDA for `Q4_K`, `Q6_K`, and `Q8_0` at `1 <= batch <= 16`, this quantizes `x` directly from
+/// `BF16`/`F16`/`F32` into Q8_1 once and reduces routing-weighted expert outputs directly into
+/// `[batch, hidden]` without materializing `[batch, topk, hidden]` or launching a separate
+/// `moe_weighted_combine` kernel.
+///
+/// All other backends, dtypes, and large-batch prefill (`batch > 16`) cleanly fall back to
+/// `down.indexed_moe_forward(x, ids)` followed by an F32-accumulated weighted sum across `topk`.
+pub fn moe_down_weighted_combine(
+    x: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    down: &QMatMul,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        if let QMatMul::QTensor(dq) = down {
+            if let QStorage::Cuda(ds) = &*dq.storage {
+                let dt = dq.storage.dtype();
+                let batch = x.dim(0)?;
+                let in_dtype = x.dtype();
+                if (1..=16).contains(&batch)
+                    && x.rank() == 3
+                    && matches!(in_dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && cuda::QCudaStorage::supports_fused_moe_gguf(dt)
+                {
+                    if let Ok((_e, _n, k)) = dq.shape().dims3() {
+                        if x.dim(2)? == k && k.is_multiple_of(dt.block_size()) {
+                            let xc_t = x.contiguous()?;
+                            let ids_u32 = if ids.dtype() == DType::U32 {
+                                ids.contiguous()?
+                            } else {
+                                ids.to_dtype(DType::U32)?.contiguous()?
+                            };
+                            let w_f32 = if weights.dtype() == DType::F32 {
+                                weights.contiguous()?
+                            } else {
+                                weights.to_dtype(DType::F32)?.contiguous()?
+                            };
+                            let (x_s, x_l) = xc_t.storage_and_layout();
+                            let (i_s, i_l) = ids_u32.storage_and_layout();
+                            let (w_s, w_l) = w_f32.storage_and_layout();
+                            if let (Storage::Cuda(xc), Storage::Cuda(ic), Storage::Cuda(wc)) =
+                                (&*x_s, &*i_s, &*w_s)
+                            {
+                                let (out_s, out_shape) = ds.indexed_moe_down_weighted_combine(
+                                    dq.shape(),
+                                    xc,
+                                    x_l,
+                                    ic,
+                                    i_l,
+                                    wc,
+                                    w_l,
+                                )?;
+                                return Ok(crate::tensor::from_storage(
+                                    Storage::Cuda(out_s),
+                                    out_shape,
+                                    crate::op::BackpropOp::none(),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out_dtype = x.dtype();
+    let batch = x.dim(0)?;
+    let n_slots = ids.elem_count();
+    if batch == 0 || !n_slots.is_multiple_of(batch) {
+        crate::bail!("moe_down_weighted_combine: invalid batch={batch} ids_len={n_slots}");
+    }
+    let topk = n_slots / batch;
+    let down_out = down.indexed_moe_forward(x, ids)?;
+    let w = weights.reshape((batch, topk, 1))?.to_dtype(DType::F32)?;
+    let combined = down_out.to_dtype(DType::F32)?.broadcast_mul(&w)?.sum(1)?;
+    if out_dtype == DType::F32 {
+        Ok(combined)
+    } else {
+        combined.to_dtype(out_dtype)
+    }
+}
+
 impl QMatMul {
     pub fn from_arc(qtensor: std::sync::Arc<QTensor>) -> Result<Self> {
         // Native Vulkan quantized path: keep the GGML quantized blocks in VRAM and run the matching

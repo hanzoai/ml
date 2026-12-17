@@ -24,6 +24,7 @@ fn main() {
             PathBuf::from("src/moe/moe_gguf.cu"),
             PathBuf::from("src/moe/moe_wmma.cu"),
             PathBuf::from("src/moe/moe_wmma_gguf.cu"),
+            PathBuf::from("src/moe/moe_fused_gguf.cu"),
             PathBuf::from("src/mmvq_gguf.cu"),
             PathBuf::from("src/fattn_ds4.cu"),
         ];

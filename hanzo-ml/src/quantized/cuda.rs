@@ -1287,6 +1287,90 @@ fn indexed_moe_kernel_name(dtype: GgmlDType) -> Option<&'static str> {
     })
 }
 
+const FUSED_MOE_Q8_1_BLOCK_SIZE: usize = 32;
+const FUSED_MOE_Q8_1_TYPE_SIZE: usize = 40; // half2 ds (4) + float d_f32 (4) + int8_t qs[32] (32)
+
+fn fused_moe_gguf_quant_type(dtype: GgmlDType) -> Option<i32> {
+    match dtype {
+        GgmlDType::Q8_0 => Some(0),
+        GgmlDType::Q4K => Some(1),
+        GgmlDType::Q6K => Some(5),
+        _ => None,
+    }
+}
+
+fn fused_moe_io_dtype(dtype: crate::DType) -> Option<i32> {
+    match dtype {
+        crate::DType::F32 => Some(0),
+        crate::DType::F16 => Some(1),
+        crate::DType::BF16 => Some(2),
+        _ => None,
+    }
+}
+
+struct FusedMoeWorkspaceSlot {
+    slice: CudaSlice<u8>,
+    cap: usize,
+    arrivals: CudaSlice<u32>,
+    arrivals_cap: usize,
+}
+
+static FUSED_MOE_WORKSPACE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<crate::cuda_backend::DeviceId, FusedMoeWorkspaceSlot>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn fused_moe_workspace_ensure(
+    dev: &CudaDevice,
+    bytes: usize,
+    arrivals_len: usize,
+) -> Result<(
+    u64,
+    u64,
+    std::sync::MutexGuard<
+        'static,
+        std::collections::HashMap<crate::cuda_backend::DeviceId, FusedMoeWorkspaceSlot>,
+    >,
+)> {
+    let bytes = bytes.max(256);
+    let arrivals_len = arrivals_len.max(64);
+    let map =
+        FUSED_MOE_WORKSPACE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let device_key = dev.id();
+    let mut guard = map.lock().unwrap();
+    let slot = match guard.entry(device_key) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            let slot = entry.into_mut();
+            if slot.cap < bytes {
+                slot.slice = unsafe { dev.alloc::<u8>(bytes)? };
+                slot.cap = bytes;
+            }
+            if slot.arrivals_cap < arrivals_len {
+                // Zero-initialized once on allocation; arrive_last resets each touched counter
+                // back to 0 before returning, so subsequent launches need zero memset.
+                slot.arrivals = dev.alloc_zeros::<u32>(arrivals_len)?;
+                slot.arrivals_cap = arrivals_len;
+            }
+            slot
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let slice = unsafe { dev.alloc::<u8>(bytes)? };
+            let arrivals = dev.alloc_zeros::<u32>(arrivals_len)?;
+            entry.insert(FusedMoeWorkspaceSlot {
+                slice,
+                cap: bytes,
+                arrivals,
+                arrivals_cap: arrivals_len,
+            })
+        }
+    };
+    let stream = dev.cuda_stream();
+    let ptr = slot.slice.device_ptr(&stream).0;
+    let arrivals_ptr = slot.arrivals.device_ptr(&stream).0;
+    Ok((ptr, arrivals_ptr, guard))
+}
+
 fn indexed_moe_forward_fused_q8_1_input(
     weight: &CudaView<u8>,
     w_shape: &crate::Shape, //[num_experts, n, k]
@@ -1563,6 +1647,439 @@ impl QCudaStorage {
             ),
             (CudaStorage::wrap_cuda_slice(out_u, dev.clone()), out_shape),
         ))
+    }
+
+    /// True iff the SOTA fused MoE GGUF kernels (`gate+up+SiLU` and `down+weighted_combine`)
+    /// support `dtype` (`Q4_K`, `Q6_K`, `Q8_0`).
+    pub fn supports_fused_moe_gguf(dtype: GgmlDType) -> bool {
+        fused_moe_gguf_quant_type(dtype).is_some()
+    }
+
+    /// Fused MoE `gate + up + SiLU * up` on CUDA for `Q4_K`, `Q6_K`, `Q8_0` (`M = 1` decode and
+    /// `M <= 16` speculative verify). Directly quantizes `F32`/`F16`/`BF16` input into Q8_1 once
+    /// into a cached per-device scratch workspace and computes `silu(gate(x)) * up(x)` in registers
+    /// in ONE kernel launch without materializing intermediate `gate` or `up` tensors to DRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_moe_gate_up_silu(
+        &self,
+        gate_shape: &crate::Shape,
+        up: &Self,
+        up_shape: &crate::Shape,
+        input: &CudaStorage,
+        input_l: &crate::Layout,
+        ids: &CudaStorage,
+        ids_l: &crate::Layout,
+    ) -> Result<(CudaStorage, crate::Shape)> {
+        let w_dtype = self.dtype();
+        let quant_type = fused_moe_gguf_quant_type(w_dtype).ok_or_else(|| {
+            crate::Error::Msg(format!(
+                "indexed_moe_gate_up_silu: unsupported weight dtype {w_dtype:?}"
+            ))
+            .bt()
+        })?;
+        let (num_experts, n, k) = gate_shape.dims3()?;
+        let (ue, un, uk) = up_shape.dims3()?;
+        if up.dtype() != w_dtype || ue != num_experts || un != n || uk != k {
+            crate::bail!("indexed_moe_gate_up_silu: mismatched gate/up banks");
+        }
+        if !k.is_multiple_of(w_dtype.block_size()) {
+            crate::bail!(
+                "indexed_moe_gate_up_silu: k={k} not divisible by block size {}",
+                w_dtype.block_size()
+            );
+        }
+        let in_shape = input_l.shape();
+        if in_shape.rank() != 3 || in_shape.dims()[2] != k {
+            crate::bail!(
+                "indexed_moe_gate_up_silu: expected [batch, 1|topk, {k}], got {in_shape:?}"
+            );
+        }
+        let batch = in_shape.dims()[0];
+        let input_dim1 = in_shape.dims()[1];
+        let n_slots = ids_l.shape().elem_count();
+        if batch == 0 || !n_slots.is_multiple_of(batch) {
+            crate::bail!("indexed_moe_gate_up_silu: invalid batch={batch} ids_len={n_slots}");
+        }
+        let topk = n_slots / batch;
+        if input_dim1 != 1 && input_dim1 != topk {
+            crate::bail!(
+                "indexed_moe_gate_up_silu: input dim1={input_dim1} must be 1 or topk={topk}"
+            );
+        }
+
+        let in_dtype = input.dtype();
+        let io_dtype = fused_moe_io_dtype(in_dtype).ok_or_else(|| {
+            crate::Error::Msg(format!(
+                "indexed_moe_gate_up_silu: unsupported activation dtype {in_dtype:?}"
+            ))
+            .bt()
+        })?;
+        let (in_o1, in_o2) = input_l.contiguous_offsets().ok_or_else(|| {
+            crate::Error::Msg("indexed_moe_gate_up_silu: input must be contiguous".to_string()).bt()
+        })?;
+        let (ids_o1, ids_o2) = ids_l.contiguous_offsets().ok_or_else(|| {
+            crate::Error::Msg("indexed_moe_gate_up_silu: ids must be contiguous".to_string()).bt()
+        })?;
+
+        let dev = &self.device;
+        let stream = dev.cuda_stream();
+        let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+
+        let total_rows = batch * input_dim1;
+        let q8_bytes = total_rows * (k / FUSED_MOE_Q8_1_BLOCK_SIZE) * FUSED_MOE_Q8_1_TYPE_SIZE;
+        let (scratch_ptr, _arrivals_ptr, _ws_guard) =
+            fused_moe_workspace_ensure(dev, q8_bytes, 64)?;
+        let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
+
+        let ids_slice = ids.as_cuda_slice::<u32>()?;
+        let ids_view = ids_slice.slice(ids_o1..ids_o2);
+        let (ids_ptr, _ids_guard) = ids_view.device_ptr(&stream);
+        let (gw_ptr, _gw_guard) = self.data.inner.device_ptr(&stream);
+        let (uw_ptr, _uw_guard) = up.data.inner.device_ptr(&stream);
+
+        let out_elems = batch * topk * n;
+        let out_storage = match in_dtype {
+            crate::DType::F32 => {
+                let in_slice = input.as_cuda_slice::<f32>()?;
+                let in_view = in_slice.slice(in_o1..in_o2);
+                let out = unsafe { dev.alloc::<f32>(out_elems)? };
+                {
+                    let (in_ptr, _in_guard) = in_view.device_ptr(&stream);
+                    let (out_ptr, _out_guard) = out.device_ptr(&stream);
+                    unsafe {
+                        hanzo_kernels::ffi::hanzo_moe_quantize_q8_1(
+                            in_ptr as *const std::ffi::c_void,
+                            scratch_ptr,
+                            k as i32,
+                            total_rows as i32,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                        hanzo_kernels::ffi::hanzo_moe_gate_up_silu_gguf(
+                            gw_ptr as *const std::ffi::c_void,
+                            uw_ptr as *const std::ffi::c_void,
+                            scratch_ptr as *const std::ffi::c_void,
+                            ids_ptr as *const u32,
+                            out_ptr as *mut std::ffi::c_void,
+                            num_experts as i32,
+                            n as i32,
+                            k as i32,
+                            batch as i32,
+                            topk as i32,
+                            input_dim1 as i32,
+                            quant_type,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }
+            crate::DType::F16 => {
+                let in_slice = input.as_cuda_slice::<f16>()?;
+                let in_view = in_slice.slice(in_o1..in_o2);
+                let out = unsafe { dev.alloc::<f16>(out_elems)? };
+                {
+                    let (in_ptr, _in_guard) = in_view.device_ptr(&stream);
+                    let (out_ptr, _out_guard) = out.device_ptr(&stream);
+                    unsafe {
+                        hanzo_kernels::ffi::hanzo_moe_quantize_q8_1(
+                            in_ptr as *const std::ffi::c_void,
+                            scratch_ptr,
+                            k as i32,
+                            total_rows as i32,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                        hanzo_kernels::ffi::hanzo_moe_gate_up_silu_gguf(
+                            gw_ptr as *const std::ffi::c_void,
+                            uw_ptr as *const std::ffi::c_void,
+                            scratch_ptr as *const std::ffi::c_void,
+                            ids_ptr as *const u32,
+                            out_ptr as *mut std::ffi::c_void,
+                            num_experts as i32,
+                            n as i32,
+                            k as i32,
+                            batch as i32,
+                            topk as i32,
+                            input_dim1 as i32,
+                            quant_type,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }
+            crate::DType::BF16 => {
+                let in_slice = input.as_cuda_slice::<bf16>()?;
+                let in_view = in_slice.slice(in_o1..in_o2);
+                let out = unsafe { dev.alloc::<bf16>(out_elems)? };
+                {
+                    let (in_ptr, _in_guard) = in_view.device_ptr(&stream);
+                    let (out_ptr, _out_guard) = out.device_ptr(&stream);
+                    unsafe {
+                        hanzo_kernels::ffi::hanzo_moe_quantize_q8_1(
+                            in_ptr as *const std::ffi::c_void,
+                            scratch_ptr,
+                            k as i32,
+                            total_rows as i32,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                        hanzo_kernels::ffi::hanzo_moe_gate_up_silu_gguf(
+                            gw_ptr as *const std::ffi::c_void,
+                            uw_ptr as *const std::ffi::c_void,
+                            scratch_ptr as *const std::ffi::c_void,
+                            ids_ptr as *const u32,
+                            out_ptr as *mut std::ffi::c_void,
+                            num_experts as i32,
+                            n as i32,
+                            k as i32,
+                            batch as i32,
+                            topk as i32,
+                            input_dim1 as i32,
+                            quant_type,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }
+            _ => unreachable!(),
+        };
+
+        let out_shape: crate::Shape = vec![batch, topk, n].into();
+        Ok((out_storage, out_shape))
+    }
+
+    /// Fused MoE `down + weighted_combine` on CUDA for `Q4_K`, `Q6_K`, `Q8_0` (`M = 1` decode and
+    /// `M <= 16` speculative verify). Directly quantizes `F32`/`F16`/`BF16` input into Q8_1 once
+    /// and reduces routing-weighted expert outputs directly into `[batch, hidden]` without
+    /// materializing `[batch, topk, hidden]` or launching a separate `moe_weighted_combine`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_moe_down_weighted_combine(
+        &self,
+        down_shape: &crate::Shape,
+        input: &CudaStorage,
+        input_l: &crate::Layout,
+        ids: &CudaStorage,
+        ids_l: &crate::Layout,
+        weights: &CudaStorage,
+        weights_l: &crate::Layout,
+    ) -> Result<(CudaStorage, crate::Shape)> {
+        let w_dtype = self.dtype();
+        let quant_type = fused_moe_gguf_quant_type(w_dtype).ok_or_else(|| {
+            crate::Error::Msg(format!(
+                "indexed_moe_down_weighted_combine: unsupported weight dtype {w_dtype:?}"
+            ))
+            .bt()
+        })?;
+        let (num_experts, n, k) = down_shape.dims3()?;
+        if !k.is_multiple_of(w_dtype.block_size()) {
+            crate::bail!(
+                "indexed_moe_down_weighted_combine: k={k} not divisible by block size {}",
+                w_dtype.block_size()
+            );
+        }
+        let in_shape = input_l.shape();
+        if in_shape.rank() != 3 || in_shape.dims()[2] != k {
+            crate::bail!(
+                "indexed_moe_down_weighted_combine: expected [batch, topk|1, {k}], got {in_shape:?}"
+            );
+        }
+        let batch = in_shape.dims()[0];
+        let input_dim1 = in_shape.dims()[1];
+        let n_slots = ids_l.shape().elem_count();
+        if batch == 0 || !n_slots.is_multiple_of(batch) {
+            crate::bail!(
+                "indexed_moe_down_weighted_combine: invalid batch={batch} ids_len={n_slots}"
+            );
+        }
+        let topk = n_slots / batch;
+        if input_dim1 != 1 && input_dim1 != topk {
+            crate::bail!(
+                "indexed_moe_down_weighted_combine: input dim1={input_dim1} must be 1 or topk={topk}"
+            );
+        }
+        if weights_l.shape().elem_count() != n_slots {
+            crate::bail!(
+                "indexed_moe_down_weighted_combine: weights len {} != ids len {n_slots}",
+                weights_l.shape().elem_count()
+            );
+        }
+
+        let in_dtype = input.dtype();
+        let io_dtype = fused_moe_io_dtype(in_dtype).ok_or_else(|| {
+            crate::Error::Msg(format!(
+                "indexed_moe_down_weighted_combine: unsupported activation dtype {in_dtype:?}"
+            ))
+            .bt()
+        })?;
+        let (in_o1, in_o2) = input_l.contiguous_offsets().ok_or_else(|| {
+            crate::Error::Msg(
+                "indexed_moe_down_weighted_combine: input must be contiguous".to_string(),
+            )
+            .bt()
+        })?;
+        let (ids_o1, ids_o2) = ids_l.contiguous_offsets().ok_or_else(|| {
+            crate::Error::Msg(
+                "indexed_moe_down_weighted_combine: ids must be contiguous".to_string(),
+            )
+            .bt()
+        })?;
+        let (w_o1, w_o2) = weights_l.contiguous_offsets().ok_or_else(|| {
+            crate::Error::Msg(
+                "indexed_moe_down_weighted_combine: weights must be contiguous".to_string(),
+            )
+            .bt()
+        })?;
+
+        let dev = &self.device;
+        let stream = dev.cuda_stream();
+        let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+
+        let total_rows = batch * input_dim1;
+        let q8_bytes = total_rows * (k / FUSED_MOE_Q8_1_BLOCK_SIZE) * FUSED_MOE_Q8_1_TYPE_SIZE;
+        let q8_bytes_aligned = pad(q8_bytes, 256);
+        let published_bytes = batch * topk * n * std::mem::size_of::<f32>();
+        let arrivals_len = n.div_ceil(4);
+        let (scratch_base, arrivals_base, _ws_guard) =
+            fused_moe_workspace_ensure(dev, q8_bytes_aligned + published_bytes, arrivals_len)?;
+        let scratch_q8_ptr = scratch_base as *mut std::ffi::c_void;
+        let published_ptr = (scratch_base + q8_bytes_aligned as u64) as *mut f32;
+        let arrivals_ptr = arrivals_base as *mut u32;
+
+        let ids_slice = ids.as_cuda_slice::<u32>()?;
+        let ids_view = ids_slice.slice(ids_o1..ids_o2);
+        let weights_slice = weights.as_cuda_slice::<f32>()?;
+        let weights_view = weights_slice.slice(w_o1..w_o2);
+        let (ids_ptr, _ids_guard) = ids_view.device_ptr(&stream);
+        let (weights_ptr, _weights_guard) = weights_view.device_ptr(&stream);
+        let (dw_ptr, _dw_guard) = self.data.inner.device_ptr(&stream);
+
+        let out_elems = batch * n;
+        let out_storage = match in_dtype {
+            crate::DType::F32 => {
+                let in_slice = input.as_cuda_slice::<f32>()?;
+                let in_view = in_slice.slice(in_o1..in_o2);
+                let out = unsafe { dev.alloc::<f32>(out_elems)? };
+                {
+                    let (in_ptr, _in_guard) = in_view.device_ptr(&stream);
+                    let (out_ptr, _out_guard) = out.device_ptr(&stream);
+                    unsafe {
+                        hanzo_kernels::ffi::hanzo_moe_quantize_q8_1(
+                            in_ptr as *const std::ffi::c_void,
+                            scratch_q8_ptr,
+                            k as i32,
+                            total_rows as i32,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                        hanzo_kernels::ffi::hanzo_moe_down_weighted_combine_gguf(
+                            dw_ptr as *const std::ffi::c_void,
+                            scratch_q8_ptr as *const std::ffi::c_void,
+                            ids_ptr as *const u32,
+                            weights_ptr as *const f32,
+                            published_ptr,
+                            arrivals_ptr,
+                            out_ptr as *mut std::ffi::c_void,
+                            num_experts as i32,
+                            n as i32,
+                            k as i32,
+                            batch as i32,
+                            topk as i32,
+                            input_dim1 as i32,
+                            quant_type,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }
+            crate::DType::F16 => {
+                let in_slice = input.as_cuda_slice::<f16>()?;
+                let in_view = in_slice.slice(in_o1..in_o2);
+                let out = unsafe { dev.alloc::<f16>(out_elems)? };
+                {
+                    let (in_ptr, _in_guard) = in_view.device_ptr(&stream);
+                    let (out_ptr, _out_guard) = out.device_ptr(&stream);
+                    unsafe {
+                        hanzo_kernels::ffi::hanzo_moe_quantize_q8_1(
+                            in_ptr as *const std::ffi::c_void,
+                            scratch_q8_ptr,
+                            k as i32,
+                            total_rows as i32,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                        hanzo_kernels::ffi::hanzo_moe_down_weighted_combine_gguf(
+                            dw_ptr as *const std::ffi::c_void,
+                            scratch_q8_ptr as *const std::ffi::c_void,
+                            ids_ptr as *const u32,
+                            weights_ptr as *const f32,
+                            published_ptr,
+                            arrivals_ptr,
+                            out_ptr as *mut std::ffi::c_void,
+                            num_experts as i32,
+                            n as i32,
+                            k as i32,
+                            batch as i32,
+                            topk as i32,
+                            input_dim1 as i32,
+                            quant_type,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }
+            crate::DType::BF16 => {
+                let in_slice = input.as_cuda_slice::<bf16>()?;
+                let in_view = in_slice.slice(in_o1..in_o2);
+                let out = unsafe { dev.alloc::<bf16>(out_elems)? };
+                {
+                    let (in_ptr, _in_guard) = in_view.device_ptr(&stream);
+                    let (out_ptr, _out_guard) = out.device_ptr(&stream);
+                    unsafe {
+                        hanzo_kernels::ffi::hanzo_moe_quantize_q8_1(
+                            in_ptr as *const std::ffi::c_void,
+                            scratch_q8_ptr,
+                            k as i32,
+                            total_rows as i32,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                        hanzo_kernels::ffi::hanzo_moe_down_weighted_combine_gguf(
+                            dw_ptr as *const std::ffi::c_void,
+                            scratch_q8_ptr as *const std::ffi::c_void,
+                            ids_ptr as *const u32,
+                            weights_ptr as *const f32,
+                            published_ptr,
+                            arrivals_ptr,
+                            out_ptr as *mut std::ffi::c_void,
+                            num_experts as i32,
+                            n as i32,
+                            k as i32,
+                            batch as i32,
+                            topk as i32,
+                            input_dim1 as i32,
+                            quant_type,
+                            io_dtype,
+                            stream_ptr,
+                        );
+                    }
+                }
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }
+            _ => unreachable!(),
+        };
+
+        let out_shape: crate::Shape = vec![batch, n].into();
+        Ok((out_storage, out_shape))
     }
 
     /// True for the i-quant codebook types, which have a native dp4a indexed-MoE DECODE kernel
