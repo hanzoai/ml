@@ -557,6 +557,12 @@ macro_rules! dispatch_cpu_storage {
                 let $variant = RocmStorageSlice::F64(mem);
                 $body
             }
+            CpuStorage::F8E4M3($data) => {
+                let bytes: Vec<u8> = $data.iter().map(|v| v.to_bits()).collect();
+                let mem = $self.clone_htod(bytes.as_slice())?;
+                let $variant = RocmStorageSlice::F8E4M3(mem);
+                $body
+            }
             _ => {
                 return Err(crate::Error::Msg(format!(
                     "CpuStorage variant not yet supported for ROCm"

@@ -193,6 +193,13 @@ rocm_dsl_artifacts! {
     "qsa_index_score_f32" => "qsa_index_score_f_f32",
     "qsa_index_score_f16" => "qsa_index_score_f_",
     "qsa_index_score_bf16" => "qsa_index_score_f_",
+    "qsa_topk_expand_f32" => "qsa_topk_expand",
+    "qsa_gather_paged_kv_f32" => "qsa_gather_paged_kv_f_f32",
+    "qsa_gather_paged_kv_f16" => "qsa_gather_paged_kv_f_",
+    "qsa_gather_paged_kv_bf16" => "qsa_gather_paged_kv_f_",
+    "qsa_gather_paged_kv_fp8_f32" => "qsa_gather_paged_kv_fp8_f_f32",
+    "qsa_gather_paged_kv_fp8_f16" => "qsa_gather_paged_kv_fp8_f_",
+    "qsa_gather_paged_kv_fp8_bf16" => "qsa_gather_paged_kv_fp8_f_",
     "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
@@ -1589,6 +1596,136 @@ impl RocmDevice {
             )?;
         }
         dsl::note_dispatch(QkImpl::Dsl, artifact, groups, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_topk_expand`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_topk_expand_dsl(
+        &self,
+        scores: (&RocmStorage, usize),
+        row_meta: (&RocmStorage, usize),
+        rows: usize,
+        stride_groups: usize,
+        blocks: usize,
+        ratio: usize,
+        out_width: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = "qsa_topk_expand_f32";
+        let out = self.alloc_dsl_u32(rows * out_width)?;
+        let dims = self.dsl_const_u32_slice(&[
+            rows as u32,
+            stride_groups as u32,
+            blocks as u32,
+            ratio as u32,
+            out_width as u32,
+        ])?;
+        let sp = rocm_storage_ptr(scores.0, scores.1, DType::F32)?;
+        let mp = rocm_storage_ptr(row_meta.0, row_meta.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, DType::U32)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[sp, mp, op, dims.as_ptr()],
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, stride_groups, rows);
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_gather_paged_kv`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gather_paged_kv_dsl(
+        &self,
+        dtype: DType,
+        cache: (&RocmStorage, usize),
+        block_table: (&RocmStorage, usize),
+        tokens: (&RocmStorage, usize),
+        layout_kind: u32,
+        heads: usize,
+        dim: usize,
+        block_size: usize,
+        x_vec: usize,
+        n_tokens: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match dtype {
+            DType::F32 => "qsa_gather_paged_kv_f32",
+            DType::F16 => "qsa_gather_paged_kv_f16",
+            DType::BF16 => "qsa_gather_paged_kv_bf16",
+            other => crate::bail!("rocm qsa_gather_paged_kv_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(heads * n_tokens * dim, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[
+            layout_kind,
+            heads as u32,
+            dim as u32,
+            block_size as u32,
+            x_vec as u32,
+            n_tokens as u32,
+        ])?;
+        let cp = rocm_storage_ptr(cache.0, cache.1, dtype)?;
+        let btp = rocm_storage_ptr(block_table.0, block_table.1, DType::U32)?;
+        let tkp = rocm_storage_ptr(tokens.0, tokens.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[cp, btp, tkp, op, dims.as_ptr()],
+                (n_tokens as u32, heads as u32, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n_tokens, heads);
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_gather_paged_kv_fp8`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gather_paged_kv_fp8_dsl(
+        &self,
+        out_dtype: DType,
+        cache: (&RocmStorage, usize),
+        scale: (&RocmStorage, usize),
+        block_table: (&RocmStorage, usize),
+        tokens: (&RocmStorage, usize),
+        layout_kind: u32,
+        heads: usize,
+        dim: usize,
+        block_size: usize,
+        x_vec: usize,
+        n_tokens: usize,
+    ) -> Result<RocmStorage> {
+        let artifact = match out_dtype {
+            DType::F32 => "qsa_gather_paged_kv_fp8_f32",
+            DType::F16 => "qsa_gather_paged_kv_fp8_f16",
+            DType::BF16 => "qsa_gather_paged_kv_fp8_bf16",
+            other => crate::bail!("rocm qsa_gather_paged_kv_fp8_dsl: unsupported dtype {other:?}"),
+        };
+        let out = self.alloc_dsl_float(heads * n_tokens * dim, out_dtype)?;
+        let dims = self.dsl_const_u32_slice(&[
+            layout_kind,
+            heads as u32,
+            dim as u32,
+            block_size as u32,
+            x_vec as u32,
+            n_tokens as u32,
+        ])?;
+        let cp = rocm_storage_ptr(cache.0, cache.1, DType::F8E4M3)?;
+        let scp = rocm_storage_ptr(scale.0, scale.1, DType::F32)?;
+        let btp = rocm_storage_ptr(block_table.0, block_table.1, DType::U32)?;
+        let tkp = rocm_storage_ptr(tokens.0, tokens.1, DType::U32)?;
+        let op = rocm_storage_ptr(&out, 0, out_dtype)?;
+        unsafe {
+            self.dispatch_dsl_raw(
+                artifact,
+                &[cp, scp, btp, tkp, op, dims.as_ptr()],
+                (n_tokens as u32, heads as u32, 1),
+                (256, 1, 1),
+            )?;
+        }
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n_tokens, heads);
         Ok(out)
     }
 

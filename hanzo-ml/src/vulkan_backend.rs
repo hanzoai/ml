@@ -467,6 +467,11 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "dflash2_topk_f32" => include_bytes!("vulkan/dsl/dflash2_topk_f32.spv"),
         "dflash2_greedy_walk_f32" => include_bytes!("vulkan/dsl/dflash2_greedy_walk_f32.spv"),
         "qsa_index_score_f32" => include_bytes!("vulkan/dsl/qsa_index_score_f32.spv"),
+        "qsa_topk_expand_f32" => include_bytes!("vulkan/dsl/qsa_topk_expand_f32.spv"),
+        "qsa_gather_paged_kv_f32" => include_bytes!("vulkan/dsl/qsa_gather_paged_kv_f32.spv"),
+        "qsa_gather_paged_kv_fp8_f32" => {
+            include_bytes!("vulkan/dsl/qsa_gather_paged_kv_fp8_f32.spv")
+        }
         "gdn_scan_trail_io_k128_v128_f32" => {
             include_bytes!("vulkan/dsl/gdn_scan_trail_io_k128_v128_f32.spv")
         }
@@ -479,6 +484,13 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
             include_bytes!("vulkan/dsl/dflash2_greedy_walk_f32_p64.spv")
         }
         "qsa_index_score_f32_p64" => include_bytes!("vulkan/dsl/qsa_index_score_f32_p64.spv"),
+        "qsa_topk_expand_f32_p64" => include_bytes!("vulkan/dsl/qsa_topk_expand_f32_p64.spv"),
+        "qsa_gather_paged_kv_f32_p64" => {
+            include_bytes!("vulkan/dsl/qsa_gather_paged_kv_f32_p64.spv")
+        }
+        "qsa_gather_paged_kv_fp8_f32_p64" => {
+            include_bytes!("vulkan/dsl/qsa_gather_paged_kv_fp8_f32_p64.spv")
+        }
         "gdn_scan_trail_io_k128_v128_f32_p64" => {
             include_bytes!("vulkan/dsl/gdn_scan_trail_io_k128_v128_f32_p64.spv")
         }
@@ -5418,6 +5430,79 @@ impl VulkanDevice {
             (groups as u32, rows as u32, 1),
             groups,
             rows,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_topk_expand` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_topk_expand_dsl(
+        &self,
+        scores: &VulkanStorage,
+        row_meta: &VulkanStorage,
+        rows: usize,
+        stride_groups: usize,
+        blocks: usize,
+        ratio: usize,
+        out_width: usize,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_u32(rows * out_width)?;
+        let dims = self.upload_u32(&[
+            rows as u32,
+            stride_groups as u32,
+            blocks as u32,
+            ratio as u32,
+            out_width as u32,
+        ])?;
+        let artifact = self.vk_dsl_name("qsa_topk_expand_f32", "qsa_topk_expand_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[scores.buffer, row_meta.buffer, out.buffer, dims.buffer],
+            &[2],
+            (rows as u32, 1, 1),
+            stride_groups,
+            rows,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_gather_paged_kv` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gather_paged_kv_dsl(
+        &self,
+        cache: &VulkanStorage,
+        block_table: &VulkanStorage,
+        tokens: &VulkanStorage,
+        layout_kind: u32,
+        heads: usize,
+        dim: usize,
+        block_size: usize,
+        x_vec: usize,
+        n_tokens: usize,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(heads * n_tokens * dim)?;
+        let dims = self.upload_u32(&[
+            layout_kind,
+            heads as u32,
+            dim as u32,
+            block_size as u32,
+            x_vec as u32,
+            n_tokens as u32,
+        ])?;
+        let artifact = self.vk_dsl_name("qsa_gather_paged_kv_f32", "qsa_gather_paged_kv_f32_p64");
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                cache.buffer,
+                block_table.buffer,
+                tokens.buffer,
+                out.buffer,
+                dims.buffer,
+            ],
+            &[3],
+            (n_tokens as u32, heads as u32, 1),
+            n_tokens,
+            heads,
         )?;
         Ok(out)
     }

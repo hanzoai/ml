@@ -1713,7 +1713,8 @@ fn zen6_specs<R: Runtime>() -> Vec<Spec<R>> {
 fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
     use hanzo_kernel::dflash2_qsa::{
         dflash2_block_conv_run, dflash2_greedy_walk_run, dflash2_topk_run, gdn_scan_trail_io_run,
-        qsa_index_score_run,
+        qsa_gather_paged_kv_fp8_run, qsa_gather_paged_kv_run, qsa_index_score_run,
+        qsa_topk_expand_run,
     };
 
     macro_rules! bconv_spec {
@@ -1772,6 +1773,43 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
                 entry: $entry,
                 launch: |c| {
                     let _ = qsa_index_score_run::<$ty, R>(c, &[$z; 32], &[$z; 32], 1, 2, 2, 16);
+                },
+            }
+        };
+    }
+
+    macro_rules! qsa_gather_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = qsa_gather_paged_kv_run::<$ty, R>(
+                        c, &[$z; 64], &[0u32; 2], &[0u32; 2], 0, 2, 16, 2, 4,
+                    );
+                },
+            }
+        };
+    }
+
+    macro_rules! qsa_gather_fp8_spec {
+        ($art:literal, $entry:literal, $ty:ty) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = qsa_gather_paged_kv_fp8_run::<$ty, R>(
+                        c,
+                        &[0u32; 16],
+                        &[1.0f32; 1],
+                        &[0u32; 2],
+                        &[0u32; 2],
+                        0,
+                        2,
+                        16,
+                        2,
+                        4,
+                    );
                 },
             }
         };
@@ -1859,6 +1897,47 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
             "qsa_index_score_f_",
             half::bf16,
             half::bf16::from_f32(0.0)
+        ),
+        Spec {
+            artifact: "qsa_topk_expand_f32",
+            entry: "qsa_topk_expand",
+            launch: |c| {
+                let _ =
+                    qsa_topk_expand_run::<R>(c, &[0.0f32; 16], &[16u32, 64, 2], 1, 16, 4, 4, 18);
+            },
+        },
+        qsa_gather_spec!(
+            "qsa_gather_paged_kv_f32",
+            "qsa_gather_paged_kv_f_f32",
+            f32,
+            0.0f32
+        ),
+        qsa_gather_spec!(
+            "qsa_gather_paged_kv_f16",
+            "qsa_gather_paged_kv_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        qsa_gather_spec!(
+            "qsa_gather_paged_kv_bf16",
+            "qsa_gather_paged_kv_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
+        ),
+        qsa_gather_fp8_spec!(
+            "qsa_gather_paged_kv_fp8_f32",
+            "qsa_gather_paged_kv_fp8_f_f32",
+            f32
+        ),
+        qsa_gather_fp8_spec!(
+            "qsa_gather_paged_kv_fp8_f16",
+            "qsa_gather_paged_kv_fp8_f_",
+            half::f16
+        ),
+        qsa_gather_fp8_spec!(
+            "qsa_gather_paged_kv_fp8_bf16",
+            "qsa_gather_paged_kv_fp8_f_",
+            half::bf16
         ),
         gdn_trail_spec!(
             "gdn_scan_trail_io_k128_v128_f32",
@@ -2694,7 +2773,7 @@ fn main() {
                             || s.artifact.starts_with("qk_norm_partial_rope_")
                             || s.artifact.starts_with("gdn_decode_mixer_128_")
                             || s.artifact.starts_with("dflash2_")
-                            || s.artifact.starts_with("qsa_index_score_")
+                            || s.artifact.starts_with("qsa_")
                             || s.artifact.starts_with("gdn_scan_trail_io_")
                             || s.artifact.starts_with("ple_"));
                     if force_p64 && hw_plane != 64 {
