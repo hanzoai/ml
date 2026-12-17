@@ -2686,6 +2686,13 @@ dsl_artifacts! {
     "qsa_index_score_f32" => "qsa_index_score_f_f32",
     "qsa_index_score_f16" => "qsa_index_score_f_",
     "qsa_index_score_bf16" => "qsa_index_score_f_",
+    "qsa_topk_expand_f32" => "qsa_topk_expand",
+    "qsa_gather_paged_kv_f32" => "qsa_gather_paged_kv_f_f32",
+    "qsa_gather_paged_kv_f16" => "qsa_gather_paged_kv_f_",
+    "qsa_gather_paged_kv_bf16" => "qsa_gather_paged_kv_f_",
+    "qsa_gather_paged_kv_fp8_f32" => "qsa_gather_paged_kv_fp8_f_f32",
+    "qsa_gather_paged_kv_fp8_f16" => "qsa_gather_paged_kv_fp8_f_",
+    "qsa_gather_paged_kv_fp8_bf16" => "qsa_gather_paged_kv_fp8_f_",
     "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
@@ -4443,6 +4450,165 @@ impl MetalDevice {
             },
             objc2_metal::MTLSize {
                 width: 64,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `qsa_topk_expand`: exact deterministic on-GPU QSA top-k selection + token expand.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_topk_expand_dsl(
+        &self,
+        scores: (&Buffer, usize),
+        row_meta: (&Buffer, usize),
+        out_tokens: (&Buffer, usize),
+        rows: usize,
+        stride_groups: usize,
+        blocks: usize,
+        ratio: usize,
+        out_width: usize,
+    ) -> Result<()> {
+        if rows == 0 || out_width == 0 {
+            return Ok(());
+        }
+        let dims = [
+            rows as u32,
+            stride_groups as u32,
+            blocks as u32,
+            ratio as u32,
+            out_width as u32,
+        ];
+        self.dispatch_dsl_bindings(
+            "qsa_topk_expand_f32",
+            &[
+                DslBinding::In(scores.0, scores.1),
+                DslBinding::In(row_meta.0, row_meta.1),
+                DslBinding::Out(out_tokens.0, out_tokens.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 8],
+            objc2_metal::MTLSize {
+                width: rows,
+                height: 1,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `qsa_gather_paged_kv`: coalesced single-launch paged KV gather.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gather_paged_kv_dsl(
+        &self,
+        dtype: crate::DType,
+        cache: (&Buffer, usize),
+        block_table: (&Buffer, usize),
+        tokens: (&Buffer, usize),
+        out: (&Buffer, usize),
+        layout_kind: u32,
+        heads: usize,
+        dim: usize,
+        block_size: usize,
+        x_vec: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "qsa_gather_paged_kv_f32",
+            crate::DType::F16 => "qsa_gather_paged_kv_f16",
+            crate::DType::BF16 => "qsa_gather_paged_kv_bf16",
+            other => crate::bail!("qsa_gather_paged_kv_dsl: unsupported dtype {other:?}"),
+        };
+        if n_tokens == 0 || heads == 0 {
+            return Ok(());
+        }
+        let dims = [
+            layout_kind,
+            heads as u32,
+            dim as u32,
+            block_size as u32,
+            x_vec as u32,
+            n_tokens as u32,
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(cache.0, cache.1),
+                DslBinding::In(block_table.0, block_table.1),
+                DslBinding::In(tokens.0, tokens.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 10],
+            objc2_metal::MTLSize {
+                width: n_tokens,
+                height: heads,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `qsa_gather_paged_kv_fp8`: fused paged `F8E4M3` gather + dequant + scale.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_gather_paged_kv_fp8_dsl(
+        &self,
+        out_dtype: crate::DType,
+        cache: (&Buffer, usize),
+        scale: (&Buffer, usize),
+        block_table: (&Buffer, usize),
+        tokens: (&Buffer, usize),
+        out: (&Buffer, usize),
+        layout_kind: u32,
+        heads: usize,
+        dim: usize,
+        block_size: usize,
+        x_vec: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        let artifact = match out_dtype {
+            crate::DType::F32 => "qsa_gather_paged_kv_fp8_f32",
+            crate::DType::F16 => "qsa_gather_paged_kv_fp8_f16",
+            crate::DType::BF16 => "qsa_gather_paged_kv_fp8_bf16",
+            other => crate::bail!("qsa_gather_paged_kv_fp8_dsl: unsupported dtype {other:?}"),
+        };
+        if n_tokens == 0 || heads == 0 {
+            return Ok(());
+        }
+        let dims = [
+            layout_kind,
+            heads as u32,
+            dim as u32,
+            block_size as u32,
+            x_vec as u32,
+            n_tokens as u32,
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(cache.0, cache.1),
+                DslBinding::In(scale.0, scale.1),
+                DslBinding::In(block_table.0, block_table.1),
+                DslBinding::In(tokens.0, tokens.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 12],
+            objc2_metal::MTLSize {
+                width: n_tokens,
+                height: heads,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 256,
                 height: 1,
                 depth: 1,
             },

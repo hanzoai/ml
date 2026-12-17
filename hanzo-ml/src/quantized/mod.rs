@@ -2290,6 +2290,70 @@ pub fn moe_gate_up(
     gate: &QMatMul,
     up: &QMatMul,
 ) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    {
+        if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+            if let (QStorage::Cuda(gs), QStorage::Cuda(us)) = (&*gq.storage, &*uq.storage) {
+                let dt = gq.storage.dtype();
+                let batch = x.dim(0)?;
+                if batch == 1
+                    && x.dim(1)? == 1
+                    && dt == uq.storage.dtype()
+                    && cuda::QCudaStorage::supports_indexed_moe(dt)
+                    && gq.shape() == uq.shape()
+                {
+                    let out_dtype = x.dtype();
+                    let xf = if out_dtype == DType::F32 {
+                        x.contiguous()?
+                    } else {
+                        x.to_dtype(DType::F32)?.contiguous()?
+                    };
+                    let ids_u32 = if ids.dtype() == DType::U32 {
+                        ids.contiguous()?
+                    } else {
+                        ids.to_dtype(DType::U32)?.contiguous()?
+                    };
+                    let (x_s, x_l) = xf.storage_and_layout();
+                    let (i_s, i_l) = ids_u32.storage_and_layout();
+                    if let (Storage::Cuda(xc), Storage::Cuda(ic)) = (&*x_s, &*i_s) {
+                        let ((gs_out, g_shape), (us_out, u_shape)) = gs
+                            .indexed_moe_gate_up_decode(
+                                gq.shape(),
+                                us,
+                                uq.shape(),
+                                xc,
+                                x_l,
+                                ic,
+                                i_l,
+                            )?;
+                        let g = crate::tensor::from_storage(
+                            Storage::Cuda(gs_out),
+                            g_shape,
+                            crate::op::BackpropOp::none(),
+                            false,
+                        );
+                        let u = crate::tensor::from_storage(
+                            Storage::Cuda(us_out),
+                            u_shape,
+                            crate::op::BackpropOp::none(),
+                            false,
+                        );
+                        let g = if out_dtype == DType::F32 {
+                            g
+                        } else {
+                            g.to_dtype(out_dtype)?
+                        };
+                        let u = if out_dtype == DType::F32 {
+                            u
+                        } else {
+                            u.to_dtype(out_dtype)?
+                        };
+                        return Ok((g, u));
+                    }
+                }
+            }
+        }
+    }
     #[cfg(feature = "rocm")]
     {
         if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {

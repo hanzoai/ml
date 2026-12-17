@@ -795,3 +795,482 @@ pub fn gdn_scan_trail_io_run<F: Float + CubeElement, R: Runtime>(
         f32::from_bytes(&client.read_one_unchecked(trh)).to_vec(),
     )
 }
+
+/// Maps an IEEE-754 `f32` score to a monotonic `u32` descending-order radix key
+/// (`+inf` -> smallest key, higher finite > lower finite, `-0.0 == +0.0`, NaN -> `u32::MAX`).
+#[device]
+fn f32_desc_key(v: f32) -> u32 {
+    let mut out = u32::new(0xffff_ffffi64);
+    if v == v {
+        let mut vn = v;
+        if vn == 0.0f32 {
+            vn = 0.0f32;
+        }
+        let bits = u32::reinterpret(vn);
+        if (bits & 0x8000_0000u32) != 0u32 {
+            out = bits;
+        } else {
+            out = 0x7fff_ffffu32 - bits;
+        }
+    }
+    out
+}
+
+/// Exact IEEE FP8 E4M3FN byte (`0..=255` in low 8 bits of `u32`) to `f32`.
+#[device]
+fn fp8_e4m3_to_f32(byte: u32) -> f32 {
+    let sign = (byte & 0x80u32) << 24u32;
+    let exp = (byte >> 3u32) & 0x0fu32;
+    let mant = byte & 0x07u32;
+    let out = if exp == 0u32 {
+        let mag = f32::cast_from(mant) * 0.001953125f32; // 2^-9
+        if sign != 0u32 {
+            -mag
+        } else {
+            mag
+        }
+    } else if exp == 15u32 && mant == 7u32 {
+        f32::reinterpret(sign | 0x7fc0_0000u32)
+    } else {
+        let f32_exp = (exp + 120u32) << 23u32;
+        let f32_mant = mant << 20u32;
+        f32::reinterpret(sign | f32_exp | f32_mant)
+    };
+    out
+}
+
+/// Canonical DSL `qsa_topk_expand`: exact deterministic on-GPU QSA top-k group selection
+/// (supports arbitrary `blocks`, including `blocks = 512` for Zen7/Qwen4 `top_k = 2048, ratio = 4`,
+/// and arbitrary context lengths up to 1M+) with fused ascending token expansion + open-tail append.
+///
+/// Matches `qsa::top` bit-for-bit: score descending, `-0.0` tied with `+0.0`, ties broken by lower
+/// group index, emitted in ascending group order, each selected group `j` expanded to
+/// `[j*ratio .. (j+1)*ratio)` followed by `[tail_start .. tail_start + tail_len)`.
+///
+/// - `scores`: `[rows, stride_groups]` (`f32`)
+/// - `row_meta`: `[rows * 3]` (`u32`): per row `[visible_groups, tail_start, tail_len]`
+/// - `out_tokens`: `[rows, out_width]` (`u32`, unused tail slots filled with `u32::MAX`)
+/// - `dims`: `[rows, stride_groups, blocks, ratio, out_width]`
+///
+/// Grid: `(rows, 1, 1)`, Block: `(256, 1, 1)`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn qsa_topk_expand(
+    scores: &Array<f32>,
+    row_meta: &Array<u32>,
+    out_tokens: &mut Array<u32>,
+    dims: &Array<u32>,
+) {
+    let rows = dims[0] as usize;
+    let stride_groups = dims[1] as usize;
+    let blocks = dims[2] as usize;
+    let ratio = dims[3] as usize;
+    let out_width = dims[4] as usize;
+
+    let row = CUBE_POS as usize;
+    if row >= rows {
+        terminate!();
+    }
+    let tid = UNIT_POS as usize;
+    let row_base = row * stride_groups;
+    let out_base = row * out_width;
+    let visible_g = row_meta[row * 3usize] as usize;
+    let tail_start = row_meta[row * 3usize + 1usize];
+    let tail_len = row_meta[row * 3usize + 2usize] as usize;
+
+    let hist = SharedMemory::<Atomic<u32>>::new(256usize);
+    let mut s_state = SharedMemory::<u32>::new(4usize); // [0]=prefix, [1]=mask, [2]=rem, [3]=out_idx
+    let mut s_flag = SharedMemory::<u32>::new(256usize);
+    let mut s_slot = SharedMemory::<u32>::new(256usize);
+
+    if visible_g <= blocks {
+        // Keep all visible groups in ascending order.
+        let mut g = tid;
+        while g < visible_g {
+            let mut r = 0usize;
+            while r < ratio {
+                let dst = g * ratio + r;
+                if dst < out_width {
+                    out_tokens[out_base + dst] = (g * ratio + r) as u32;
+                }
+                r += 1usize;
+            }
+            g += DFLASH2_TOPK_THREADS;
+        }
+        let tail_off = visible_g * ratio;
+        let mut t = tid;
+        while t < tail_len {
+            let dst = tail_off + t;
+            if dst < out_width {
+                out_tokens[out_base + dst] = tail_start + (t as u32);
+            }
+            t += DFLASH2_TOPK_THREADS;
+        }
+        let mut p = tail_off + tail_len + tid;
+        while p < out_width {
+            out_tokens[out_base + p] = DFLASH2_INVALID_IDX;
+            p += DFLASH2_TOPK_THREADS;
+        }
+        terminate!();
+    }
+
+    if tid == 0usize {
+        s_state[0] = 0u32; // prefix
+        s_state[1] = 0u32; // mask
+        s_state[2] = blocks as u32; // remaining rank (1-based)
+        s_state[3] = 0u32; // emitted group count
+    }
+    sync_cube();
+
+    // 4-pass 8-bit MSB radix select finds exact (thresh, ties_needed) for any blocks <= visible_g.
+    let mut pass = 0u32;
+    while pass < 4u32 {
+        let shift = 24u32 - pass * 8u32;
+        hist[tid].store(0u32);
+        sync_cube();
+
+        let prefix = s_state[0];
+        let mask = s_state[1];
+        let mut j = tid;
+        while j < visible_g {
+            let key = f32_desc_key(scores[row_base + j]);
+            if (key & mask) == prefix {
+                let bucket = ((key >> shift) & 0xffu32) as usize;
+                hist[bucket].fetch_add(1u32);
+            }
+            j += DFLASH2_TOPK_THREADS;
+        }
+        sync_cube();
+
+        if tid == 0usize {
+            let rem = s_state[2];
+            let mut acc = u32::new(0i64);
+            let mut chosen = u32::new(255i64);
+            let mut prev_acc = u32::new(0i64);
+            let mut found = u32::new(0i64);
+            let mut b = 0usize;
+            while b < 256usize {
+                if found == 0u32 {
+                    let c = hist[b].load();
+                    if acc + c >= rem {
+                        chosen = b as u32;
+                        prev_acc = acc;
+                        found = u32::new(1i64);
+                    }
+                    acc += c;
+                }
+                b += 1usize;
+            }
+            s_state[0] = prefix | (chosen << shift);
+            s_state[1] = mask | (0xffu32 << shift);
+            s_state[2] = rem - prev_acc;
+        }
+        sync_cube();
+        pass += 1u32;
+    }
+
+    // Emit selected groups in ascending group-index order in 256-group chunks.
+    let thresh = s_state[0];
+    let mut chunk_base = 0usize;
+    while chunk_base < visible_g {
+        let j = chunk_base + tid;
+        let mut fl = 0u32;
+        if j < visible_g {
+            let key = f32_desc_key(scores[row_base + j]);
+            if key < thresh {
+                fl = 1u32;
+            } else if key == thresh {
+                fl = 2u32;
+            }
+        }
+        s_flag[tid] = fl;
+        sync_cube();
+
+        if tid == 0usize {
+            let mut out_idx = s_state[3];
+            let mut ties_left = s_state[2];
+            let mut i = 0usize;
+            while i < DFLASH2_TOPK_THREADS {
+                let f = s_flag[i];
+                if f == 1u32 {
+                    s_slot[i] = out_idx;
+                    out_idx += 1u32;
+                } else if f == 2u32 && ties_left > 0u32 {
+                    s_slot[i] = out_idx;
+                    out_idx += 1u32;
+                    ties_left -= 1u32;
+                } else {
+                    s_slot[i] = DFLASH2_INVALID_IDX;
+                }
+                i += 1usize;
+            }
+            s_state[3] = out_idx;
+            s_state[2] = ties_left;
+        }
+        sync_cube();
+
+        let slot = s_slot[tid];
+        if slot != DFLASH2_INVALID_IDX {
+            let slot_u = slot as usize;
+            let mut r = 0usize;
+            while r < ratio {
+                let dst = slot_u * ratio + r;
+                if dst < out_width {
+                    out_tokens[out_base + dst] = (j * ratio + r) as u32;
+                }
+                r += 1usize;
+            }
+        }
+        sync_cube();
+        chunk_base += DFLASH2_TOPK_THREADS;
+    }
+
+    // Append open tail tokens and pad any unused output slots.
+    let tail_off = blocks * ratio;
+    let mut t = tid;
+    while t < tail_len {
+        let dst = tail_off + t;
+        if dst < out_width {
+            out_tokens[out_base + dst] = tail_start + (t as u32);
+        }
+        t += DFLASH2_TOPK_THREADS;
+    }
+    let mut p = tail_off + tail_len + tid;
+    while p < out_width {
+        out_tokens[out_base + p] = DFLASH2_INVALID_IDX;
+        p += DFLASH2_TOPK_THREADS;
+    }
+}
+
+/// Canonical DSL `qsa_gather_paged_kv`: coalesced single-launch gather from paged KV cache
+/// (`Key [B,H,D/x,S,x]`, `Value [B,H,D,S]`, or `Hnd [B,H,S,D]`) indexed directly by GPU
+/// `block_table` and GPU `tokens` (`[n_tokens]` u32) into contiguous `[H, n_tokens, D]`.
+///
+/// Eliminates the `n_tokens * H * D` (1M+ element) scalar `index_select` index tensor,
+/// host block-table downloads, and transpose/contiguous passes on QSA sparse decode/prefill.
+///
+/// - `dims`: `[layout_kind, heads, dim, block_size, x_vec, n_tokens]`
+///   (`layout_kind`: `0 = Key`, `1 = Value`, `2 = Hnd`)
+///
+/// Grid: `(n_tokens, heads, 1)`, Block: `(256, 1, 1)`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn qsa_gather_paged_kv<F: Float>(
+    cache: &Array<F>,
+    block_table: &Array<u32>,
+    tokens: &Array<u32>,
+    out: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let layout_kind = dims[0];
+    let heads = dims[1] as usize;
+    let dim = dims[2] as usize;
+    let block_size = dims[3] as usize;
+    let x_vec = dims[4] as usize;
+    let n_tokens = dims[5] as usize;
+
+    let t = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    if t >= n_tokens || h >= heads {
+        terminate!();
+    }
+    let tok = tokens[t] as usize;
+    let blk = block_table[tok / block_size] as usize;
+    let off = tok % block_size;
+    let out_row = (h * n_tokens + t) * dim;
+
+    let mut d = UNIT_POS as usize;
+    let step = CUBE_DIM as usize;
+    while d < dim {
+        let src = if layout_kind == 0u32 {
+            // Key: [blocks, heads, dim/x, block_size, x]
+            let chunks = dim / x_vec;
+            let c = d / x_vec;
+            let xi = d % x_vec;
+            (((blk * heads + h) * chunks + c) * block_size + off) * x_vec + xi
+        } else if layout_kind == 1u32 {
+            // Value: [blocks, heads, dim, block_size]
+            ((blk * heads + h) * dim + d) * block_size + off
+        } else {
+            // Hnd: [blocks, heads, block_size, dim]
+            ((blk * heads + h) * block_size + off) * dim + d
+        };
+        out[out_row + d] = cache[src];
+        d += step;
+    }
+}
+
+/// Canonical DSL `qsa_gather_paged_kv_fp8`: fused paged `F8E4M3` KV gather + exact E4M3FN
+/// dequantization + scale multiplication into contiguous `[H, n_tokens, D]` (`F` = BF16/F16/F32).
+///
+/// `cache_u32` views the raw `u8` F8E4M3 paged buffer as packed `u32` words (4 bytes/word,
+/// avoiding Vulkan 8-bit storage-buffer capability requirements).
+/// `scale` holds `[1]` f32 scalar multiplier (`1.0` when unscaled).
+///
+/// - `dims`: `[layout_kind, heads, dim, block_size, x_vec, n_tokens]`
+///
+/// Grid: `(n_tokens, heads, 1)`, Block: `(256, 1, 1)`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn qsa_gather_paged_kv_fp8<F: Float>(
+    cache_u32: &Array<u32>,
+    scale: &Array<f32>,
+    block_table: &Array<u32>,
+    tokens: &Array<u32>,
+    out: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let layout_kind = dims[0];
+    let heads = dims[1] as usize;
+    let dim = dims[2] as usize;
+    let block_size = dims[3] as usize;
+    let x_vec = dims[4] as usize;
+    let n_tokens = dims[5] as usize;
+
+    let t = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    if t >= n_tokens || h >= heads {
+        terminate!();
+    }
+    let tok = tokens[t] as usize;
+    let blk = block_table[tok / block_size] as usize;
+    let off = tok % block_size;
+    let out_row = (h * n_tokens + t) * dim;
+    let sc = scale[0];
+
+    let mut d = UNIT_POS as usize;
+    let step = CUBE_DIM as usize;
+    while d < dim {
+        let src_byte = if layout_kind == 0u32 {
+            let chunks = dim / x_vec;
+            let c = d / x_vec;
+            let xi = d % x_vec;
+            (((blk * heads + h) * chunks + c) * block_size + off) * x_vec + xi
+        } else if layout_kind == 1u32 {
+            ((blk * heads + h) * dim + d) * block_size + off
+        } else {
+            ((blk * heads + h) * block_size + off) * dim + d
+        };
+        let word = cache_u32[src_byte >> 2usize];
+        let shift = ((src_byte & 3usize) as u32) * 8u32;
+        let b = (word >> shift) & 0xffu32;
+        out[out_row + d] = F::cast_from(fp8_e4m3_to_f32(b) * sc);
+        d += step;
+    }
+}
+
+pub fn qsa_topk_expand_run<R: Runtime>(
+    client: &ComputeClient<R>,
+    scores: &[f32],
+    row_meta: &[u32],
+    rows: usize,
+    stride_groups: usize,
+    blocks: usize,
+    ratio: usize,
+    out_width: usize,
+) -> Vec<u32> {
+    let sh = client.create_from_slice(f32::as_bytes(scores));
+    let mh = client.create_from_slice(u32::as_bytes(row_meta));
+    let oh = client.create_from_slice(&vec![0u8; rows * out_width * 4]);
+    let dimsh = client.create_from_slice(u32::as_bytes(&[
+        rows as u32,
+        stride_groups as u32,
+        blocks as u32,
+        ratio as u32,
+        out_width as u32,
+    ]));
+    unsafe {
+        qsa_topk_expand::launch_unchecked::<R>(
+            client,
+            Grid::Static(rows as u32, 1, 1),
+            Block::new_1d(DFLASH2_TOPK_THREADS as u32),
+            ArrayArg::from_raw_parts(sh, scores.len()),
+            ArrayArg::from_raw_parts(mh, row_meta.len()),
+            ArrayArg::from_raw_parts(oh.clone(), rows * out_width),
+            ArrayArg::from_raw_parts(dimsh, 5),
+        );
+    }
+    u32::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_gather_paged_kv_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    cache: &[F],
+    block_table: &[u32],
+    tokens: &[u32],
+    layout_kind: u32,
+    heads: usize,
+    dim: usize,
+    block_size: usize,
+    x_vec: usize,
+) -> Vec<F> {
+    let n_tokens = tokens.len();
+    let ch = client.create_from_slice(F::as_bytes(cache));
+    let bth = client.create_from_slice(u32::as_bytes(block_table));
+    let tkh = client.create_from_slice(u32::as_bytes(tokens));
+    let out_n = heads * n_tokens * dim;
+    let oh = client.create_from_slice(&vec![0u8; out_n * std::mem::size_of::<F>()]);
+    let dimsh = client.create_from_slice(u32::as_bytes(&[
+        layout_kind,
+        heads as u32,
+        dim as u32,
+        block_size as u32,
+        x_vec as u32,
+        n_tokens as u32,
+    ]));
+    unsafe {
+        qsa_gather_paged_kv::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(n_tokens as u32, heads as u32, 1),
+            Block::new_1d(256),
+            ArrayArg::from_raw_parts(ch, cache.len()),
+            ArrayArg::from_raw_parts(bth, block_table.len()),
+            ArrayArg::from_raw_parts(tkh, tokens.len()),
+            ArrayArg::from_raw_parts(oh.clone(), out_n),
+            ArrayArg::from_raw_parts(dimsh, 6),
+        );
+    }
+    F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_gather_paged_kv_fp8_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    cache_u32: &[u32],
+    scale: &[f32],
+    block_table: &[u32],
+    tokens: &[u32],
+    layout_kind: u32,
+    heads: usize,
+    dim: usize,
+    block_size: usize,
+    x_vec: usize,
+) -> Vec<F> {
+    let n_tokens = tokens.len();
+    let ch = client.create_from_slice(u32::as_bytes(cache_u32));
+    let sch = client.create_from_slice(f32::as_bytes(scale));
+    let bth = client.create_from_slice(u32::as_bytes(block_table));
+    let tkh = client.create_from_slice(u32::as_bytes(tokens));
+    let out_n = heads * n_tokens * dim;
+    let oh = client.create_from_slice(&vec![0u8; out_n * std::mem::size_of::<F>()]);
+    let dimsh = client.create_from_slice(u32::as_bytes(&[
+        layout_kind,
+        heads as u32,
+        dim as u32,
+        block_size as u32,
+        x_vec as u32,
+        n_tokens as u32,
+    ]));
+    unsafe {
+        qsa_gather_paged_kv_fp8::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(n_tokens as u32, heads as u32, 1),
+            Block::new_1d(256),
+            ArrayArg::from_raw_parts(ch, cache_u32.len()),
+            ArrayArg::from_raw_parts(sch, scale.len()),
+            ArrayArg::from_raw_parts(bth, block_table.len()),
+            ArrayArg::from_raw_parts(tkh, tokens.len()),
+            ArrayArg::from_raw_parts(oh.clone(), out_n),
+            ArrayArg::from_raw_parts(dimsh, 6),
+        );
+    }
+    F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}

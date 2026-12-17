@@ -1336,7 +1336,7 @@ fn indexed_moe_forward_fused_q8_1_input(
     let num_blocks_per_row = k_padded / q8_1_block_size;
     let dst_row_size_bytes = num_blocks_per_row * q8_1_type_size;
     let y_size_in_bytes = total_rows * dst_row_size_bytes;
-    let mut input_quant = dev.alloc_zeros::<u8>(y_size_in_bytes)?;
+    let mut input_quant = unsafe { dev.alloc::<u8>(y_size_in_bytes)? };
 
     let f32_scale_kernel = match w_dtype {
         GgmlDType::Q3K => Some("indexed_moe_forward_q3k_q8_1_f32"),
@@ -1347,7 +1347,7 @@ fn indexed_moe_forward_fused_q8_1_input(
 
     let input_view = input.slice(0..);
     let input_d_f32 = if f32_scale_kernel.is_some() {
-        let mut d_f32 = dev.alloc_zeros::<f32>(total_rows * num_blocks_per_row)?;
+        let mut d_f32 = unsafe { dev.alloc::<f32>(total_rows * num_blocks_per_row)? };
         quantize_q8_1_f32(
             &input_view,
             &mut input_quant,
@@ -1362,9 +1362,9 @@ fn indexed_moe_forward_fused_q8_1_input(
         None
     };
 
-    // output buffer
+    // output buffer (every element is overwritten by the 1-block-per-row kernel)
     let outsize = batch * topk * n;
-    let out = dev.alloc_zeros::<f32>(outsize)?;
+    let out = unsafe { dev.alloc::<f32>(outsize)? };
 
     let kernel_name = match f32_scale_kernel.or_else(|| indexed_moe_kernel_name(w_dtype)) {
         Some(name) => name,
@@ -1449,6 +1449,120 @@ impl QCudaStorage {
                 self.dtype()
             );
         }
+    }
+
+    /// Fused decode (`batch == 1`) gate+up indexed MoE sharing a single `quantize_q8_1` buffer
+    /// across both expert banks (eliminates one `quantize_q8_1` launch + allocation per layer).
+    /// Bit-identical to two independent `indexed_moe_forward` calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_moe_gate_up_decode(
+        &self,
+        gate_shape: &crate::Shape,
+        up: &Self,
+        up_shape: &crate::Shape,
+        input: &CudaStorage,
+        input_l: &crate::Layout,
+        ids: &CudaStorage,
+        ids_l: &crate::Layout,
+    ) -> Result<((CudaStorage, crate::Shape), (CudaStorage, crate::Shape))> {
+        let w_dtype = self.dtype();
+        let (_, n, k) = gate_shape.dims3()?;
+        let (_, un, uk) = up_shape.dims3()?;
+        if up.dtype() != w_dtype || un != n || uk != k {
+            crate::bail!("indexed_moe_gate_up_decode: mismatched gate/up banks");
+        }
+        let in_shape = input_l.shape();
+        let batch = in_shape.dims()[0];
+        let input_dim1 = in_shape.dims()[1];
+        let n_slots = ids_l.shape().elem_count();
+        let topk = n_slots / batch;
+
+        let dev = &self.device;
+        let input_storage = input.as_cuda_slice::<f32>()?;
+        let ids_storage = ids.as_cuda_slice::<u32>()?;
+        let ids_view = ids_storage.slice(0..);
+
+        let total_rows = batch * input_dim1;
+        let k_padded = pad(k, MATRIX_ROW_PADDING);
+        let q8_1_block_size = GgmlDType::Q8_1.block_size();
+        let q8_1_type_size = GgmlDType::Q8_1.type_size();
+        let num_blocks_per_row = k_padded / q8_1_block_size;
+        let y_size_in_bytes = total_rows * num_blocks_per_row * q8_1_type_size;
+        let mut input_quant = unsafe { dev.alloc::<u8>(y_size_in_bytes)? };
+
+        let f32_scale_kernel = match w_dtype {
+            GgmlDType::Q3K => Some("indexed_moe_forward_q3k_q8_1_f32"),
+            GgmlDType::Q6K => Some("indexed_moe_forward_q6k_q8_1_f32"),
+            GgmlDType::Q8_0 => Some("indexed_moe_forward_q8_0_q8_1_f32"),
+            _ => None,
+        };
+        let input_view = input_storage.slice(0..);
+        let input_d_f32 = if f32_scale_kernel.is_some() {
+            let mut d_f32 = unsafe { dev.alloc::<f32>(total_rows * num_blocks_per_row)? };
+            quantize_q8_1_f32(
+                &input_view,
+                &mut input_quant,
+                &mut d_f32,
+                k,
+                total_rows,
+                dev,
+            )?;
+            Some(d_f32)
+        } else {
+            quantize_q8_1(&input_view, &mut input_quant, k, total_rows, dev)?;
+            None
+        };
+
+        let kernel_name = match f32_scale_kernel.or_else(|| indexed_moe_kernel_name(w_dtype)) {
+            Some(name) => name,
+            None => crate::bail!("unsupported dtype for indexed_moe_gate_up_decode {w_dtype:?}"),
+        };
+        let func = dev.get_or_load_func(kernel_name, &hanzo_kernels::QUANTIZED)?;
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: (n as u32, batch as u32, topk as u32),
+            block_dim: (WARP_SIZE as u32, 4u32, 1),
+            shared_mem_bytes: 0,
+        };
+
+        let outsize = batch * topk * n;
+        let out_g = unsafe { dev.alloc::<f32>(outsize)? };
+        let out_u = unsafe { dev.alloc::<f32>(outsize)? };
+
+        let gw = self.data.inner.slice(0..);
+        let uw = up.data.inner.slice(0..);
+        for (weight, out) in [(&gw, &out_g), (&uw, &out_u)] {
+            let mut builder = func.builder();
+            builder.arg(weight);
+            builder.arg(&input_quant);
+            if let Some(d_f32) = &input_d_f32 {
+                builder.arg(d_f32);
+            }
+            builder.arg(&ids_view);
+            builder.arg(out);
+            barg!(
+                builder,
+                n as i32,
+                k as i32,
+                batch as i32,
+                topk as i32,
+                k_padded as i32,
+                input_dim1 as i32
+            );
+            unsafe { builder.launch(cfg) }.w()?;
+        }
+
+        let mut out_shape = in_shape.dims().to_vec();
+        out_shape.pop();
+        out_shape.push(n);
+        out_shape[1] = topk;
+        let out_shape: crate::Shape = out_shape.into();
+        Ok((
+            (
+                CudaStorage::wrap_cuda_slice(out_g, dev.clone()),
+                out_shape.clone(),
+            ),
+            (CudaStorage::wrap_cuda_slice(out_u, dev.clone()), out_shape),
+        ))
     }
 
     /// True for the i-quant codebook types, which have a native dp4a indexed-MoE DECODE kernel

@@ -1019,3 +1019,414 @@ pub fn try_gdn_scan_trail(
         _ => Ok(None),
     }
 }
+
+/// Exact deterministic on-GPU QSA top-k group selection + ascending token expansion + open-tail
+/// append for arbitrary `blocks` (including `blocks = 512` for Zen7/Qwen4 `top_k = 2048, ratio = 4`).
+///
+/// - `scores`: `[rows, stride_groups]` (`F32`)
+/// - `row_meta`: `[rows * 3]` (`U32`): per row `[visible_groups, tail_start, tail_len]`
+/// - Returns `[rows, out_width]` (`U32`) with unused slots filled with `u32::MAX`.
+pub fn try_qsa_topk_expand(
+    scores: &Tensor,
+    row_meta: &Tensor,
+    blocks: usize,
+    ratio: usize,
+    out_width: usize,
+) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[scores, row_meta]) {
+        return Ok(None);
+    }
+    if !zen6_dsl_enabled() {
+        return Ok(None);
+    }
+    let (rows, stride_groups) = match scores.dims() {
+        &[r, g] => (r, g),
+        _ => return Ok(None),
+    };
+    if rows == 0
+        || stride_groups == 0
+        || blocks == 0
+        || ratio == 0
+        || out_width == 0
+        || scores.dtype() != DType::F32
+        || row_meta.dtype() != DType::U32
+        || row_meta.elem_count() != rows * 3
+    {
+        return Ok(None);
+    }
+    let out_shape = (rows, out_width);
+    match scores.device() {
+        #[cfg(feature = "cuda")]
+        crate::Device::Cuda(dev) => {
+            let sc = ensure_contiguous_view(scores)?;
+            let mc = ensure_contiguous_view(row_meta)?;
+            let (ss, sl) = sc.storage_and_layout();
+            let (ms, ml) = mc.storage_and_layout();
+            let (Storage::Cuda(ss), Storage::Cuda(ms)) = (&*ss, &*ms) else {
+                return Ok(None);
+            };
+            let out = dev.qsa_topk_expand_dsl(
+                (ss, sl.start_offset()),
+                (ms, ml.start_offset()),
+                rows,
+                stride_groups,
+                blocks,
+                ratio,
+                out_width,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "rocm")]
+        crate::Device::Rocm(dev) => {
+            let sc = ensure_contiguous_view(scores)?;
+            let mc = ensure_contiguous_view(row_meta)?;
+            let (ss, sl) = sc.storage_and_layout();
+            let (ms, ml) = mc.storage_and_layout();
+            let (Storage::Rocm(ss), Storage::Rocm(ms)) = (&*ss, &*ms) else {
+                return Ok(None);
+            };
+            let out = dev.qsa_topk_expand_dsl(
+                (ss, sl.start_offset()),
+                (ms, ml.start_offset()),
+                rows,
+                stride_groups,
+                blocks,
+                ratio,
+                out_width,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "metal")]
+        crate::Device::Metal(dev) => {
+            let sc = ensure_contiguous_view(scores)?;
+            let mc = ensure_contiguous_view(row_meta)?;
+            let out_buf = dev.new_buffer(rows * out_width, DType::U32, "qsa_topk_expand_out")?;
+            {
+                let (ss, sl) = sc.storage_and_layout();
+                let (ms, ml) = mc.storage_and_layout();
+                let (Storage::Metal(ss), Storage::Metal(ms)) = (&*ss, &*ms) else {
+                    return Ok(None);
+                };
+                dev.qsa_topk_expand_dsl(
+                    (ss.buffer(), sl.start_offset() * 4),
+                    (ms.buffer(), ml.start_offset() * 4),
+                    (&out_buf, 0),
+                    rows,
+                    stride_groups,
+                    blocks,
+                    ratio,
+                    out_width,
+                )?;
+            }
+            let out_s =
+                crate::MetalStorage::new(out_buf, dev.clone(), rows * out_width, DType::U32);
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "vulkan")]
+        crate::Device::Vulkan(dev) => {
+            let sc = ensure_contiguous_offset_zero(scores)?;
+            let mc = ensure_contiguous_offset_zero(row_meta)?;
+            let (ss, _) = sc.storage_and_layout();
+            let (ms, _) = mc.storage_and_layout();
+            let (Storage::Vulkan(ss), Storage::Vulkan(ms)) = (&*ss, &*ms) else {
+                return Ok(None);
+            };
+            let out =
+                dev.qsa_topk_expand_dsl(ss, ms, rows, stride_groups, blocks, ratio, out_width)?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Coalesced single-launch gather from a paged KV cache (`Key`, `Value`, or `Hnd` layout)
+/// indexed directly by GPU `block_table` and GPU `tokens` (`[n_tokens]` u32) into contiguous
+/// `[heads, n_tokens, dim]`. Supports `F32`/`F16`/`BF16` and fused `F8E4M3` dequant+scale.
+///
+/// - `layout_kind`: `0 = Key [B,H,D/x,S,x]`, `1 = Value [B,H,D,S]`, `2 = Hnd [B,H,S,D]`
+#[allow(clippy::too_many_arguments)]
+pub fn try_qsa_gather_paged_kv(
+    cache: &Tensor,
+    block_table: &Tensor,
+    tokens: &Tensor,
+    layout_kind: u32,
+    heads: usize,
+    dim: usize,
+    block_size: usize,
+    x_vec: usize,
+    scale: Option<&Tensor>,
+    target_dtype: Option<DType>,
+) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[cache, block_table, tokens]) {
+        return Ok(None);
+    }
+    if !zen6_dsl_enabled() {
+        return Ok(None);
+    }
+    if layout_kind > 2
+        || heads == 0
+        || dim == 0
+        || block_size == 0
+        || (layout_kind == 0 && (x_vec == 0 || !dim.is_multiple_of(x_vec)))
+        || block_table.dtype() != DType::U32
+        || tokens.dtype() != DType::U32
+        || tokens.rank() != 1
+    {
+        return Ok(None);
+    }
+    let n_tokens = tokens.dim(0)?;
+    if n_tokens == 0 {
+        return Ok(None);
+    }
+    let cache_dtype = cache.dtype();
+    let is_fp8 = cache_dtype == DType::F8E4M3;
+    let out_dtype = if is_fp8 {
+        target_dtype.unwrap_or(DType::BF16)
+    } else {
+        cache_dtype
+    };
+    if !matches!(out_dtype, DType::F32 | DType::F16 | DType::BF16) {
+        return Ok(None);
+    }
+    if is_fp8 && (!cache.is_contiguous() || cache.layout().start_offset() % 4 != 0) {
+        return Ok(None);
+    }
+    let out_shape = (heads, n_tokens, dim);
+
+    let scale_f32_opt = if is_fp8 {
+        let s = match scale {
+            Some(sc) => {
+                let sc = if sc.device().same_device(cache.device()) {
+                    sc.clone()
+                } else {
+                    sc.to_device(cache.device())?
+                };
+                ensure_dtype(&sc, DType::F32)?.contiguous()?
+            }
+            None => Tensor::ones((1,), DType::F32, cache.device())?,
+        };
+        Some(s)
+    } else {
+        None
+    };
+
+    match cache.device() {
+        #[cfg(feature = "cuda")]
+        crate::Device::Cuda(dev) => {
+            let cc = ensure_contiguous_view(cache)?;
+            let btc = ensure_contiguous_view(block_table)?;
+            let tkc = ensure_contiguous_view(tokens)?;
+            let (cs, cl) = cc.storage_and_layout();
+            let (bts, btl) = btc.storage_and_layout();
+            let (tks, tkl) = tkc.storage_and_layout();
+            let (Storage::Cuda(cs), Storage::Cuda(bts), Storage::Cuda(tks)) = (&*cs, &*bts, &*tks)
+            else {
+                return Ok(None);
+            };
+            let out = if let Some(sc_t) = &scale_f32_opt {
+                let (scs, scl) = sc_t.storage_and_layout();
+                let Storage::Cuda(scs) = &*scs else {
+                    return Ok(None);
+                };
+                dev.qsa_gather_paged_kv_fp8_dsl(
+                    out_dtype,
+                    (cs, cl.start_offset()),
+                    (scs, scl.start_offset()),
+                    (bts, btl.start_offset()),
+                    (tks, tkl.start_offset()),
+                    layout_kind,
+                    heads,
+                    dim,
+                    block_size,
+                    x_vec,
+                    n_tokens,
+                )?
+            } else {
+                dev.qsa_gather_paged_kv_dsl(
+                    out_dtype,
+                    (cs, cl.start_offset()),
+                    (bts, btl.start_offset()),
+                    (tks, tkl.start_offset()),
+                    layout_kind,
+                    heads,
+                    dim,
+                    block_size,
+                    x_vec,
+                    n_tokens,
+                )?
+            };
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "rocm")]
+        crate::Device::Rocm(dev) => {
+            let cc = ensure_contiguous_view(cache)?;
+            let btc = ensure_contiguous_view(block_table)?;
+            let tkc = ensure_contiguous_view(tokens)?;
+            let (cs, cl) = cc.storage_and_layout();
+            let (bts, btl) = btc.storage_and_layout();
+            let (tks, tkl) = tkc.storage_and_layout();
+            let (Storage::Rocm(cs), Storage::Rocm(bts), Storage::Rocm(tks)) = (&*cs, &*bts, &*tks)
+            else {
+                return Ok(None);
+            };
+            let out = if let Some(sc_t) = &scale_f32_opt {
+                let (scs, scl) = sc_t.storage_and_layout();
+                let Storage::Rocm(scs) = &*scs else {
+                    return Ok(None);
+                };
+                dev.qsa_gather_paged_kv_fp8_dsl(
+                    out_dtype,
+                    (cs, cl.start_offset()),
+                    (scs, scl.start_offset()),
+                    (bts, btl.start_offset()),
+                    (tks, tkl.start_offset()),
+                    layout_kind,
+                    heads,
+                    dim,
+                    block_size,
+                    x_vec,
+                    n_tokens,
+                )?
+            } else {
+                dev.qsa_gather_paged_kv_dsl(
+                    out_dtype,
+                    (cs, cl.start_offset()),
+                    (bts, btl.start_offset()),
+                    (tks, tkl.start_offset()),
+                    layout_kind,
+                    heads,
+                    dim,
+                    block_size,
+                    x_vec,
+                    n_tokens,
+                )?
+            };
+            Ok(Some(Tensor::from_storage(
+                Storage::Rocm(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "metal")]
+        crate::Device::Metal(dev) => {
+            let cc = ensure_contiguous_view(cache)?;
+            let btc = ensure_contiguous_view(block_table)?;
+            let tkc = ensure_contiguous_view(tokens)?;
+            let out_elems = heads * n_tokens * dim;
+            let out_buf = dev.new_buffer(out_elems, out_dtype, "qsa_gather_paged_kv_out")?;
+            {
+                let (cs, cl) = cc.storage_and_layout();
+                let (bts, btl) = btc.storage_and_layout();
+                let (tks, tkl) = tkc.storage_and_layout();
+                let (Storage::Metal(cs), Storage::Metal(bts), Storage::Metal(tks)) =
+                    (&*cs, &*bts, &*tks)
+                else {
+                    return Ok(None);
+                };
+                if let Some(sc_t) = &scale_f32_opt {
+                    let (scs, scl) = sc_t.storage_and_layout();
+                    let Storage::Metal(scs) = &*scs else {
+                        return Ok(None);
+                    };
+                    dev.qsa_gather_paged_kv_fp8_dsl(
+                        out_dtype,
+                        (cs.buffer(), cl.start_offset()),
+                        (scs.buffer(), scl.start_offset() * 4),
+                        (bts.buffer(), btl.start_offset() * 4),
+                        (tks.buffer(), tkl.start_offset() * 4),
+                        (&out_buf, 0),
+                        layout_kind,
+                        heads,
+                        dim,
+                        block_size,
+                        x_vec,
+                        n_tokens,
+                    )?;
+                } else {
+                    let eb = out_dtype.size_in_bytes();
+                    dev.qsa_gather_paged_kv_dsl(
+                        out_dtype,
+                        (cs.buffer(), cl.start_offset() * eb),
+                        (bts.buffer(), btl.start_offset() * 4),
+                        (tks.buffer(), tkl.start_offset() * 4),
+                        (&out_buf, 0),
+                        layout_kind,
+                        heads,
+                        dim,
+                        block_size,
+                        x_vec,
+                        n_tokens,
+                    )?;
+                }
+            }
+            let out_s = crate::MetalStorage::new(out_buf, dev.clone(), out_elems, out_dtype);
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "vulkan")]
+        crate::Device::Vulkan(dev) => {
+            if is_fp8 || out_dtype != DType::F32 {
+                return Ok(None);
+            }
+            let cc = ensure_contiguous_offset_zero(cache)?;
+            let btc = ensure_contiguous_offset_zero(block_table)?;
+            let tkc = ensure_contiguous_offset_zero(tokens)?;
+            let (cs, _) = cc.storage_and_layout();
+            let (bts, _) = btc.storage_and_layout();
+            let (tks, _) = tkc.storage_and_layout();
+            let (Storage::Vulkan(cs), Storage::Vulkan(bts), Storage::Vulkan(tks)) =
+                (&*cs, &*bts, &*tks)
+            else {
+                return Ok(None);
+            };
+            let out = dev.qsa_gather_paged_kv_dsl(
+                cs,
+                bts,
+                tks,
+                layout_kind,
+                heads,
+                dim,
+                block_size,
+                x_vec,
+                n_tokens,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
