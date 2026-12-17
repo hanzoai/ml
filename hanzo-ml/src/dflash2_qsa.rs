@@ -742,11 +742,18 @@ pub fn try_qsa_index_score(q: &Tensor, kc: &Tensor) -> Result<Option<Tensor>> {
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
-            if dtype != DType::F32 {
-                return Ok(None);
-            }
-            let qc = ensure_contiguous_offset_zero(q)?;
-            let kcc = ensure_contiguous_offset_zero(kc)?;
+            let q32 = if dtype == DType::F32 {
+                q.clone()
+            } else {
+                q.to_dtype(DType::F32)?
+            };
+            let kc32 = if kc.dtype() == DType::F32 {
+                kc.clone()
+            } else {
+                kc.to_dtype(DType::F32)?
+            };
+            let qc = ensure_contiguous_offset_zero(&q32)?;
+            let kcc = ensure_contiguous_offset_zero(&kc32)?;
             let (qs, _) = qc.storage_and_layout();
             let (ks, _) = kcc.storage_and_layout();
             let (Storage::Vulkan(qs), Storage::Vulkan(ks)) = (&*qs, &*ks) else {
@@ -1395,7 +1402,7 @@ pub fn try_qsa_gather_paged_kv(
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
-            if is_fp8 || out_dtype != DType::F32 {
+            if is_fp8 || cache.dtype() != DType::F32 {
                 return Ok(None);
             }
             let cc = ensure_contiguous_offset_zero(cache)?;
@@ -1420,12 +1427,18 @@ pub fn try_qsa_gather_paged_kv(
                 x_vec,
                 n_tokens,
             )?;
-            Ok(Some(Tensor::from_storage(
+            let out_t = Tensor::from_storage(
                 Storage::Vulkan(out),
                 out_shape,
                 BackpropOp::none(),
                 false,
-            )))
+            );
+            let out_t = if out_dtype == DType::F32 {
+                out_t
+            } else {
+                out_t.to_dtype(out_dtype)?
+            };
+            Ok(Some(out_t))
         }
         _ => Ok(None),
     }

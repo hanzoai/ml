@@ -617,7 +617,16 @@ struct VkInner {
     // the subgroup SPIR-V needs GroupNonUniformArithmetic, which not every driver (e.g. some WSL/
     // Dozen configs) provides. `subgroup_size` is the reported subgroup width.
     subgroup_matvec: bool,
+    /// Effective subgroup width seen by compute shaders (32 or 64 when native or pinned via
+    /// Vulkan 1.3 core / `VK_EXT_subgroup_size_control`, else `native_subgroup_size`).
     subgroup_size: u32,
+    /// Unpinned `PhysicalDeviceSubgroupProperties::subgroup_size` reported by the driver.
+    native_subgroup_size: u32,
+    /// When `Some(n)`, every compute pipeline pins `PipelineShaderStageRequiredSubgroupSizeCreateInfo(n)`.
+    required_subgroup_size: Option<u32>,
+    /// Whether `PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS` is enabled on pipelines
+    /// whose `OpExecutionMode LocalSize` X dimension is a multiple of `required_subgroup_size`.
+    require_full_subgroups: bool,
     // SPV_KHR_integer_dot_product (OpSDotAccSat 4x8) availability -- gates the int8 dp4a prefill GEMM
     // (mul_mm_q4k_tiled_dp4a, 9.35x over the column kernel). Present on RDNA3.5/native AMD+NV; absent
     // on old/WSL drivers (those fall back to the universal f32 2D tile). VK_INT_DOT=0 forces off.
@@ -1154,8 +1163,21 @@ impl VulkanDevice {
     }
 
     /// Reported Vulkan subgroup width (32 on NVIDIA/Apple/RDNA-Wave32, 64 on AMD Wave64).
+    /// Effective Vulkan subgroup width (32 on NVIDIA / RDNA Wave32 / Intel Arc+Xe pinned via
+    /// `VK_EXT_subgroup_size_control`, 64 on AMD RDNA Wave64 / CDNA).
     pub fn subgroup_size(&self) -> u32 {
         self.inner.subgroup_size
+    }
+
+    /// Driver-reported native `PhysicalDeviceSubgroupProperties::subgroup_size` prior to pinning.
+    pub fn native_subgroup_size(&self) -> u32 {
+        self.inner.native_subgroup_size
+    }
+
+    /// Pinned `requiredSubgroupSize` (`Some(32)` on Intel Arc/Xe/Core Ultra), or `None` when
+    /// running at the device's native subgroup width.
+    pub fn required_subgroup_size(&self) -> Option<u32> {
+        self.inner.required_subgroup_size
     }
 
     /// True when the device can execute the prebaked Wave64 INT8 16x16x16 cooperative-matrix
@@ -4399,6 +4421,12 @@ impl VulkanDevice {
         }
         let is_wave64 = self.inner.subgroup_size == 64;
         if self.inner.subgroup_size != 32 && !is_wave64 {
+            warn_unsupported_subgroup_once(
+                "try_pq2_matvec",
+                self.inner.subgroup_size,
+                self.inner.native_subgroup_size,
+                self.inner.required_subgroup_size,
+            );
             return Ok(None);
         }
 
@@ -4713,6 +4741,12 @@ impl VulkanDevice {
     ) -> Result<Option<VulkanStorage>> {
         let is_wave64 = self.inner.subgroup_size == 64;
         if self.inner.subgroup_size != 32 && !is_wave64 {
+            warn_unsupported_subgroup_once(
+                "try_flash_attn_paged",
+                self.inner.subgroup_size,
+                self.inner.native_subgroup_size,
+                self.inner.required_subgroup_size,
+            );
             return Ok(None);
         }
         if seq_q > 4 && !self.inner.coopmat {
@@ -4910,11 +4944,15 @@ impl VulkanDevice {
         Ok(Some(out))
     }
 
-    fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> &'static str {
-        if self.inner.subgroup_size == 64 {
-            w64
-        } else {
-            w32
+    fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> Result<&'static str> {
+        match self.inner.subgroup_size {
+            64 => Ok(w64),
+            32 => Ok(w32),
+            other => crate::bail!(
+                "vulkan: canonical DSL kernel `{w32}`/`{w64}` requires subgroup_size 32 or 64,                  got {other} (native={}, required_subgroup_size={:?}; driver did not advertise                  VK_EXT_subgroup_size_control COMPUTE support for width 32 or 64)",
+                self.inner.native_subgroup_size,
+                self.inner.required_subgroup_size,
+            ),
         }
     }
 
@@ -4927,7 +4965,7 @@ impl VulkanDevice {
     ) -> Result<VulkanStorage> {
         let out = self.alloc_f32(total)?;
         let dims = self.upload_u32(&[total as u32])?;
-        let artifact = self.vk_dsl_name("mul_sigmoid_f32", "mul_sigmoid_f32_p64");
+        let artifact = self.vk_dsl_name("mul_sigmoid_f32", "mul_sigmoid_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[a.buffer, b.buffer, out.buffer, dims.buffer],
@@ -4951,7 +4989,7 @@ impl VulkanDevice {
         let total = num_tokens * hidden;
         let out = self.alloc_f32(total)?;
         let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
-        let artifact = self.vk_dsl_name("hyper_mean_f32", "hyper_mean_f32_p64");
+        let artifact = self.vk_dsl_name("hyper_mean_f32", "hyper_mean_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[xn.buffer, g.buffer, out.buffer, dims.buffer],
@@ -4977,7 +5015,7 @@ impl VulkanDevice {
         let total = num_tokens * n_streams * hidden;
         let out = self.alloc_f32(total)?;
         let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
-        let artifact = self.vk_dsl_name("hyper_combine_f32", "hyper_combine_f32_p64");
+        let artifact = self.vk_dsl_name("hyper_combine_f32", "hyper_combine_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[x.buffer, y.buffer, inj.buffer, out.buffer, dims.buffer],
@@ -5003,7 +5041,7 @@ impl VulkanDevice {
         let total = num_tokens * n_streams * hidden;
         let out = self.alloc_f32(total)?;
         let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
-        let artifact = self.vk_dsl_name("hyper_combine_gated_f32", "hyper_combine_gated_f32_p64");
+        let artifact = self.vk_dsl_name("hyper_combine_gated_f32", "hyper_combine_gated_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[x.buffer, y.buffer, gate.buffer, out.buffer, dims.buffer],
@@ -5025,7 +5063,7 @@ impl VulkanDevice {
         let out = self.alloc_f32(total)?;
         let cfg = self.upload_f32(&[inv_n])?;
         let dims = self.upload_u32(&[total as u32])?;
-        let artifact = self.vk_dsl_name("hyper_silu_div_f32", "hyper_silu_div_f32_p64");
+        let artifact = self.vk_dsl_name("hyper_silu_div_f32", "hyper_silu_div_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[r.buffer, out.buffer, cfg.buffer, dims.buffer],
@@ -5049,7 +5087,7 @@ impl VulkanDevice {
         let r_act = self.alloc_f32(num_tokens * rank)?;
         let inj_gate = self.alloc_f32(num_tokens * n_streams)?;
         let dims = self.upload_u32(&[num_tokens as u32, rank as u32, n_streams as u32])?;
-        let artifact = self.vk_dsl_name("hyper_split_silu_inj_f32", "hyper_split_silu_inj_f32_p64");
+        let artifact = self.vk_dsl_name("hyper_split_silu_inj_f32", "hyper_split_silu_inj_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[di.buffer, r_act.buffer, inj_gate.buffer, dims.buffer],
@@ -5075,7 +5113,7 @@ impl VulkanDevice {
         let out = self.alloc_f32(rows * hidden)?;
         let cfg = self.upload_f32(&[eps])?;
         let dims = self.upload_u32(&[n_streams as u32, hidden as u32])?;
-        let artifact = self.vk_dsl_name("hyper_rms_norm_f32", "hyper_rms_norm_f32_p64");
+        let artifact = self.vk_dsl_name("hyper_rms_norm_f32", "hyper_rms_norm_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[x.buffer, weight.buffer, out.buffer, cfg.buffer, dims.buffer],
@@ -5099,7 +5137,7 @@ impl VulkanDevice {
         let out_idx = self.alloc_u32(num_tokens * topk)?;
         let out_sc = self.alloc_f32(num_tokens * topk)?;
         let dims = self.upload_u32(&[num_experts as u32, topk as u32, u32::from(norm_topk)])?;
-        let artifact = self.vk_dsl_name("moe_route_f32", "moe_route_f32_p64");
+        let artifact = self.vk_dsl_name("moe_route_f32", "moe_route_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[logits.buffer, out_idx.buffer, out_sc.buffer, dims.buffer],
@@ -5126,8 +5164,8 @@ impl VulkanDevice {
         let rowids = self.alloc_u32((total * 2).max(2))?;
         let dims1 = self.upload_u32(&[total as u32, num_experts as u32])?;
         let dims2 = self.upload_u32(&[total as u32, topk as u32, num_experts as u32])?;
-        let art1 = self.vk_dsl_name("moe_bin_count_prefix_u32", "moe_bin_count_prefix_u32_p64");
-        let art2 = self.vk_dsl_name("moe_bin_scatter_u32", "moe_bin_scatter_u32_p64");
+        let art1 = self.vk_dsl_name("moe_bin_count_prefix_u32", "moe_bin_count_prefix_u32_p64")?;
+        let art2 = self.vk_dsl_name("moe_bin_scatter_u32", "moe_bin_scatter_u32_p64")?;
         self.dispatch_dsl_tracked(
             art1,
             &[
@@ -5163,7 +5201,7 @@ impl VulkanDevice {
         let total = rows * inter;
         let out = self.alloc_f32(total)?;
         let dims = self.upload_u32(&[rows as u32, inter as u32])?;
-        let artifact = self.vk_dsl_name("moe_swiglu_merged_f32", "moe_swiglu_merged_f32_p64");
+        let artifact = self.vk_dsl_name("moe_swiglu_merged_f32", "moe_swiglu_merged_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[gate_up.buffer, out.buffer, dims.buffer],
@@ -5192,7 +5230,7 @@ impl VulkanDevice {
             None => (experts.buffer, 0u32),
         };
         let dims = self.upload_u32(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
-        let artifact = self.vk_dsl_name("moe_weighted_combine_f32", "moe_weighted_combine_f32_p64");
+        let artifact = self.vk_dsl_name("moe_weighted_combine_f32", "moe_weighted_combine_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5234,7 +5272,7 @@ impl VulkanDevice {
             head_dim as u32,
             half_rot as u32,
         ])?;
-        let artifact = self.vk_dsl_name("qk_norm_partial_rope_f32", "qk_norm_partial_rope_f32_p64");
+        let artifact = self.vk_dsl_name("qk_norm_partial_rope_f32", "qk_norm_partial_rope_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5280,7 +5318,7 @@ impl VulkanDevice {
             u32::from(use_sigmoid),
             num_v_heads as u32,
         ])?;
-        let artifact = self.vk_dsl_name("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f32_p64");
+        let artifact = self.vk_dsl_name("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5332,7 +5370,7 @@ impl VulkanDevice {
             half_idx as u32,
             has_res,
         ])?;
-        let artifact = self.vk_dsl_name("dflash2_block_conv_f32", "dflash2_block_conv_f32_p64");
+        let artifact = self.vk_dsl_name("dflash2_block_conv_f32", "dflash2_block_conv_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5362,7 +5400,7 @@ impl VulkanDevice {
         let vals = self.alloc_f32(nrows * k)?;
         let idxs = self.alloc_u32(nrows * k)?;
         let dims = self.upload_u32(&[nrows as u32, ncols as u32, k as u32])?;
-        let artifact = self.vk_dsl_name("dflash2_topk_f32", "dflash2_topk_f32_p64");
+        let artifact = self.vk_dsl_name("dflash2_topk_f32", "dflash2_topk_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[logits.buffer, vals.buffer, idxs.buffer, dims.buffer],
@@ -5390,7 +5428,7 @@ impl VulkanDevice {
     ) -> Result<VulkanStorage> {
         let out = self.alloc_u32(slots)?;
         let dims = self.upload_u32(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
-        let artifact = self.vk_dsl_name("dflash2_greedy_walk_f32", "dflash2_greedy_walk_f32_p64");
+        let artifact = self.vk_dsl_name("dflash2_greedy_walk_f32", "dflash2_greedy_walk_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5422,7 +5460,7 @@ impl VulkanDevice {
     ) -> Result<VulkanStorage> {
         let out = self.alloc_f32(rows * groups)?;
         let dims = self.upload_u32(&[rows as u32, heads as u32, groups as u32, dim as u32])?;
-        let artifact = self.vk_dsl_name("qsa_index_score_f32", "qsa_index_score_f32_p64");
+        let artifact = self.vk_dsl_name("qsa_index_score_f32", "qsa_index_score_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[q.buffer, kc.buffer, out.buffer, dims.buffer],
@@ -5454,7 +5492,7 @@ impl VulkanDevice {
             ratio as u32,
             out_width as u32,
         ])?;
-        let artifact = self.vk_dsl_name("qsa_topk_expand_f32", "qsa_topk_expand_f32_p64");
+        let artifact = self.vk_dsl_name("qsa_topk_expand_f32", "qsa_topk_expand_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[scores.buffer, row_meta.buffer, out.buffer, dims.buffer],
@@ -5489,7 +5527,7 @@ impl VulkanDevice {
             x_vec as u32,
             n_tokens as u32,
         ])?;
-        let artifact = self.vk_dsl_name("qsa_gather_paged_kv_f32", "qsa_gather_paged_kv_f32_p64");
+        let artifact = self.vk_dsl_name("qsa_gather_paged_kv_f32", "qsa_gather_paged_kv_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5526,11 +5564,11 @@ impl VulkanDevice {
             (128, 128) => self.vk_dsl_name(
                 "gdn_scan_trail_io_k128_v128_f32",
                 "gdn_scan_trail_io_k128_v128_f32_p64",
-            ),
+            )?,
             (64, 64) => self.vk_dsl_name(
                 "gdn_scan_trail_io_k64_v64_f32",
                 "gdn_scan_trail_io_k64_v64_f32_p64",
-            ),
+            )?,
             _ => crate::bail!("vulkan gdn_scan_trail_dsl: unsupported ({k_dim}, {v_dim})"),
         };
         let out = self.alloc_f32(bh_total * seq_len * v_dim)?;
@@ -5582,7 +5620,7 @@ impl VulkanDevice {
             heads as u32,
             eos,
         ])?;
-        let artifact = self.vk_dsl_name("ple_ngram_hash_u32", "ple_ngram_hash_u32_p64");
+        let artifact = self.vk_dsl_name("ple_ngram_hash_u32", "ple_ngram_hash_u32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5622,7 +5660,7 @@ impl VulkanDevice {
         let u = self.alloc_f32(total)?;
         let cfg = self.upload_f32(&[eps])?;
         let dims = self.upload_u32(&[tokens as u32, n_streams as u32, hidden as u32])?;
-        let artifact = self.vk_dsl_name("ple_gate_norm_f32", "ple_gate_norm_f32_p64");
+        let artifact = self.vk_dsl_name("ple_gate_norm_f32", "ple_gate_norm_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5683,7 +5721,7 @@ impl VulkanDevice {
         let artifact = self.vk_dsl_name(
             "ple_dilated_conv_silu_add_f32",
             "ple_dilated_conv_silu_add_f32_p64",
-        );
+        )?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5733,7 +5771,7 @@ impl VulkanDevice {
         let artifact = self.vk_dsl_name(
             "ple_fp8_gather_overlay_f32",
             "ple_fp8_gather_overlay_f32_p64",
-        );
+        )?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5786,7 +5824,7 @@ impl VulkanDevice {
             bits as u32,
             act_mode,
         ])?;
-        let artifact = self.vk_dsl_name("moe_afq_gate_up_silu_f32", "moe_afq_gate_up_silu_f32_p64");
+        let artifact = self.vk_dsl_name("moe_afq_gate_up_silu_f32", "moe_afq_gate_up_silu_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5840,7 +5878,7 @@ impl VulkanDevice {
             u32::from(has_shared),
         ])?;
         let artifact =
-            self.vk_dsl_name("moe_afq_down_weighted_f32", "moe_afq_down_weighted_f32_p64");
+            self.vk_dsl_name("moe_afq_down_weighted_f32", "moe_afq_down_weighted_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5891,7 +5929,7 @@ impl VulkanDevice {
             bits as u32,
             u32::from(x_has_slot),
         ])?;
-        let artifact = self.vk_dsl_name("moe_afq_grouped_proj_f32", "moe_afq_grouped_proj_f32_p64");
+        let artifact = self.vk_dsl_name("moe_afq_grouped_proj_f32", "moe_afq_grouped_proj_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5935,7 +5973,7 @@ impl VulkanDevice {
             topk as u32,
             u32::from(x_has_slot),
         ])?;
-        let artifact = self.vk_dsl_name("moe_grouped_pq2_0_f32", "moe_grouped_pq2_0_f32_p64");
+        let artifact = self.vk_dsl_name("moe_grouped_pq2_0_f32", "moe_grouped_pq2_0_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5977,7 +6015,7 @@ impl VulkanDevice {
             topk as u32,
             u32::from(x_has_slot),
         ])?;
-        let artifact = self.vk_dsl_name("moe_grouped_q4k_f32", "moe_grouped_q4k_f32_p64");
+        let artifact = self.vk_dsl_name("moe_grouped_q4k_f32", "moe_grouped_q4k_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -6023,7 +6061,7 @@ impl VulkanDevice {
         let artifact = self.vk_dsl_name(
             "moe_mxfp4_grouped_proj_f32",
             "moe_mxfp4_grouped_proj_f32_p64",
-        );
+        )?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -6850,10 +6888,29 @@ impl VulkanDevice {
             let module = dev
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None)
                 .map_err(vkerr)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut req_sg_info = self.inner.required_subgroup_size.map(|sz| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(sz)
+            });
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
+            if let Some(ref mut info) = req_sg_info {
+                // VUID-VkPipelineShaderStageCreateInfo-flags-02784 requires `local_size_x`
+                // alone (not X*Y*Z) to be a multiple of `requiredSubgroupSize` when
+                // `REQUIRE_FULL_SUBGROUPS` is set. 1D subgroup kernels (local_size_x = 32..256)
+                // qualify; 2D tiled kernels (e.g. 16x16 bmm/matmul) pin `required_subgroup_size`
+                // without setting `REQUIRE_FULL_SUBGROUPS`.
+                if self.inner.require_full_subgroups
+                    && spirv_local_size_x(&spv)
+                        .is_some_and(|lx| lx > 0 && lx % info.required_subgroup_size == 0)
+                {
+                    stage =
+                        stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+                }
+                stage = stage.push_next(info);
+            }
             let pipeline = dev
                 .create_compute_pipelines(
                     vk::PipelineCache::null(),
@@ -7960,15 +8017,51 @@ impl BackendDevice for VulkanDevice {
                 CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME
             });
 
-            // Subgroup capability (core in Vulkan 1.1+, which the 1.3 instance guarantees). The q8
-            // mat-vec subgroup kernel uses subgroupAdd (ARITHMETIC) at COMPUTE-stage scope, so we
-            // require both before enabling it. VK_SUBGROUP_MATVEC=0 forces the scalar kernel.
+            // Subgroup capability (core in Vulkan 1.1+, which the 1.3 instance guarantees) plus
+            // Vulkan 1.3 / `VK_EXT_subgroup_size_control` negotiation for GPUs whose default
+            // subgroup width is neither 32 nor 64 (e.g. Intel Arc / Xe / Core Ultra reporting 8 or
+            // 16 natively while supporting minSubgroupSize=8..maxSubgroupSize=32).
+            let pdev_api_version = instance.get_physical_device_properties(pdev).api_version;
+            let has_sg_size_control_ext = dev_exts.iter().any(|e| {
+                CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::subgroup_size_control::NAME
+            });
+            let can_query_sg_control =
+                pdev_api_version >= vk::make_api_version(0, 1, 3, 0) || has_sg_size_control_ext;
+
             let mut sg_props = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut sg_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             {
-                // p2 mutably borrows sg_props via push_next; scope it so the borrow ends before we
-                // read sg_props back below.
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg_props);
+                if can_query_sg_control {
+                    p2 = p2.push_next(&mut sg_ctrl_props);
+                }
                 instance.get_physical_device_properties2(pdev, &mut p2);
+            }
+            let mut sg_ctrl_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+            if can_query_sg_control {
+                let mut f2 =
+                    vk::PhysicalDeviceFeatures2::default().push_next(&mut sg_ctrl_feat);
+                instance.get_physical_device_features2(pdev, &mut f2);
+            }
+            let sg_neg = negotiate_subgroup_size(
+                sg_props.subgroup_size,
+                can_query_sg_control && sg_ctrl_feat.subgroup_size_control != 0,
+                can_query_sg_control && sg_ctrl_feat.compute_full_subgroups != 0,
+                sg_ctrl_props.min_subgroup_size,
+                sg_ctrl_props.max_subgroup_size,
+                sg_ctrl_props.required_subgroup_size_stages,
+            );
+            let native_subgroup_size = sg_neg.native_subgroup_size;
+            let subgroup_size = sg_neg.effective_subgroup_size;
+            let required_subgroup_size = sg_neg.required_subgroup_size;
+            let require_full_subgroups = sg_neg.require_full_subgroups;
+            if subgroup_size != 32 && subgroup_size != 64 {
+                warn_unsupported_subgroup_once(
+                    "device_init",
+                    subgroup_size,
+                    native_subgroup_size,
+                    required_subgroup_size,
+                );
             }
             let sg_compute = sg_props
                 .supported_stages
@@ -7978,7 +8071,6 @@ impl BackendDevice for VulkanDevice {
                 .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC);
             // subgroupElect needs BASIC; subgroupAdd needs ARITHMETIC. Require a sane width (>=2)
             // so the reduction is actually parallel.
-            let subgroup_size = sg_props.subgroup_size;
             let subgroup_matvec = sg_compute
                 && sg_arith
                 && subgroup_size >= 2
@@ -8022,6 +8114,12 @@ impl BackendDevice for VulkanDevice {
             if use_wg_layout {
                 ext_names.push(ash::khr::workgroup_memory_explicit_layout::NAME.as_ptr());
             }
+            if required_subgroup_size.is_some()
+                && pdev_api_version < vk::make_api_version(0, 1, 3, 0)
+                && has_sg_size_control_ext
+            {
+                ext_names.push(ash::ext::subgroup_size_control::NAME.as_ptr());
+            }
             if use_pd {
                 ext_names.push(ash::khr::push_descriptor::NAME.as_ptr());
             }
@@ -8052,6 +8150,12 @@ impl BackendDevice for VulkanDevice {
             }
             if use_wg_layout {
                 dci = dci.push_next(&mut wg_layout_feat);
+            }
+            let mut sg_ctrl_enable = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+                .subgroup_size_control(true)
+                .compute_full_subgroups(require_full_subgroups);
+            if required_subgroup_size.is_some() {
+                dci = dci.push_next(&mut sg_ctrl_enable);
             }
             let device = instance.create_device(pdev, &dci, None).map_err(vkerr)?;
             // Load push_descriptor device fns now that the device exists with the extension enabled.
@@ -8182,6 +8286,9 @@ impl BackendDevice for VulkanDevice {
                 has_mem_budget,
                 subgroup_matvec,
                 subgroup_size,
+                native_subgroup_size,
+                required_subgroup_size,
+                require_full_subgroups,
                 int_dot8,
                 seed: Mutex::new(299792458),
                 profile,
@@ -13378,5 +13485,313 @@ mod dsl_dispatch_proof {
                 "bmm ragged {tag} diverged from CPU: scale_rel={worst:.3e}"
             );
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubgroupNegotiation {
+    native_subgroup_size: u32,
+    effective_subgroup_size: u32,
+    required_subgroup_size: Option<u32>,
+    require_full_subgroups: bool,
+}
+
+/// Negotiate the effective compute subgroup width from driver-reported properties and Vulkan 1.3 /
+/// `VK_EXT_subgroup_size_control` capabilities.
+///
+/// - Devices whose default `subgroup_size` is already 32 (NVIDIA, AMD RDNA Wave32, Apple/MoltenVK)
+///   or 64 (AMD RDNA Wave64, CDNA) keep their native width with `required_subgroup_size = None`.
+/// - Devices with another default width (notably Intel Arc / Xe / Core Ultra reporting 8 or 16)
+///   pin `required_subgroup_size = Some(32)` whenever `VK_EXT_subgroup_size_control` supports 32
+///   for `COMPUTE`, enabling all `w32` SPIR-V and canonical DSL kernels out-of-the-box.
+/// - Devices that support 64 (but not 32) via size control pin `Some(64)`.
+/// - Devices without subgroup size control support for 32 or 64 remain at their native width and
+///   surface crisp diagnostics on 32/64-only kernels instead of silently mis-executing Wave32 SPIR-V.
+fn negotiate_subgroup_size(
+    native_subgroup_size: u32,
+    has_size_control: bool,
+    compute_full_subgroups: bool,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+    required_stages: vk::ShaderStageFlags,
+) -> SubgroupNegotiation {
+    if native_subgroup_size == 32 || native_subgroup_size == 64 {
+        return SubgroupNegotiation {
+            native_subgroup_size,
+            effective_subgroup_size: native_subgroup_size,
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+        };
+    }
+    let compute_ok = has_size_control
+        && required_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        && min_subgroup_size > 0
+        && max_subgroup_size >= min_subgroup_size;
+    if compute_ok && min_subgroup_size <= 32 && max_subgroup_size >= 32 {
+        SubgroupNegotiation {
+            native_subgroup_size,
+            effective_subgroup_size: 32,
+            required_subgroup_size: Some(32),
+            require_full_subgroups: compute_full_subgroups,
+        }
+    } else if compute_ok && min_subgroup_size <= 64 && max_subgroup_size >= 64 {
+        SubgroupNegotiation {
+            native_subgroup_size,
+            effective_subgroup_size: 64,
+            required_subgroup_size: Some(64),
+            require_full_subgroups: compute_full_subgroups,
+        }
+    } else {
+        SubgroupNegotiation {
+            native_subgroup_size,
+            effective_subgroup_size: native_subgroup_size,
+            required_subgroup_size: None,
+            require_full_subgroups: false,
+        }
+    }
+}
+
+/// Extract `local_size_x` from SPIR-V `OpExecutionMode LocalSize` (opcode 16, mode 17).
+fn spirv_local_size_x(spv: &[u32]) -> Option<u32> {
+    const SPIRV_MAGIC: u32 = 0x0723_0203;
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_FUNCTION: u32 = 54;
+    const EXECUTION_MODE_LOCAL_SIZE: u32 = 17;
+    if spv.len() < 5 || spv[0] != SPIRV_MAGIC {
+        return None;
+    }
+    let mut i = 5usize;
+    while i < spv.len() {
+        let word = spv[i];
+        let wc = (word >> 16) as usize;
+        let op = word & 0xffff;
+        if wc == 0 || i + wc > spv.len() {
+            break;
+        }
+        if op == OP_FUNCTION {
+            break;
+        }
+        if op == OP_EXECUTION_MODE && wc >= 6 && spv[i + 2] == EXECUTION_MODE_LOCAL_SIZE {
+            return Some(spv[i + 3]);
+        }
+        i += wc;
+    }
+    None
+}
+
+fn warn_unsupported_subgroup_once(
+    op: &str,
+    effective: u32,
+    native: u32,
+    required: Option<u32>,
+) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[vulkan] warning: {op}: subgroup_size={effective} (native={native},              required_subgroup_size={required:?}) is neither 32 nor 64; 32/64-lane SPIR-V              kernels require Vulkan 1.3 / VK_EXT_subgroup_size_control COMPUTE support for 32 or 64"
+        );
+    });
+}
+
+#[cfg(test)]
+mod subgroup_size_control_tests {
+    use super::*;
+
+    #[test]
+    fn negotiate_intel_arc_xe_8_and_16_pin_to_32() {
+        for native in [8u32, 16u32] {
+            let neg = negotiate_subgroup_size(
+                native,
+                true,
+                true,
+                8,
+                32,
+                vk::ShaderStageFlags::COMPUTE,
+            );
+            assert_eq!(
+                neg,
+                SubgroupNegotiation {
+                    native_subgroup_size: native,
+                    effective_subgroup_size: 32,
+                    required_subgroup_size: Some(32),
+                    require_full_subgroups: true,
+                }
+            );
+        }
+        let neg_no_full = negotiate_subgroup_size(
+            16,
+            true,
+            false,
+            8,
+            32,
+            vk::ShaderStageFlags::COMPUTE,
+        );
+        assert_eq!(neg_no_full.effective_subgroup_size, 32);
+        assert_eq!(neg_no_full.required_subgroup_size, Some(32));
+        assert!(!neg_no_full.require_full_subgroups);
+    }
+
+    #[test]
+    fn negotiate_nvidia_32_and_amd_32_64_keep_native() {
+        for native in [32u32, 64u32] {
+            let neg = negotiate_subgroup_size(
+                native,
+                true,
+                true,
+                32,
+                64,
+                vk::ShaderStageFlags::COMPUTE,
+            );
+            assert_eq!(
+                neg,
+                SubgroupNegotiation {
+                    native_subgroup_size: native,
+                    effective_subgroup_size: native,
+                    required_subgroup_size: None,
+                    require_full_subgroups: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn negotiate_wave64_fallback_and_unsupported_device() {
+        let neg64 = negotiate_subgroup_size(
+            16,
+            true,
+            true,
+            64,
+            64,
+            vk::ShaderStageFlags::COMPUTE,
+        );
+        assert_eq!(neg64.effective_subgroup_size, 64);
+        assert_eq!(neg64.required_subgroup_size, Some(64));
+
+        let neg_no_ext = negotiate_subgroup_size(
+            16,
+            false,
+            false,
+            8,
+            32,
+            vk::ShaderStageFlags::COMPUTE,
+        );
+        assert_eq!(neg_no_ext.effective_subgroup_size, 16);
+        assert_eq!(neg_no_ext.required_subgroup_size, None);
+
+        let neg_no_compute = negotiate_subgroup_size(
+            16,
+            true,
+            true,
+            8,
+            32,
+            vk::ShaderStageFlags::FRAGMENT,
+        );
+        assert_eq!(neg_no_compute.effective_subgroup_size, 16);
+        assert_eq!(neg_no_compute.required_subgroup_size, None);
+
+        let neg_small = negotiate_subgroup_size(
+            8,
+            true,
+            true,
+            8,
+            16,
+            vk::ShaderStageFlags::COMPUTE,
+        );
+        assert_eq!(neg_small.effective_subgroup_size, 8);
+        assert_eq!(neg_small.required_subgroup_size, None);
+    }
+
+    #[test]
+    fn spirv_local_size_x_parses_real_1d_and_2d_shaders() {
+        let spv_1d = ash::util::read_spv(&mut std::io::Cursor::new(
+            kernel_spv("mul_sigmoid_f32").unwrap(),
+        ))
+        .unwrap();
+        let lx_1d = spirv_local_size_x(&spv_1d).expect("LocalSize present in mul_sigmoid_f32");
+        assert!(lx_1d > 0 && lx_1d % 32 == 0, "expected multiple of 32, got {lx_1d}");
+
+        let spv_2d =
+            ash::util::read_spv(&mut std::io::Cursor::new(kernel_spv("bmm").unwrap())).unwrap();
+        assert_eq!(spirv_local_size_x(&spv_2d), Some(16));
+    }
+
+    #[test]
+    fn live_vulkan_device_subgroup_and_bf16_qsa_index_score() {
+        let Ok(dev) = crate::Device::new_vulkan(0) else {
+            return;
+        };
+        let crate::Device::Vulkan(ref vk) = dev else {
+            unreachable!()
+        };
+        assert!(
+            matches!(vk.subgroup_size(), 32 | 64),
+            "expected effective subgroup_size 32 or 64, got {} (native={}, req={:?})",
+            vk.subgroup_size(),
+            vk.native_subgroup_size(),
+            vk.required_subgroup_size(),
+        );
+        if matches!(vk.native_subgroup_size(), 32 | 64) {
+            assert_eq!(vk.required_subgroup_size(), None);
+        } else {
+            assert_eq!(vk.required_subgroup_size(), Some(vk.subgroup_size()));
+        }
+        // Verify BF16 QSA index scoring dispatches natively via Vulkan F32 DSL kernel.
+        let (rows, heads, groups, dim) = (2usize, 4usize, 16usize, 128usize);
+        let q_data: Vec<f32> = (0..rows * heads * dim)
+            .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let kc_data: Vec<f32> = (0..groups * dim)
+            .map(|i| (((i * 23 + 7) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let q_cpu = crate::Tensor::from_vec(q_data, (rows, heads, dim), &crate::Device::Cpu)
+            .unwrap()
+            .to_dtype(crate::DType::BF16)
+            .unwrap();
+        let kc_cpu = crate::Tensor::from_vec(kc_data, (groups, dim), &crate::Device::Cpu)
+            .unwrap()
+            .to_dtype(crate::DType::BF16)
+            .unwrap();
+        let q_vk = q_cpu.to_device(&dev).unwrap();
+        let kc_vk = kc_cpu.to_device(&dev).unwrap();
+        let got = crate::dflash2_qsa::try_qsa_index_score(&q_vk, &kc_vk)
+            .unwrap()
+            .expect("Vulkan BF16 qsa_index_score must dispatch on GPU")
+            .to_device(&crate::Device::Cpu)
+            .unwrap();
+        let q_ref = q_cpu
+            .to_dtype(crate::DType::F32)
+            .unwrap()
+            .reshape((rows * heads, dim))
+            .unwrap()
+            .t()
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let want = (kc_cpu
+            .to_dtype(crate::DType::F32)
+            .unwrap()
+            .matmul(&q_ref)
+            .unwrap()
+            .relu()
+            .unwrap()
+            .reshape((groups, rows, heads))
+            .unwrap()
+            .sum(2)
+            .unwrap()
+            .t()
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            / (dim as f64).sqrt())
+        .unwrap();
+        let diff = (got - want)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff < 1e-3, "Vulkan BF16 qsa_index_score max_diff={diff}");
     }
 }
