@@ -271,6 +271,13 @@ static ROCM_DSL_SHMEM_CACHE: OnceLock<Mutex<ShmemCache>> = OnceLock::new();
 static ROCM_DSL_ZERO_INFO: OnceLock<Mutex<ZeroInfoCache>> = OnceLock::new();
 static ROCM_DSL_U32_VEC_CACHE: OnceLock<Mutex<U32VecCache>> = OnceLock::new();
 static ROCM_DSL_F32_VEC_CACHE: OnceLock<Mutex<F32VecCache>> = OnceLock::new();
+// Entries ever referenced while a hipGraph capture scope is open MUST never be evicted by
+// `guard.clear()`: a graph bakes their raw device pointers directly into kernel argument lists,
+// so dropping an entry that was originally allocated during eager warmup (`capture_reserved == false`)
+// returns its pointer to `PoolInner::free`, where a later allocation overwrites the kernel metadata
+// and triggers `hipErrorLaunchFailure (719)` / GPU hang on graph replay.
+static ROCM_DSL_U32_GRAPH_PINNED: OnceLock<Mutex<U32VecCache>> = OnceLock::new();
+static ROCM_DSL_F32_GRAPH_PINNED: OnceLock<Mutex<F32VecCache>> = OnceLock::new();
 
 impl RocmDevice {
     /// Cached 16-word (64 B) zeroed device `info_st` buffer for HIP DSL launches
@@ -287,13 +294,26 @@ impl RocmDevice {
     }
 
     /// Cached small `u32` metadata buffer for HIP DSL dispatches (zero alloc on cache hit).
+    /// Any buffer observed during a `hipGraph` capture scope is permanently pinned so cache
+    /// eviction can never free or recycle a pointer baked into a captured graph.
     pub fn dsl_const_u32_slice(&self, words: &[u32]) -> Result<Arc<SendSyncDeviceMemory<u32>>> {
-        let cache = ROCM_DSL_U32_VEC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let pinned = ROCM_DSL_U32_GRAPH_PINNED.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (self.id(), words.to_vec());
-        if let Some(buf) = cache.lock().unwrap().get(&key) {
+        if let Some(buf) = pinned.lock().unwrap().get(&key) {
             return Ok(buf.clone());
         }
+        let cache = ROCM_DSL_U32_VEC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(buf) = cache.lock().unwrap().get(&key).cloned() {
+            if self.is_graph_capturing() {
+                pinned.lock().unwrap().insert(key, buf.clone());
+            }
+            return Ok(buf);
+        }
         let mem = Arc::new(self.clone_htod(words)?);
+        if self.is_graph_capturing() {
+            pinned.lock().unwrap().insert(key, mem.clone());
+            return Ok(mem);
+        }
         let mut guard = cache.lock().unwrap();
         if guard.len() > 2048 {
             guard.clear();
@@ -303,14 +323,27 @@ impl RocmDevice {
     }
 
     /// Cached small `f32` metadata buffer (e.g. `[scale, softcap]`) for HIP DSL dispatches.
+    /// Any buffer observed during a `hipGraph` capture scope is permanently pinned so cache
+    /// eviction can never free or recycle a pointer baked into a captured graph.
     pub fn dsl_const_f32_slice(&self, vals: &[f32]) -> Result<Arc<SendSyncDeviceMemory<f32>>> {
-        let cache = ROCM_DSL_F32_VEC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let pinned = ROCM_DSL_F32_GRAPH_PINNED.get_or_init(|| Mutex::new(HashMap::new()));
         let bits: Vec<u32> = vals.iter().map(|v| v.to_bits()).collect();
         let key = (self.id(), bits);
-        if let Some(buf) = cache.lock().unwrap().get(&key) {
+        if let Some(buf) = pinned.lock().unwrap().get(&key) {
             return Ok(buf.clone());
         }
+        let cache = ROCM_DSL_F32_VEC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(buf) = cache.lock().unwrap().get(&key).cloned() {
+            if self.is_graph_capturing() {
+                pinned.lock().unwrap().insert(key, buf.clone());
+            }
+            return Ok(buf);
+        }
         let mem = Arc::new(self.clone_htod(vals)?);
+        if self.is_graph_capturing() {
+            pinned.lock().unwrap().insert(key, mem.clone());
+            return Ok(mem);
+        }
         let mut guard = cache.lock().unwrap();
         if guard.len() > 512 {
             guard.clear();
@@ -2335,4 +2368,60 @@ fn rocm_storage_ptr(s: &RocmStorage, elem_offset: usize, dtype: DType) -> Result
         );
     }
     Ok(unsafe { s.slice.offset_ptr(elem_offset) })
+}
+
+#[cfg(test)]
+mod graph_pin_tests {
+    use super::*;
+
+    #[test]
+    fn rocm_dsl_const_cache_pins_graph_captured_entries_across_clear() -> Result<()> {
+        let Ok(dev) = RocmDevice::new(0) else {
+            return Ok(());
+        };
+        // 1. Warmup allocation BEFORE capture scope (`capture_reserved == false`).
+        let u32_key = [1u32, 16, 128, 0xCAFE_BABE];
+        let f32_key = [0.08838835f32, 0.0f32, 1.25f32];
+        let u32_warm = dev.dsl_const_u32_slice(&u32_key)?;
+        let f32_warm = dev.dsl_const_f32_slice(&f32_key)?;
+        let u32_ptr = u32_warm.as_ptr() as usize;
+        let f32_ptr = f32_warm.as_ptr() as usize;
+        drop(u32_warm);
+        drop(f32_warm);
+
+        // 2. Hit both entries during a hipGraph capture scope -> must pin them permanently.
+        dev.begin_graph_capture_scope();
+        let u32_cap = dev.dsl_const_u32_slice(&u32_key)?;
+        let f32_cap = dev.dsl_const_f32_slice(&f32_key)?;
+        assert_eq!(u32_cap.as_ptr() as usize, u32_ptr);
+        assert_eq!(f32_cap.as_ptr() as usize, f32_ptr);
+        drop(u32_cap);
+        drop(f32_cap);
+        dev.end_graph_capture_scope();
+
+        // 3. Churn >2048 u32 keys and >512 f32 keys to force `guard.clear()` on both caches.
+        for i in 0u32..2100 {
+            let _ = dev.dsl_const_u32_slice(&[0xDEAD_0000, i, i ^ 0x5555, 7])?;
+        }
+        for i in 0u32..550 {
+            let _ = dev.dsl_const_f32_slice(&[i as f32 + 0.125, -1.0])?;
+        }
+
+        // 4. Re-query: pinned entries MUST retain the exact device pointer and intact contents.
+        let u32_after = dev.dsl_const_u32_slice(&u32_key)?;
+        let f32_after = dev.dsl_const_f32_slice(&f32_key)?;
+        assert_eq!(
+            u32_after.as_ptr() as usize,
+            u32_ptr,
+            "captured u32 DSL metadata pointer was evicted on cache clear"
+        );
+        assert_eq!(
+            f32_after.as_ptr() as usize,
+            f32_ptr,
+            "captured f32 DSL metadata pointer was evicted on cache clear"
+        );
+        assert_eq!(dev.clone_dtoh(&u32_after)?, u32_key.to_vec());
+        assert_eq!(dev.clone_dtoh(&f32_after)?, f32_key.to_vec());
+        Ok(())
+    }
 }

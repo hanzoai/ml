@@ -415,6 +415,11 @@ impl RocmDevice {
         }
     }
 
+    /// True while a hipGraph-capture reservation scope is open on this device.
+    pub(crate) fn is_graph_capturing(&self) -> bool {
+        super::wrappers::capturing(&self.pool)
+    }
+
     /// Give the caching pool's idle buffers back to the driver, keeping what decode reuses.
     /// Called when a burst of work (a prefill) is over; it synchronizes, so never mid-forward.
     pub fn trim(&self) {
