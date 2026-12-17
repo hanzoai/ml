@@ -89,9 +89,41 @@ impl QCudaStorage {
         false
     }
 
+    pub fn supports_fused_moe_gguf(_dtype: GgmlDType) -> bool {
+        false
+    }
+
     pub fn indexed_moe_forward(
         &self,
         _: &crate::Shape,
+        _: &CudaStorage,
+        _: &crate::Layout,
+        _: &CudaStorage,
+        _: &crate::Layout,
+    ) -> Result<(CudaStorage, crate::Shape)> {
+        Err(Error::NotCompiledWithCudaSupport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_moe_gate_up_silu(
+        &self,
+        _: &crate::Shape,
+        _: &Self,
+        _: &crate::Shape,
+        _: &CudaStorage,
+        _: &crate::Layout,
+        _: &CudaStorage,
+        _: &crate::Layout,
+    ) -> Result<(CudaStorage, crate::Shape)> {
+        Err(Error::NotCompiledWithCudaSupport)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_moe_down_weighted_combine(
+        &self,
+        _: &crate::Shape,
+        _: &CudaStorage,
+        _: &crate::Layout,
         _: &CudaStorage,
         _: &crate::Layout,
         _: &CudaStorage,

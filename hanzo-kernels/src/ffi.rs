@@ -1294,4 +1294,50 @@ extern "C" {
         k: i64,
         stream: *mut c_void,
     );
+
+    // SOTA fused GGUF MoE kernels (from src/moe/moe_fused_gguf.cu)
+    // quant_type: 0 = Q8_0, 1 = Q4_K, 5 = Q6_K
+    // io_dtype:   0 = F32,  1 = F16,  2 = BF16
+    pub fn hanzo_moe_quantize_q8_1(
+        x: *const c_void,
+        vy: *mut c_void,
+        k: i32,
+        num_rows: i32,
+        io_dtype: i32,
+        stream: *mut c_void,
+    );
+    pub fn hanzo_moe_gate_up_silu_gguf(
+        gate_weights: *const c_void,
+        up_weights: *const c_void,
+        x_q8_1: *const c_void,
+        ids: *const u32,
+        out: *mut c_void,
+        num_experts: i32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        input_dim1: i32,
+        quant_type: i32,
+        io_dtype: i32,
+        stream: *mut c_void,
+    );
+    pub fn hanzo_moe_down_weighted_combine_gguf(
+        down_weights: *const c_void,
+        x_q8_1: *const c_void,
+        ids: *const u32,
+        weights: *const f32,
+        published: *mut f32,
+        arrivals: *mut u32,
+        out: *mut c_void,
+        num_experts: i32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        input_dim1: i32,
+        quant_type: i32,
+        io_dtype: i32,
+        stream: *mut c_void,
+    );
 }
