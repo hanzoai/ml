@@ -2693,6 +2693,9 @@ dsl_artifacts! {
     "qsa_gather_paged_kv_fp8_f32" => "qsa_gather_paged_kv_fp8_f_f32",
     "qsa_gather_paged_kv_fp8_f16" => "qsa_gather_paged_kv_fp8_f_",
     "qsa_gather_paged_kv_fp8_bf16" => "qsa_gather_paged_kv_fp8_f_",
+    "qsa_sparse_prefill_f32" => "qsa_sparse_prefill_f_f32",
+    "qsa_sparse_prefill_f16" => "qsa_sparse_prefill_f_",
+    "qsa_sparse_prefill_bf16" => "qsa_sparse_prefill_f_",
     "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
@@ -4609,6 +4612,76 @@ impl MetalDevice {
             },
             objc2_metal::MTLSize {
                 width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    }
+
+    /// Hanzo DSL `qsa_sparse_prefill`: zero-sync fused QSA sparse attention (Eager or Paged KV).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_prefill_dsl(
+        &self,
+        dtype: crate::DType,
+        q: (&Buffer, usize),
+        k: (&Buffer, usize),
+        v: (&Buffer, usize),
+        top_groups: (&Buffer, usize),
+        block_table: (&Buffer, usize),
+        out: (&Buffer, usize),
+        sparse_n: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        kv_stride: usize,
+        blocks: usize,
+        ratio: usize,
+        pos_start: usize,
+        kv_layout: u32,
+        block_size: usize,
+        x_vec: usize,
+    ) -> Result<()> {
+        let artifact = match dtype {
+            crate::DType::F32 => "qsa_sparse_prefill_f32",
+            crate::DType::F16 => "qsa_sparse_prefill_f16",
+            crate::DType::BF16 => "qsa_sparse_prefill_bf16",
+            other => crate::bail!("qsa_sparse_prefill_dsl: unsupported dtype {other:?}"),
+        };
+        if sparse_n == 0 || heads == 0 {
+            return Ok(());
+        }
+        let dims = [
+            sparse_n as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            kv_stride as u32,
+            blocks as u32,
+            ratio as u32,
+            pos_start as u32,
+            kv_layout,
+            block_size as u32,
+            x_vec as u32,
+        ];
+        self.dispatch_dsl_bindings(
+            artifact,
+            &[
+                DslBinding::In(q.0, q.1),
+                DslBinding::In(k.0, k.1),
+                DslBinding::In(v.0, v.1),
+                DslBinding::In(top_groups.0, top_groups.1),
+                DslBinding::In(block_table.0, block_table.1),
+                DslBinding::Out(out.0, out.1),
+                DslBinding::Bytes(slice_as_bytes(&dims)),
+            ],
+            &[0u32; 14],
+            objc2_metal::MTLSize {
+                width: heads,
+                height: sparse_n,
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: 64,
                 height: 1,
                 depth: 1,
             },

@@ -1443,3 +1443,235 @@ pub fn try_qsa_gather_paged_kv(
         _ => Ok(None),
     }
 }
+
+/// Cross-backend zero-sync GPU DSL QSA sparse prefill attention over GPU-resident `top_groups`
+/// (`[sparse_n, blocks]` u32, padded with `u32::MAX`) and either an Eager or Paged KV cache.
+///
+/// Runs across Vulkan (Intel Arc Pro B60/B70 Xe2, AMD Wave64, NVIDIA Wave32), CUDA, and Metal.
+///
+/// - `q`: `[heads, sparse_n, head_dim]` (`F32`/`F16`/`BF16` on CUDA/Metal; `F32` on Vulkan; `head_dim <= 256`)
+/// - `k`, `v`: matching dtype as `q`, shaped per `kv_layout`:
+///   - `0` (Eager): `[1, kv_heads, kv_stride, head_dim]` or `[kv_heads, kv_stride, head_dim]`
+///   - `1` (Paged Standard): `k = [num_blocks, kv_heads, head_dim / x_vec, block_size, x_vec]`,
+///     `v = [num_blocks, kv_heads, head_dim, block_size]`
+///   - `2` (Paged Hnd): `k = v = [num_blocks, kv_heads, block_size, head_dim]`
+/// - `top_groups`: `[sparse_n, blocks]` (`U32`, ascending valid group ids, padded with `u32::MAX`)
+/// - `block_table`: `Some(&[num_logical_blocks] U32)` when `kv_layout != 0` (`None` for Eager)
+/// - Returns `[heads, sparse_n, head_dim]` in `q`'s dtype, or `Ok(None)` if unsupported.
+#[allow(clippy::too_many_arguments)]
+pub fn try_qsa_sparse_prefill(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    top_groups: &Tensor,
+    block_table: Option<&Tensor>,
+    kv_heads: usize,
+    kv_stride: usize,
+    ratio: usize,
+    pos_start: usize,
+    kv_layout: u32,
+    block_size: usize,
+    x_vec: usize,
+) -> Result<Option<Tensor>> {
+    if crate::autograd_live::blocked(&[q, k, v, top_groups]) {
+        return Ok(None);
+    }
+    if !zen6_dsl_enabled() {
+        return Ok(None);
+    }
+    let dtype = q.dtype();
+    if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+        || k.dtype() != dtype
+        || v.dtype() != dtype
+        || top_groups.dtype() != DType::U32
+    {
+        return Ok(None);
+    }
+    let (heads, sparse_n, head_dim) = match q.dims() {
+        &[h, s, d] => (h, s, d),
+        _ => return Ok(None),
+    };
+    let (tg_rows, blocks) = match top_groups.dims() {
+        &[r, b] => (r, b),
+        _ => return Ok(None),
+    };
+    if sparse_n == 0
+        || heads == 0
+        || kv_heads == 0
+        || !heads.is_multiple_of(kv_heads)
+        || head_dim == 0
+        || head_dim > 256
+        || tg_rows != sparse_n
+        || blocks == 0
+        || ratio == 0
+        || ratio > 8
+        || kv_layout > 2
+        || (kv_layout == 0 && kv_stride == 0)
+        || (kv_layout != 0 && block_size == 0)
+        || (kv_layout == 1 && (x_vec == 0 || !head_dim.is_multiple_of(x_vec)))
+    {
+        return Ok(None);
+    }
+    let dummy_bt;
+    let bt = match block_table {
+        Some(t) => {
+            if t.dtype() != DType::U32 {
+                return Ok(None);
+            }
+            t
+        }
+        None => {
+            if kv_layout != 0 {
+                return Ok(None);
+            }
+            dummy_bt = Tensor::zeros((1,), DType::U32, q.device())?;
+            &dummy_bt
+        }
+    };
+    let out_shape = (heads, sparse_n, head_dim);
+    let bs_arg = block_size.max(1);
+    let xv_arg = x_vec.max(1);
+
+    match q.device() {
+        #[cfg(feature = "cuda")]
+        crate::Device::Cuda(dev) => {
+            let qc = ensure_contiguous_view(q)?;
+            let kc = ensure_contiguous_view(k)?;
+            let vc = ensure_contiguous_view(v)?;
+            let tgc = ensure_contiguous_view(top_groups)?;
+            let btc = ensure_contiguous_view(bt)?;
+            let (qs, ql) = qc.storage_and_layout();
+            let (ks, kl) = kc.storage_and_layout();
+            let (vs, vl) = vc.storage_and_layout();
+            let (tgs, tgl) = tgc.storage_and_layout();
+            let (bts, btl) = btc.storage_and_layout();
+            let (
+                Storage::Cuda(qs),
+                Storage::Cuda(ks),
+                Storage::Cuda(vs),
+                Storage::Cuda(tgs),
+                Storage::Cuda(bts),
+            ) = (&*qs, &*ks, &*vs, &*tgs, &*bts)
+            else {
+                return Ok(None);
+            };
+            let out = dev.qsa_sparse_prefill_dsl(
+                dtype,
+                (qs, ql.start_offset()),
+                (ks, kl.start_offset()),
+                (vs, vl.start_offset()),
+                (tgs, tgl.start_offset()),
+                (bts, btl.start_offset()),
+                sparse_n,
+                heads,
+                kv_heads,
+                head_dim,
+                kv_stride,
+                blocks,
+                ratio,
+                pos_start,
+                kv_layout,
+                bs_arg,
+                xv_arg,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Cuda(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "metal")]
+        crate::Device::Metal(dev) => {
+            let qc = ensure_contiguous_view(q)?;
+            let kc = ensure_contiguous_view(k)?;
+            let vc = ensure_contiguous_view(v)?;
+            let tgc = ensure_contiguous_view(top_groups)?;
+            let btc = ensure_contiguous_view(bt)?;
+            let eb = dtype.size_in_bytes();
+            let out_elems = heads * sparse_n * head_dim;
+            let out_buf = dev.new_buffer(out_elems, dtype, "qsa_sparse_prefill_dsl_out")?;
+            {
+                let (qs, ql) = qc.storage_and_layout();
+                let (ks, kl) = kc.storage_and_layout();
+                let (vs, vl) = vc.storage_and_layout();
+                let (tgs, tgl) = tgc.storage_and_layout();
+                let (bts, btl) = btc.storage_and_layout();
+                let (
+                    Storage::Metal(qs),
+                    Storage::Metal(ks),
+                    Storage::Metal(vs),
+                    Storage::Metal(tgs),
+                    Storage::Metal(bts),
+                ) = (&*qs, &*ks, &*vs, &*tgs, &*bts)
+                else {
+                    return Ok(None);
+                };
+                dev.qsa_sparse_prefill_dsl(
+                    dtype,
+                    (qs.buffer(), ql.start_offset() * eb),
+                    (ks.buffer(), kl.start_offset() * eb),
+                    (vs.buffer(), vl.start_offset() * eb),
+                    (tgs.buffer(), tgl.start_offset() * 4),
+                    (bts.buffer(), btl.start_offset() * 4),
+                    (&out_buf, 0),
+                    sparse_n,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    kv_stride,
+                    blocks,
+                    ratio,
+                    pos_start,
+                    kv_layout,
+                    bs_arg,
+                    xv_arg,
+                )?;
+            }
+            let out_s = crate::MetalStorage::new(out_buf, dev.clone(), out_elems, dtype);
+            Ok(Some(Tensor::from_storage(
+                Storage::Metal(out_s),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        #[cfg(feature = "vulkan")]
+        crate::Device::Vulkan(dev) => {
+            if dtype != DType::F32 {
+                return Ok(None);
+            }
+            let qc = ensure_contiguous_offset_zero(q)?;
+            let kc = ensure_contiguous_offset_zero(k)?;
+            let vc = ensure_contiguous_offset_zero(v)?;
+            let tgc = ensure_contiguous_offset_zero(top_groups)?;
+            let btc = ensure_contiguous_offset_zero(bt)?;
+            let (qs, _) = qc.storage_and_layout();
+            let (ks, _) = kc.storage_and_layout();
+            let (vs, _) = vc.storage_and_layout();
+            let (tgs, _) = tgc.storage_and_layout();
+            let (bts, _) = btc.storage_and_layout();
+            let (
+                Storage::Vulkan(qs),
+                Storage::Vulkan(ks),
+                Storage::Vulkan(vs),
+                Storage::Vulkan(tgs),
+                Storage::Vulkan(bts),
+            ) = (&*qs, &*ks, &*vs, &*tgs, &*bts)
+            else {
+                return Ok(None);
+            };
+            let out = dev.qsa_sparse_prefill_dsl(
+                qs, ks, vs, tgs, bts, sparse_n, heads, kv_heads, head_dim, kv_stride, blocks,
+                ratio, pos_start, kv_layout, bs_arg, xv_arg,
+            )?;
+            Ok(Some(Tensor::from_storage(
+                Storage::Vulkan(out),
+                out_shape,
+                BackpropOp::none(),
+                false,
+            )))
+        }
+        _ => Ok(None),
+    }
+}

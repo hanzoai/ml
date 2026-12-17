@@ -472,6 +472,7 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "qsa_gather_paged_kv_fp8_f32" => {
             include_bytes!("vulkan/dsl/qsa_gather_paged_kv_fp8_f32.spv")
         }
+        "qsa_sparse_prefill_f32" => include_bytes!("vulkan/dsl/qsa_sparse_prefill_f32.spv"),
         "gdn_scan_trail_io_k128_v128_f32" => {
             include_bytes!("vulkan/dsl/gdn_scan_trail_io_k128_v128_f32.spv")
         }
@@ -491,6 +492,7 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "qsa_gather_paged_kv_fp8_f32_p64" => {
             include_bytes!("vulkan/dsl/qsa_gather_paged_kv_fp8_f32_p64.spv")
         }
+        "qsa_sparse_prefill_f32_p64" => include_bytes!("vulkan/dsl/qsa_sparse_prefill_f32_p64.spv"),
         "gdn_scan_trail_io_k128_v128_f32_p64" => {
             include_bytes!("vulkan/dsl/gdn_scan_trail_io_k128_v128_f32_p64.spv")
         }
@@ -5540,6 +5542,61 @@ impl VulkanDevice {
             &[3],
             (n_tokens as u32, heads as u32, 1),
             n_tokens,
+            heads,
+        )?;
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_sparse_prefill` (F32, Wave32 + Wave64).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_prefill_dsl(
+        &self,
+        q: &VulkanStorage,
+        k: &VulkanStorage,
+        v: &VulkanStorage,
+        top_groups: &VulkanStorage,
+        block_table: &VulkanStorage,
+        sparse_n: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        kv_stride: usize,
+        blocks: usize,
+        ratio: usize,
+        pos_start: usize,
+        kv_layout: u32,
+        block_size: usize,
+        x_vec: usize,
+    ) -> Result<VulkanStorage> {
+        let out = self.alloc_f32(heads * sparse_n * head_dim)?;
+        let dims = self.upload_u32(&[
+            sparse_n as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            kv_stride as u32,
+            blocks as u32,
+            ratio as u32,
+            pos_start as u32,
+            kv_layout,
+            block_size as u32,
+            x_vec as u32,
+        ])?;
+        let artifact = self.vk_dsl_name("qsa_sparse_prefill_f32", "qsa_sparse_prefill_f32_p64")?;
+        self.dispatch_dsl_tracked(
+            artifact,
+            &[
+                q.buffer,
+                k.buffer,
+                v.buffer,
+                top_groups.buffer,
+                block_table.buffer,
+                out.buffer,
+                dims.buffer,
+            ],
+            &[5],
+            (heads as u32, sparse_n as u32, 1),
+            sparse_n,
             heads,
         )?;
         Ok(out)

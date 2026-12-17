@@ -1714,7 +1714,7 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
     use hanzo_kernel::dflash2_qsa::{
         dflash2_block_conv_run, dflash2_greedy_walk_run, dflash2_topk_run, gdn_scan_trail_io_run,
         qsa_gather_paged_kv_fp8_run, qsa_gather_paged_kv_run, qsa_index_score_run,
-        qsa_topk_expand_run,
+        qsa_sparse_prefill_run, qsa_topk_expand_run,
     };
 
     macro_rules! bconv_spec {
@@ -1808,6 +1808,36 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
                         2,
                         16,
                         2,
+                        4,
+                    );
+                },
+            }
+        };
+    }
+
+    macro_rules! qsa_sparse_prefill_spec {
+        ($art:literal, $entry:literal, $ty:ty, $z:expr) => {
+            Spec {
+                artifact: $art,
+                entry: $entry,
+                launch: |c| {
+                    let _ = qsa_sparse_prefill_run::<$ty, R>(
+                        c,
+                        &[$z; 32],
+                        &[$z; 64],
+                        &[$z; 64],
+                        &[0u32; 2],
+                        &[0u32; 2],
+                        1,
+                        2,
+                        1,
+                        16,
+                        4,
+                        2,
+                        2,
+                        2,
+                        0,
+                        4,
                         4,
                     );
                 },
@@ -1938,6 +1968,24 @@ fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
             "qsa_gather_paged_kv_fp8_bf16",
             "qsa_gather_paged_kv_fp8_f_",
             half::bf16
+        ),
+        qsa_sparse_prefill_spec!(
+            "qsa_sparse_prefill_f32",
+            "qsa_sparse_prefill_f_f32",
+            f32,
+            0.0f32
+        ),
+        qsa_sparse_prefill_spec!(
+            "qsa_sparse_prefill_f16",
+            "qsa_sparse_prefill_f_",
+            half::f16,
+            half::f16::from_f32(0.0)
+        ),
+        qsa_sparse_prefill_spec!(
+            "qsa_sparse_prefill_bf16",
+            "qsa_sparse_prefill_f_",
+            half::bf16,
+            half::bf16::from_f32(0.0)
         ),
         gdn_trail_spec!(
             "gdn_scan_trail_io_k128_v128_f32",

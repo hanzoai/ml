@@ -193,6 +193,9 @@ cuda_dsl_artifacts! {
     "qsa_gather_paged_kv_fp8_f32" => "qsa_gather_paged_kv_fp8_f_f32",
     "qsa_gather_paged_kv_fp8_f16" => "qsa_gather_paged_kv_fp8_f_",
     "qsa_gather_paged_kv_fp8_bf16" => "qsa_gather_paged_kv_fp8_f_",
+    "qsa_sparse_prefill_f32" => "qsa_sparse_prefill_f_f32",
+    "qsa_sparse_prefill_f16" => "qsa_sparse_prefill_f_",
+    "qsa_sparse_prefill_bf16" => "qsa_sparse_prefill_f_",
     "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
@@ -2024,6 +2027,75 @@ impl CudaDevice {
             crate::quantized::dsl::QkImpl::Dsl,
             artifact,
             n_tokens,
+            heads,
+        );
+        Ok(out)
+    }
+
+    /// Canonical DSL `qsa_sparse_prefill`: zero-sync fused QSA sparse attention (Eager or Paged KV).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_prefill_dsl(
+        &self,
+        dtype: DType,
+        q: (&CudaStorage, usize),
+        k: (&CudaStorage, usize),
+        v: (&CudaStorage, usize),
+        top_groups: (&CudaStorage, usize),
+        block_table: (&CudaStorage, usize),
+        sparse_n: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        kv_stride: usize,
+        blocks: usize,
+        ratio: usize,
+        pos_start: usize,
+        kv_layout: u32,
+        block_size: usize,
+        x_vec: usize,
+    ) -> Result<CudaStorage> {
+        let artifact = match dtype {
+            DType::F32 => "qsa_sparse_prefill_f32",
+            DType::F16 => "qsa_sparse_prefill_f16",
+            DType::BF16 => "qsa_sparse_prefill_bf16",
+            other => crate::bail!("cuda qsa_sparse_prefill_dsl: unsupported dtype {other:?}"),
+        };
+        let mut out = self.alloc_dsl_float(heads * sparse_n * head_dim, dtype)?;
+        let dims = self.dsl_const_u32_slice(&[
+            sparse_n as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            kv_stride as u32,
+            blocks as u32,
+            ratio as u32,
+            pos_start as u32,
+            kv_layout,
+            block_size as u32,
+            x_vec as u32,
+        ])?;
+        let stream = self.cuda_stream();
+        {
+            let (qp, _gq) = cuda_storage_ptr(q.0, q.1, dtype, &stream)?;
+            let (kp, _gk) = cuda_storage_ptr(k.0, k.1, dtype, &stream)?;
+            let (vp, _gv) = cuda_storage_ptr(v.0, v.1, dtype, &stream)?;
+            let (tgp, _gtg) = cuda_storage_ptr(top_groups.0, top_groups.1, DType::U32, &stream)?;
+            let (btp, _gbt) = cuda_storage_ptr(block_table.0, block_table.1, DType::U32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, dtype, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            unsafe {
+                self.dispatch_dsl_raw::<14>(
+                    artifact,
+                    &[qp, kp, vp, tgp, btp, op, dp],
+                    (heads as u32, sparse_n as u32, 1),
+                    (64, 1, 1),
+                )?;
+            }
+        }
+        crate::quantized::dsl::note_dispatch(
+            crate::quantized::dsl::QkImpl::Dsl,
+            artifact,
+            sparse_n,
             heads,
         );
         Ok(out)
