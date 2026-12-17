@@ -1274,3 +1274,377 @@ pub fn qsa_gather_paged_kv_fp8_run<F: Float + CubeElement, R: Runtime>(
     }
     F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
 }
+
+/// Helper: resolve element index in K cache for `(kv_layout, kv_head, tok, d)`.
+/// - `kv_layout == 0`: Eager `[kv_heads, kv_stride, head_dim]`
+/// - `kv_layout == 1`: Paged Standard Key `[num_blocks, kv_heads, head_dim / x_vec, block_size, x_vec]`
+/// - `kv_layout == 2`: Paged HND `[num_blocks, kv_heads, block_size, head_dim]`
+#[cube]
+fn qsa_k_elem_idx(
+    kv_layout: u32,
+    kv_head: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+    block_size: usize,
+    x_vec: usize,
+    blk: usize,
+    off: usize,
+    tok: usize,
+    d: usize,
+) -> usize {
+    if kv_layout == 0u32 {
+        (kv_head * kv_stride + tok) * head_dim + d
+    } else if kv_layout == 1u32 {
+        let chunks = head_dim / x_vec;
+        let c = d / x_vec;
+        let xi = d % x_vec;
+        (((blk * kv_heads + kv_head) * chunks + c) * block_size + off) * x_vec + xi
+    } else {
+        ((blk * kv_heads + kv_head) * block_size + off) * head_dim + d
+    }
+}
+
+/// Helper: resolve element index in V cache for `(kv_layout, kv_head, tok, d)`.
+/// - `kv_layout == 0`: Eager `[kv_heads, kv_stride, head_dim]`
+/// - `kv_layout == 1`: Paged Standard Value `[num_blocks, kv_heads, head_dim, block_size]`
+/// - `kv_layout == 2`: Paged HND `[num_blocks, kv_heads, block_size, head_dim]`
+#[cube]
+fn qsa_v_elem_idx(
+    kv_layout: u32,
+    kv_head: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+    block_size: usize,
+    blk: usize,
+    off: usize,
+    tok: usize,
+    d: usize,
+) -> usize {
+    if kv_layout == 0u32 {
+        (kv_head * kv_stride + tok) * head_dim + d
+    } else if kv_layout == 1u32 {
+        ((blk * kv_heads + kv_head) * head_dim + d) * block_size + off
+    } else {
+        ((blk * kv_heads + kv_head) * block_size + off) * head_dim + d
+    }
+}
+
+/// Canonical DSL `qsa_sparse_prefill`: zero-sync fused QSA sparse attention over GPU-resident
+/// `top_groups` (`[sparse_n, blocks]` u32, padded with `0xFFFFFFFF`) + Eager or Paged KV cache,
+/// supporting Wave32 & Wave64 across Vulkan (Intel Xe2 / AMD / NVIDIA), CUDA, ROCm, and Metal.
+///
+/// - `q`: `[heads, sparse_n, head_dim]` (`head_dim <= 256`)
+/// - `k`, `v`: Eager (`kv_layout == 0`), Paged Standard (`kv_layout == 1`), or Paged HND (`kv_layout == 2`)
+/// - `top_groups`: `[sparse_n, blocks]` (`u32`)
+/// - `block_table`: `[max_blocks]` (`u32`, unused dummy `[1]` when `kv_layout == 0`)
+/// - `out`: `[heads, sparse_n, head_dim]`
+/// - `dims`: `[sparse_n, heads, kv_heads, head_dim, kv_stride, blocks, ratio, pos_start, kv_layout, block_size, x_vec]`
+///
+/// Grid: `(heads, sparse_n, 1)`, Block: `(64, 1, 1)`.
+#[kernel(targets(cuda, metal, vulkan, webgpu, rocm), unchecked)]
+pub fn qsa_sparse_prefill<F: Float>(
+    q: &Array<F>,
+    k: &Array<F>,
+    v: &Array<F>,
+    top_groups: &Array<u32>,
+    block_table: &Array<u32>,
+    out: &mut Array<F>,
+    dims: &Array<u32>,
+) {
+    let sparse_n = dims[0] as usize;
+    let heads = dims[1] as usize;
+    let kv_heads = dims[2] as usize;
+    let head_dim = dims[3] as usize;
+    let kv_stride = dims[4] as usize;
+    let blocks = dims[5] as usize;
+    let ratio = dims[6] as usize;
+    let pos_start = dims[7] as usize;
+    let kv_layout = dims[8];
+    let block_size = dims[9] as usize;
+    let x_vec = dims[10] as usize;
+
+    let head = CUBE_POS_X as usize;
+    let q_idx = CUBE_POS_Y as usize;
+    if head >= heads || q_idx >= sparse_n {
+        terminate!();
+    }
+
+    let tid = UNIT_POS as usize; // 0..63
+    let plane_dim = PLANE_DIM as usize;
+    let nwarps = 64usize / plane_dim;
+    let fold = heads / kv_heads;
+    let kv_head = head / fold;
+
+    let q_scale = 1.0f32 / f32::cast_from(head_dim as u32).sqrt();
+    let q_base = (head * sparse_n + q_idx) * head_dim;
+
+    let d0 = tid;
+    let d1 = tid + 64usize;
+    let d2 = tid + 128usize;
+    let d3 = tid + 192usize;
+
+    let mut q0 = 0.0f32;
+    if d0 < head_dim {
+        q0 = f32::cast_from(q[q_base + d0]) * q_scale;
+    }
+    let mut q1 = 0.0f32;
+    if d1 < head_dim {
+        q1 = f32::cast_from(q[q_base + d1]) * q_scale;
+    }
+    let mut q2 = 0.0f32;
+    if d2 < head_dim {
+        q2 = f32::cast_from(q[q_base + d2]) * q_scale;
+    }
+    let mut q3 = 0.0f32;
+    if d3 < head_dim {
+        q3 = f32::cast_from(q[q_base + d3]) * q_scale;
+    }
+
+    let mut o0 = 0.0f32;
+    let mut o1 = 0.0f32;
+    let mut o2 = 0.0f32;
+    let mut o3 = 0.0f32;
+    let neg_inf = f32::new(-3.4e38f32);
+    let neg_thresh = f32::new(-3.0e38f32);
+    let mut m_i = neg_inf;
+    let mut l_i = f32::new(0.0f32);
+
+    let mut s_toks = SharedMemory::<u32>::new(8usize);
+    let mut s_count = SharedMemory::<u32>::new(1usize);
+    let mut s_warp = SharedMemory::<f32>::new(16usize);
+
+    let g_base = q_idx * blocks;
+    let pos = pos_start + q_idx;
+    let tail_start = ((pos + 1usize) / ratio) * ratio;
+    let tail_len = (pos + 1usize) - tail_start;
+
+    let mut b_cursor = 0usize;
+    let mut tail_done = 0usize;
+    let mut done = u32::new(0);
+
+    while done == 0u32 {
+        if tid == 0usize {
+            let mut cnt = 0usize;
+            while b_cursor < blocks && (cnt + ratio) <= 8usize {
+                let g = top_groups[g_base + b_cursor];
+                if g == DFLASH2_INVALID_IDX {
+                    b_cursor = blocks;
+                } else {
+                    let t0 = (g as usize) * ratio;
+                    for r in 0..ratio {
+                        s_toks[cnt + r] = (t0 + r) as u32;
+                    }
+                    cnt += ratio;
+                    b_cursor += 1usize;
+                }
+            }
+            if b_cursor >= blocks && tail_done < tail_len {
+                while tail_done < tail_len && cnt < 8usize {
+                    s_toks[cnt] = (tail_start + tail_done) as u32;
+                    cnt += 1usize;
+                    tail_done += 1usize;
+                }
+            }
+            s_count[0] = cnt as u32;
+        }
+        sync_cube();
+
+        let count = s_count[0] as usize;
+        if count == 0usize {
+            done = 1u32;
+        } else {
+            for t in 0..count {
+                let tok = s_toks[t] as usize;
+                let mut blk = 0usize;
+                let mut off = 0usize;
+                if kv_layout != 0u32 {
+                    blk = block_table[tok / block_size] as usize;
+                    off = tok % block_size;
+                }
+
+                let mut dot = 0.0f32;
+                if d0 < head_dim {
+                    let idx = qsa_k_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, x_vec, blk,
+                        off, tok, d0,
+                    );
+                    dot += q0 * f32::cast_from(k[idx]);
+                }
+                if d1 < head_dim {
+                    let idx = qsa_k_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, x_vec, blk,
+                        off, tok, d1,
+                    );
+                    dot += q1 * f32::cast_from(k[idx]);
+                }
+                if d2 < head_dim {
+                    let idx = qsa_k_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, x_vec, blk,
+                        off, tok, d2,
+                    );
+                    dot += q2 * f32::cast_from(k[idx]);
+                }
+                if d3 < head_dim {
+                    let idx = qsa_k_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, x_vec, blk,
+                        off, tok, d3,
+                    );
+                    dot += q3 * f32::cast_from(k[idx]);
+                }
+                let wdot = plane_sum(dot);
+                if tid % plane_dim == 0usize {
+                    s_warp[(tid / plane_dim) * 8usize + t] = wdot;
+                }
+            }
+            sync_cube();
+
+            let mut m_tile = neg_inf;
+            for t in 0..count {
+                let mut sc = s_warp[t];
+                if nwarps > 1usize {
+                    sc += s_warp[8usize + t];
+                }
+                if sc > m_tile {
+                    m_tile = sc;
+                }
+            }
+
+            let mut m_new = m_tile;
+            if m_i > m_new {
+                m_new = m_i;
+            }
+            let mut alpha = f32::new(0.0f32);
+            if m_i > neg_thresh {
+                alpha = (m_i - m_new).exp();
+            }
+            l_i *= alpha;
+            o0 *= alpha;
+            o1 *= alpha;
+            o2 *= alpha;
+            o3 *= alpha;
+
+            for t in 0..count {
+                let mut sc = s_warp[t];
+                if nwarps > 1usize {
+                    sc += s_warp[8usize + t];
+                }
+                let prob = (sc - m_new).exp();
+                l_i += prob;
+                let tok = s_toks[t] as usize;
+                let mut blk = 0usize;
+                let mut off = 0usize;
+                if kv_layout != 0u32 {
+                    blk = block_table[tok / block_size] as usize;
+                    off = tok % block_size;
+                }
+
+                if d0 < head_dim {
+                    let idx = qsa_v_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, blk, off,
+                        tok, d0,
+                    );
+                    o0 += prob * f32::cast_from(v[idx]);
+                }
+                if d1 < head_dim {
+                    let idx = qsa_v_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, blk, off,
+                        tok, d1,
+                    );
+                    o1 += prob * f32::cast_from(v[idx]);
+                }
+                if d2 < head_dim {
+                    let idx = qsa_v_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, blk, off,
+                        tok, d2,
+                    );
+                    o2 += prob * f32::cast_from(v[idx]);
+                }
+                if d3 < head_dim {
+                    let idx = qsa_v_elem_idx(
+                        kv_layout, kv_head, kv_heads, head_dim, kv_stride, block_size, blk, off,
+                        tok, d3,
+                    );
+                    o3 += prob * f32::cast_from(v[idx]);
+                }
+            }
+            m_i = m_new;
+            sync_cube();
+        }
+    }
+
+    let mut inv_l = 0.0f32;
+    if l_i > 0.0f32 {
+        inv_l = 1.0f32 / l_i;
+    }
+    if d0 < head_dim {
+        out[q_base + d0] = F::cast_from(o0 * inv_l);
+    }
+    if d1 < head_dim {
+        out[q_base + d1] = F::cast_from(o1 * inv_l);
+    }
+    if d2 < head_dim {
+        out[q_base + d2] = F::cast_from(o2 * inv_l);
+    }
+    if d3 < head_dim {
+        out[q_base + d3] = F::cast_from(o3 * inv_l);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_sparse_prefill_run<F: Float + CubeElement, R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &[F],
+    k: &[F],
+    v: &[F],
+    top_groups: &[u32],
+    block_table: &[u32],
+    sparse_n: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_stride: usize,
+    blocks: usize,
+    ratio: usize,
+    pos_start: usize,
+    kv_layout: u32,
+    block_size: usize,
+    x_vec: usize,
+) -> Vec<F> {
+    let qh = client.create_from_slice(F::as_bytes(q));
+    let kh = client.create_from_slice(F::as_bytes(k));
+    let vh = client.create_from_slice(F::as_bytes(v));
+    let tgh = client.create_from_slice(u32::as_bytes(top_groups));
+    let bth = client.create_from_slice(u32::as_bytes(block_table));
+    let out_n = heads * sparse_n * head_dim;
+    let oh = client.create_from_slice(&vec![0u8; out_n * std::mem::size_of::<F>()]);
+    let dimsh = client.create_from_slice(u32::as_bytes(&[
+        sparse_n as u32,
+        heads as u32,
+        kv_heads as u32,
+        head_dim as u32,
+        kv_stride as u32,
+        blocks as u32,
+        ratio as u32,
+        pos_start as u32,
+        kv_layout,
+        block_size as u32,
+        x_vec as u32,
+    ]));
+    unsafe {
+        qsa_sparse_prefill::launch_unchecked::<F, R>(
+            client,
+            Grid::Static(heads as u32, sparse_n as u32, 1),
+            Block::new_1d(64),
+            ArrayArg::from_raw_parts(qh, q.len()),
+            ArrayArg::from_raw_parts(kh, k.len()),
+            ArrayArg::from_raw_parts(vh, v.len()),
+            ArrayArg::from_raw_parts(tgh, top_groups.len()),
+            ArrayArg::from_raw_parts(bth, block_table.len()),
+            ArrayArg::from_raw_parts(oh.clone(), out_n),
+            ArrayArg::from_raw_parts(dimsh, 11),
+        );
+    }
+    F::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+}

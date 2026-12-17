@@ -1,7 +1,9 @@
 //! Live GPU parity tests for canonical DSL `qsa_topk_expand`, `qsa_gather_paged_kv`
 //! (BF16/F16/F32 and fused F8E4M3 dequant+scale), and CUDA `moe_gate_up` shared-Q8_1 fusion.
 
-use hanzo_ml::dflash2_qsa::{try_qsa_gather_paged_kv, try_qsa_topk_expand};
+use hanzo_ml::dflash2_qsa::{
+    try_qsa_gather_paged_kv, try_qsa_sparse_prefill, try_qsa_topk_expand,
+};
 use hanzo_ml::{DType, Device, Result, Tensor};
 
 fn cpu_top_expand(
@@ -232,12 +234,192 @@ fn run_qsa_gather_parity(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+fn run_qsa_sparse_prefill_parity(dev: &Device) -> Result<()> {
+    let heads = 8usize;
+    let kv_heads = 2usize;
+    let fold = heads / kv_heads;
+    let head_dim = 256usize;
+    let sparse_n = 7usize;
+    let kv_len = 64usize;
+    let ratio = 4usize;
+    let blocks = 5usize;
+    let pos_start = 45usize;
+    let block_size = 16usize;
+    let num_blocks = kv_len / block_size;
+    let table: Vec<u32> = vec![3, 1, 2, 0];
+
+    let q_vals: Vec<f32> = (0..heads * sparse_n * head_dim)
+        .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.02)
+        .collect();
+    let k_vals: Vec<f32> = (0..kv_heads * kv_len * head_dim)
+        .map(|i| (((i * 29 + 17) % 89) as f32 - 44.0) * 0.02)
+        .collect();
+    let v_vals: Vec<f32> = (0..kv_heads * kv_len * head_dim)
+        .map(|i| (((i * 43 + 5) % 83) as f32 - 41.0) * 0.02)
+        .collect();
+
+    // Mix full-group rows and u32::MAX-padded rows + varying open tails.
+    let mut tg_vals = vec![u32::MAX; sparse_n * blocks];
+    for r in 0..sparse_n {
+        let pos = pos_start + r;
+        let vis_g = (pos + 1) / ratio;
+        let keep = if r == 0 { 3.min(vis_g) } else { blocks.min(vis_g) };
+        let mut uniq: Vec<u32> = (0..keep).map(|j| ((j * 2 + (r % 2)) % vis_g) as u32).collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        for j in 0..blocks {
+            tg_vals[r * blocks + j] = uniq.get(j).copied().unwrap_or(u32::MAX);
+        }
+    }
+
+    // Exact f64 CPU reference.
+    let scale = 1.0f64 / (head_dim as f64).sqrt();
+    let mut want = vec![0.0f32; heads * sparse_n * head_dim];
+    for h in 0..heads {
+        let kvh = h / fold;
+        for r in 0..sparse_n {
+            let pos = pos_start + r;
+            let tail_start = ((pos + 1) / ratio) * ratio;
+            let mut toks = Vec::new();
+            for j in 0..blocks {
+                let g = tg_vals[r * blocks + j];
+                if g == u32::MAX {
+                    break;
+                }
+                for o in 0..ratio {
+                    toks.push(g as usize * ratio + o);
+                }
+            }
+            for t in tail_start..=pos {
+                toks.push(t);
+            }
+            let q_off = (h * sparse_n + r) * head_dim;
+            let mut scs = Vec::with_capacity(toks.len());
+            let mut max_s = f64::NEG_INFINITY;
+            for &tok in &toks {
+                let k_off = (kvh * kv_len + tok) * head_dim;
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    dot += (q_vals[q_off + d] as f64) * (k_vals[k_off + d] as f64);
+                }
+                let s = dot * scale;
+                max_s = max_s.max(s);
+                scs.push(s);
+            }
+            let mut l = 0.0f64;
+            let mut acc = vec![0.0f64; head_dim];
+            for (&tok, &s) in toks.iter().zip(&scs) {
+                let p = (s - max_s).exp();
+                l += p;
+                let v_off = (kvh * kv_len + tok) * head_dim;
+                for d in 0..head_dim {
+                    acc[d] += p * (v_vals[v_off + d] as f64);
+                }
+            }
+            for d in 0..head_dim {
+                want[q_off + d] = (acc[d] / l) as f32;
+            }
+        }
+    }
+
+    let dtypes: &[DType] = if dev.is_vulkan() {
+        &[DType::F32]
+    } else {
+        &[DType::F32, DType::F16, DType::BF16]
+    };
+    let tg_t = Tensor::from_vec(tg_vals, (sparse_n, blocks), dev)?;
+    let bt_t = Tensor::from_vec(table.clone(), (table.len(),), dev)?;
+
+    // Build Paged Standard (Key [B,H,D/x,S,x], Value [B,H,D,S]) and Paged Hnd ([B,H,S,D]) arrays.
+    let x_vec = 8usize;
+    let chunks = head_dim / x_vec;
+    let mut k_std = vec![0.0f32; num_blocks * kv_heads * chunks * block_size * x_vec];
+    let mut v_std = vec![0.0f32; num_blocks * kv_heads * head_dim * block_size];
+    let mut k_hnd = vec![0.0f32; num_blocks * kv_heads * block_size * head_dim];
+    let mut v_hnd = vec![0.0f32; num_blocks * kv_heads * block_size * head_dim];
+    for h in 0..kv_heads {
+        for tok in 0..kv_len {
+            let blk = table[tok / block_size] as usize;
+            let off = tok % block_size;
+            let src_base = (h * kv_len + tok) * head_dim;
+            for d in 0..head_dim {
+                let kv = k_vals[src_base + d];
+                let vv = v_vals[src_base + d];
+                let k_idx = (((blk * kv_heads + h) * chunks + d / x_vec) * block_size + off) * x_vec
+                    + (d % x_vec);
+                let v_idx = ((blk * kv_heads + h) * head_dim + d) * block_size + off;
+                let hnd_idx = ((blk * kv_heads + h) * block_size + off) * head_dim + d;
+                k_std[k_idx] = kv;
+                v_std[v_idx] = vv;
+                k_hnd[hnd_idx] = kv;
+                v_hnd[hnd_idx] = vv;
+            }
+        }
+    }
+
+    for &dt in dtypes {
+        let tol = match dt {
+            DType::F32 => 1e-4f32,
+            DType::F16 => 2e-3f32,
+            DType::BF16 => 1e-2f32,
+            _ => 1e-3f32,
+        };
+        let q_t = Tensor::from_vec(q_vals.clone(), (heads, sparse_n, head_dim), dev)?.to_dtype(dt)?;
+
+        // 1. Eager (kv_layout = 0)
+        let k_e = Tensor::from_vec(k_vals.clone(), (1, kv_heads, kv_len, head_dim), dev)?.to_dtype(dt)?;
+        let v_e = Tensor::from_vec(v_vals.clone(), (1, kv_heads, kv_len, head_dim), dev)?.to_dtype(dt)?;
+        let got_e = try_qsa_sparse_prefill(
+            &q_t, &k_e, &v_e, &tg_t, None, kv_heads, kv_len, ratio, pos_start, 0, 1, 1,
+        )?
+        .expect("DSL qsa_sparse_prefill eager must dispatch")
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        let max_e = got_e.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_e < tol, "DSL qsa_sparse_prefill eager {dt:?} max_diff={max_e} >= {tol}");
+
+        // 2. Paged Standard (kv_layout = 1)
+        let k_p = Tensor::from_vec(k_std.clone(), (num_blocks, kv_heads, chunks, block_size, x_vec), dev)?
+            .to_dtype(dt)?;
+        let v_p = Tensor::from_vec(v_std.clone(), (num_blocks, kv_heads, head_dim, block_size), dev)?
+            .to_dtype(dt)?;
+        let got_p = try_qsa_sparse_prefill(
+            &q_t, &k_p, &v_p, &tg_t, Some(&bt_t), kv_heads, 0, ratio, pos_start, 1, block_size,
+            x_vec,
+        )?
+        .expect("DSL qsa_sparse_prefill paged std must dispatch")
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        let max_p = got_p.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_p < tol, "DSL qsa_sparse_prefill paged-std {dt:?} max_diff={max_p} >= {tol}");
+
+        // 3. Paged Hnd (kv_layout = 2)
+        let k_h = Tensor::from_vec(k_hnd.clone(), (num_blocks, kv_heads, block_size, head_dim), dev)?
+            .to_dtype(dt)?;
+        let v_h = Tensor::from_vec(v_hnd.clone(), (num_blocks, kv_heads, block_size, head_dim), dev)?
+            .to_dtype(dt)?;
+        let got_h = try_qsa_sparse_prefill(
+            &q_t, &k_h, &v_h, &tg_t, Some(&bt_t), kv_heads, 0, ratio, pos_start, 2, block_size, 1,
+        )?
+        .expect("DSL qsa_sparse_prefill paged hnd must dispatch")
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        let max_h = got_h.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_h < tol, "DSL qsa_sparse_prefill paged-hnd {dt:?} max_diff={max_h} >= {tol}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn qsa_topk_and_gather_cuda_parity() -> Result<()> {
     let dev = Device::new_cuda(0)?;
     run_qsa_topk_parity(&dev)?;
     run_qsa_gather_parity(&dev)?;
+    run_qsa_sparse_prefill_parity(&dev)?;
 
     // Also verify CUDA `moe_gate_up` shared-Q8_1 + zero-memset is bit-exact vs 2x indexed_moe_forward.
     use hanzo_ml::quantized::{moe_gate_up, GgmlDType, QMatMul, QTensor};
@@ -292,6 +474,7 @@ fn qsa_topk_and_gather_metal_parity() -> Result<()> {
     let dev = Device::new_metal(0)?;
     run_qsa_topk_parity(&dev)?;
     run_qsa_gather_parity(&dev)?;
+    run_qsa_sparse_prefill_parity(&dev)?;
     Ok(())
 }
 
@@ -301,5 +484,6 @@ fn qsa_topk_and_gather_vulkan_parity() -> Result<()> {
     let dev = Device::new_vulkan(0)?;
     run_qsa_topk_parity(&dev)?;
     run_qsa_gather_parity(&dev)?;
+    run_qsa_sparse_prefill_parity(&dev)?;
     Ok(())
 }
