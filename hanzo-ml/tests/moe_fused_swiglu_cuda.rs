@@ -213,12 +213,23 @@ fn check_parity_case(
     let (ref_act, ref_out) = reference_unfused_moe(&x, &ids, &weights, &gate, &up, &down)?;
 
     // Fused gate_up_silu
-    let fused_act = moe_gate_up_silu(&x, &ids, &gate, &up)?;
+    use hanzo_ml::quantized::{
+        moe_down_weighted_combine_with_dispatch, moe_gate_up_silu_with_dispatch, MoeDispatch,
+    };
+    let (fused_act, gate_dispatch) = moe_gate_up_silu_with_dispatch(&x, &ids, &gate, &up)?;
+    let expected = if batch <= 16 {
+        MoeDispatch::FusedCuda
+    } else {
+        MoeDispatch::Fallback
+    };
+    assert_eq!(gate_dispatch, expected);
     assert_eq!(fused_act.dims(), &[batch, topk, inter]);
     assert_eq!(fused_act.dtype(), act_dtype);
 
     // Fused down_weighted_combine on identical reference activation (isolates down parity)
-    let fused_down_iso = moe_down_weighted_combine(&ref_act, &ids, &weights, &down)?;
+    let (fused_down_iso, down_dispatch) =
+        moe_down_weighted_combine_with_dispatch(&ref_act, &ids, &weights, &down)?;
+    assert_eq!(down_dispatch, expected);
     assert_eq!(fused_down_iso.dims(), &[batch, hidden]);
     assert_eq!(fused_down_iso.dtype(), act_dtype);
 

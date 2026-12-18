@@ -2559,6 +2559,14 @@ pub fn moe_gate_up(
     ))
 }
 
+/// Path actually used for this projection. A fused result means CUDA dispatch
+/// succeeded. It does not imply a device synchronization or completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoeDispatch {
+    FusedCuda,
+    Fallback,
+}
+
 /// Fused MoE gate + up + SiLU projection: computes `silu(gate(x)) * up(x)` in a single pass.
 ///
 /// On CUDA for `Q4_K`, `Q6_K`, and `Q8_0` at `1 <= batch <= 16` (decode `M = 1` and speculative
@@ -2570,6 +2578,16 @@ pub fn moe_gate_up(
 /// All other backends, dtypes, and large-batch prefill (`batch > 16`) cleanly fall back to
 /// `moe_gate_up(x, ids, gate, up)` followed by `silu * up`.
 pub fn moe_gate_up_silu(x: &Tensor, ids: &Tensor, gate: &QMatMul, up: &QMatMul) -> Result<Tensor> {
+    Ok(moe_gate_up_silu_with_dispatch(x, ids, gate, up)?.0)
+}
+
+/// As [`moe_gate_up_silu`], returning the dispatch selected inside the operation.
+pub fn moe_gate_up_silu_with_dispatch(
+    x: &Tensor,
+    ids: &Tensor,
+    gate: &QMatMul,
+    up: &QMatMul,
+) -> Result<(Tensor, MoeDispatch)> {
     #[cfg(feature = "cuda")]
     {
         if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
@@ -2604,11 +2622,14 @@ pub fn moe_gate_up_silu(x: &Tensor, ids: &Tensor, gate: &QMatMul, up: &QMatMul) 
                                     ic,
                                     i_l,
                                 )?;
-                                return Ok(crate::tensor::from_storage(
-                                    Storage::Cuda(out_s),
-                                    out_shape,
-                                    crate::op::BackpropOp::none(),
-                                    false,
+                                return Ok((
+                                    crate::tensor::from_storage(
+                                        Storage::Cuda(out_s),
+                                        out_shape,
+                                        crate::op::BackpropOp::none(),
+                                        false,
+                                    ),
+                                    MoeDispatch::FusedCuda,
                                 ));
                             }
                         }
@@ -2618,7 +2639,7 @@ pub fn moe_gate_up_silu(x: &Tensor, ids: &Tensor, gate: &QMatMul, up: &QMatMul) 
         }
     }
     let (g, u) = moe_gate_up(x, ids, gate, up)?;
-    g.silu()?.mul(&u)
+    Ok((g.silu()?.mul(&u)?, MoeDispatch::Fallback))
 }
 
 /// Fused MoE down projection + routing-weighted top-k combine: computes
@@ -2637,6 +2658,16 @@ pub fn moe_down_weighted_combine(
     weights: &Tensor,
     down: &QMatMul,
 ) -> Result<Tensor> {
+    Ok(moe_down_weighted_combine_with_dispatch(x, ids, weights, down)?.0)
+}
+
+/// As [`moe_down_weighted_combine`], returning the dispatch selected inside the operation.
+pub fn moe_down_weighted_combine_with_dispatch(
+    x: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    down: &QMatMul,
+) -> Result<(Tensor, MoeDispatch)> {
     #[cfg(feature = "cuda")]
     {
         if let QMatMul::QTensor(dq) = down {
@@ -2677,11 +2708,14 @@ pub fn moe_down_weighted_combine(
                                     wc,
                                     w_l,
                                 )?;
-                                return Ok(crate::tensor::from_storage(
-                                    Storage::Cuda(out_s),
-                                    out_shape,
-                                    crate::op::BackpropOp::none(),
-                                    false,
+                                return Ok((
+                                    crate::tensor::from_storage(
+                                        Storage::Cuda(out_s),
+                                        out_shape,
+                                        crate::op::BackpropOp::none(),
+                                        false,
+                                    ),
+                                    MoeDispatch::FusedCuda,
                                 ));
                             }
                         }
@@ -2701,9 +2735,9 @@ pub fn moe_down_weighted_combine(
     let w = weights.reshape((batch, topk, 1))?.to_dtype(DType::F32)?;
     let combined = down_out.to_dtype(DType::F32)?.broadcast_mul(&w)?.sum(1)?;
     if out_dtype == DType::F32 {
-        Ok(combined)
+        Ok((combined, MoeDispatch::Fallback))
     } else {
-        combined.to_dtype(out_dtype)
+        Ok((combined.to_dtype(out_dtype)?, MoeDispatch::Fallback))
     }
 }
 
