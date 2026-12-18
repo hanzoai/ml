@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
@@ -9,63 +8,14 @@ use rocm_rs::hip::{bindings, DeviceMemory, Stream};
 use rocm_rs::miopen::Handle;
 use rocm_rs::rocrand::PseudoRng;
 
-/// Caching device-memory pool: byte-size -> free device pointers (as usize),
-/// plus a hipGraph-capture reservation depth.
-///
-/// Reusing freed buffers avoids per-op `hipMalloc`, which is a *synchronizing*
-/// call on HIP — it blocks the CPU until all pending GPU work completes. Without
-/// pooling, every tensor op (each allocates its output) silently serializes the
-/// stream, so the GPU sits ~95% idle waiting on the CPU: the WSL-bridge ~1 tok/s
-/// killer. This mirrors hanzo-ml-cuda's caching allocator. Buffers are returned to
-/// the pool on Drop instead of being freed.
-///
-/// # hipGraph capture reservation (`capture_depth`)
-///
-/// A captured decode forward bakes the *device pointer* of every output buffer
-/// into the graph's kernel nodes. After capture those buffers are normally
-/// dropped back into the freelist and handed out to later eager allocations —
-/// but the graph still writes to / reads from those exact pointers on every
-/// replay. That aliases the graph's captured storage with unrelated live
-/// tensors, so each replay clobbers (and recomputes against) corrupted scratch
-/// and the logits never advance: the fluent-but-stale single-token loop.
-///
-/// CUDA dodges this because its caching allocator is graph-capture aware and
-/// keeps captured buffers reserved. The ROCm plain-`hipMalloc` pool was not.
-/// While `capture_depth > 0`, every buffer allocated from the pool is *leaked*
-/// out of the pool on Drop (its pointer is recorded in `reserved`, neither freed
-/// nor recycled) so no later allocation can ever reuse a pointer the in-flight
-/// graph captured. The reservation is permanent for the process — acceptable
-/// because the decode graph cache is bounded and each bucket's working set is
-/// captured exactly once.
-pub struct PoolInner {
-    /// capacity in bytes -> free device pointers (as usize).
-    free: HashMap<usize, Vec<usize>>,
-    /// Bytes held idle in `free`, kept under [`POOL_CAP_BYTES`].
-    pooled_bytes: usize,
-    /// Number of nested in-flight hipGraph captures. While > 0, buffers
-    /// allocated from this pool are reserved (leaked) on Drop instead of
-    /// recycled, so a captured graph's pointers are never reused.
-    capture_depth: usize,
-    /// Device pointers reserved by captures (kept out of the freelist forever).
-    reserved: Vec<usize>,
-}
-
-impl Default for PoolInner {
-    fn default() -> Self {
-        Self {
-            free: HashMap::new(),
-            pooled_bytes: 0,
-            capture_depth: 0,
-            reserved: Vec::new(),
-        }
-    }
-}
+use crate::rocm_pool::{class_bytes, release_with, trim_with};
+pub use crate::rocm_pool::{PoolInner, POOL_IDLE_BYTES};
 
 pub type DevicePool = Arc<Mutex<PoolInner>>;
 
 /// True while a hipGraph capture is in flight on this pool's device.
 pub fn capturing(pool: &DevicePool) -> bool {
-    pool.lock().map(|p| p.capture_depth > 0).unwrap_or(false)
+    pool.lock().map(|p| p.is_capturing()).unwrap_or(false)
 }
 
 /// Pinned host ring that uploads pass through. A pageable `hipMemcpy` holds the host until the
@@ -164,39 +114,9 @@ impl Staging {
 
 /// Return the pool's idle buffers to the driver, keeping at most `keep` bytes.
 pub fn trim_pool(pool: &DevicePool, keep: usize) {
-    let freed = pool
-        .lock()
-        .map(|mut inner| inner.trim(keep))
-        .unwrap_or_default();
-    for ptr in freed {
-        unsafe {
-            let _ = bindings::hipFree(ptr as *mut std::ffi::c_void);
-        }
-    }
-}
-
-const MAX_POOLED_PER_SIZE: usize = 64;
-
-/// Bytes the pool may hold while work is in flight. `hipFree` synchronizes the device and unpins
-/// host pages, so nothing is freed on the hot path below this: a forward's temporaries are reused
-/// layer after layer, and only past it does a dropped buffer go straight back to the driver.
-const POOL_CAP_BYTES: usize = 16 << 30;
-
-/// Bytes the pool keeps once a caller says the work is done ([`PoolInner::trim`]): enough for
-/// decode's small, exactly repeating buffers; a prefill's large temporaries go back to the box.
-pub const POOL_IDLE_BYTES: usize = 1 << 30;
-
-/// The bytes allocated for a request of `size` bytes: exact up to 1 MiB, where decode's buffers
-/// repeat exactly, then rounded up to an eighth of the power of two below. Buffers whose size
-/// drifts from one call to the next (a chunked prefill's growing context, prompts of different
-/// lengths) then share a class and are reused instead of each leaving a buffer behind.
-fn class_bytes(size: usize) -> usize {
-    const EXACT: usize = 1 << 20;
-    if size <= EXACT {
-        return size;
-    }
-    let step = (1usize << (usize::BITS - 1 - size.leading_zeros())) / 8;
-    size.div_ceil(step) * step
+    trim_with(pool, keep, |ptr| unsafe {
+        let _ = bindings::hipFree(ptr as *mut std::ffi::c_void);
+    });
 }
 
 /// A device buffer, optionally backed by a caching pool (see [`DevicePool`]).
@@ -238,24 +158,22 @@ impl<T> SendSyncDeviceMemory<T> {
         // Whether a hipGraph capture is in flight. Read under the same lock we use
         // to pop a free buffer so the decision is consistent with the pool state.
         let mut capture_reserved = false;
-        let capacity = if pool.is_some() {
-            class_bytes(size)
-        } else {
-            size
-        };
+        let mut capacity = size;
         if let Some(p) = &pool {
             if let Ok(mut inner) = p.lock() {
-                capture_reserved = inner.capture_depth > 0;
-                if let Some(raw) = inner.free.get_mut(&capacity).and_then(Vec::pop) {
-                    inner.pooled_bytes -= capacity;
-                    return Ok(Self {
-                        ptr: raw as *mut std::ffi::c_void,
-                        size,
-                        capacity,
-                        pool: pool.clone(),
-                        capture_reserved,
-                        phantom: PhantomData,
-                    });
+                capture_reserved = inner.is_capturing();
+                if size <= inner.max_cached_bytes() {
+                    capacity = class_bytes(size);
+                    if let Some(raw) = inner.acquire(capacity) {
+                        return Ok(Self {
+                            ptr: raw as *mut std::ffi::c_void,
+                            size,
+                            capacity,
+                            pool: pool.clone(),
+                            capture_reserved,
+                            phantom: PhantomData,
+                        });
+                    }
                 }
             }
         }
@@ -419,62 +337,20 @@ impl<T> Drop for SendSyncDeviceMemory<T> {
         if self.ptr.is_null() {
             return;
         }
+        let free_ptr = |ptr: usize| unsafe {
+            let _ = bindings::hipFree(ptr as *mut std::ffi::c_void);
+        };
         if let Some(p) = &self.pool {
-            if let Ok(mut inner) = p.lock() {
-                if self.capture_reserved {
-                    // This pointer was baked into an in-flight hipGraph capture.
-                    // Reserve it permanently (never freed, never recycled) so no
-                    // later allocation can alias the graph's captured storage and
-                    // corrupt a replay. See [`PoolInner`].
-                    inner.reserved.push(self.ptr as usize);
-                    return;
-                }
-                if inner.pooled_bytes + self.capacity <= POOL_CAP_BYTES {
-                    let v = inner.free.entry(self.capacity).or_default();
-                    if v.len() < MAX_POOLED_PER_SIZE {
-                        v.push(self.ptr as usize);
-                        inner.pooled_bytes += self.capacity;
-                        return;
-                    }
-                }
-            }
+            release_with(
+                p,
+                self.capacity,
+                self.ptr as usize,
+                self.capture_reserved,
+                free_ptr,
+            );
+        } else {
+            free_ptr(self.ptr as usize);
         }
-        unsafe {
-            let _ = bindings::hipFree(self.ptr);
-        }
-    }
-}
-
-impl PoolInner {
-    /// Take buffers out of the pool, largest class first, until it holds at most `keep` bytes.
-    /// The caller frees what comes back, outside the lock: `hipFree` synchronizes.
-    fn trim(&mut self, keep: usize) -> Vec<usize> {
-        let mut classes: Vec<usize> = self.free.keys().copied().collect();
-        classes.sort_unstable_by(|a, b| b.cmp(a));
-        let mut out = Vec::new();
-        for class in classes {
-            while self.pooled_bytes > keep {
-                let Some(ptr) = self.free.get_mut(&class).and_then(Vec::pop) else {
-                    break;
-                };
-                self.pooled_bytes -= class;
-                out.push(ptr);
-            }
-        }
-        self.free.retain(|_, v| !v.is_empty());
-        out
-    }
-
-    /// Enter a hipGraph capture scope: every buffer allocated from this pool
-    /// while the scope is open is reserved (leaked) on Drop instead of being
-    /// recycled, so the captured graph's device pointers are never reused.
-    pub fn begin_capture(&mut self) {
-        self.capture_depth += 1;
-    }
-
-    /// Leave a hipGraph capture scope.
-    pub fn end_capture(&mut self) {
-        self.capture_depth = self.capture_depth.saturating_sub(1);
     }
 }
 
@@ -555,24 +431,5 @@ impl Deref for SendSyncMIOpenHandle {
     type Target = Handle;
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::class_bytes;
-
-    #[test]
-    fn a_class_is_exact_when_small_and_within_an_eighth_when_large() {
-        assert_eq!(class_bytes(4096), 4096);
-        assert_eq!(class_bytes(1 << 20), 1 << 20);
-        for size in [(1 << 20) + 1, 3_000_000, 123_456_789, (1 << 30) + 5] {
-            let class = class_bytes(size);
-            assert!(
-                class >= size && class - size <= size / 8,
-                "{size} -> {class}"
-            );
-            assert_eq!(class_bytes(class), class, "a class is its own class");
-        }
     }
 }
