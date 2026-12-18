@@ -88,6 +88,7 @@ pub mod quantized;
 pub mod resident;
 #[cfg(feature = "rocm")]
 pub mod rocm_backend;
+pub(crate) mod rocm_pool;
 pub mod safetensors;
 pub mod scalar;
 pub mod shape;
