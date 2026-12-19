@@ -194,7 +194,8 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "softmax_rows" => include_bytes!("vulkan/spv/softmax_rows_blk.spv"),
         "rms_norm" => include_bytes!("vulkan/spv/rms_norm_blk.spv"),
         "rope" => spv!("rope"),
-        "rope_i" => spv!("rope_i"),
+        // Generated without a device from hanzo-kernel::rope. No subgroup assumptions.
+        "rope_i" => include_bytes!("vulkan/spv/rope_i.spv"),
         "rope_norm" => spv!("rope_norm"),
         "add_rmsnorm" => include_bytes!("vulkan/spv/add_rmsnorm_blk.spv"),
         "sin" => spv!("sin"),

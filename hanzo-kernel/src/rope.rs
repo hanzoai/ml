@@ -59,6 +59,33 @@ pub fn rope_interleaved<F: Float>(
     }
 }
 
+/// One lane per adjacent pair in a contiguous [batch, head, time, dim] view.
+/// The eight u32 parameters are in elements, except for the first three
+/// counts in pairs. A table's batch stride is zero when shared by all batches.
+/// There is no subgroup operation, host expansion of either table or implicit
+/// call to the normalized NeoX path.
+#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+pub fn rope_interleaved_strided(
+    x: &Array<f32>,
+    cos: &Array<f32>,
+    sin: &Array<f32>,
+    out: &mut Array<f32>,
+    params: &Array<u32>,
+) {
+    let pair = (ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    if pair < params[0] as usize {
+        let pos = pair % (params[1] as usize);
+        let batch = pair / (params[2] as usize);
+        let src = params[3] as usize + 2 * pair;
+        let c = cos[params[4] as usize + batch * params[6] as usize + pos];
+        let s = sin[params[5] as usize + batch * params[7] as usize + pos];
+        let a = x[src];
+        let b = x[src + 1];
+        out[2 * pair] = a * c - b * s;
+        out[2 * pair + 1] = a * s + b * c;
+    }
+}
+
 /// Host launch. `interleaved` picks the GPT-J style; otherwise GPT-NeoX half-split.
 pub fn rope_run<R: Runtime>(
     client: &ComputeClient<R>,

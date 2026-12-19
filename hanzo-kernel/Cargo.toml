@@ -18,6 +18,9 @@ categories = ["hardware-support", "science"]
 # CubeCL is the lowering engine (the value); hanzo-kernel is the namespace (the place).
 # Kernel source only ever names `hanzo_kernel::*` -- `cubecl` appears nowhere but this manifest.
 cubecl = { version = "0.10", default-features = false }
+cubecl-spirv = { version = "0.10", optional = true }
+rspirv = { package = "tracel-rspirv", version = "0.12.1", optional = true }
+naga = { version = "29", default-features = false, features = ["spv-in"], optional = true }
 hanzo-kernel-macros = { path = "../hanzo-kernel-macros", version = "0.1.3" }
 half = "2"
 # The ROCm backend deps our own published fork of cubecl-hip rather than the cubecl facade's `hip`
@@ -33,12 +36,19 @@ default = ["cpu"]
 cpu = ["cubecl/cpu"]
 vulkan = ["cubecl/wgpu", "cubecl/vulkan"]
 spirv-dump = ["cubecl/spirv-dump"]
+# Compile portable, subgroup-independent DSL kernels for native Vulkan without a device.
+spirv-offline = ["dep:cubecl-spirv", "dep:rspirv", "dep:naga"]
 metal = ["cubecl/wgpu", "cubecl/metal"]
 cuda = ["cubecl/cuda"]
 # `cubecl/std` is required: cubecl-hip's server uses cubecl-runtime's `MultiStream`, which lives
 # behind the `multi_threading` cfg = `all(feature="std", not(wasm))`. Without it the ROCm backend
 # fails to compile (MultiStream unresolved). The HIP runtime itself comes from `hanzo-cubecl-hip`.
 rocm = ["dep:hanzo-cubecl-hip", "cubecl/std"]
+
+[[bin]]
+name = "spirv-offline"
+path = "src/spirv_offline.rs"
+required-features = ["spirv-offline"]
 
 [[bin]]
 name = "kernel-gen"

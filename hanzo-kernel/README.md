@@ -1,5 +1,17 @@
 # hanzo-kernel
 
+### Interleaved rotary embeddings on Vulkan
+
+The Vulkan fast path consumes the SPIR-V from `rope_interleaved_strided` in `src/rope.rs`. It reads the original contiguous position tables, including independent batch strides, and uses four storage buffers and eight u32 push constants. The 64-thread group needs no subgroup operations. Regenerate and verify from `hanzo-kernel` on a CPU-only host with
+
+```sh
+cargo run --no-default-features --features spirv-offline --bin spirv-offline -- --write
+cargo test --no-default-features --features spirv-offline --bin spirv-offline
+cargo run --no-default-features --features spirv-offline --bin spirv-offline -- --check
+```
+
+This checks the generated SPIR-V and its layout. A hardware result also needs the opt-in `hanzo-nn` test `rope_interleaved` on the intended adapter. The numeric comparisons with the CPU reference run independently of the generator.
+
 **Write a GPU kernel once in Rust. Run it on CUDA, ROCm, Vulkan, Metal, WebGPU, and CPU — at or above hand-tuned speed.**
 
 [![crates.io](https://img.shields.io/crates/v/hanzo-kernel.svg)](https://crates.io/crates/hanzo-kernel)
