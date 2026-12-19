@@ -37,7 +37,12 @@ unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
 /// Two SDOT ops into one accumulator
 #[inline]
 #[target_feature(enable = "dotprod")]
-unsafe fn vdotq_s32_pair(a0: int8x16_t, b0: int8x16_t, a1: int8x16_t, b1: int8x16_t) -> int32x4_t {
+pub(super) unsafe fn vdotq_s32_pair(
+    a0: int8x16_t,
+    b0: int8x16_t,
+    a1: int8x16_t,
+    b1: int8x16_t,
+) -> int32x4_t {
     let mut acc: int32x4_t = vdupq_n_s32(0);
     core::arch::asm!(
         "sdot {acc:v}.4s, {a0:v}.16b, {b0:v}.16b",

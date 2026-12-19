@@ -1186,7 +1186,6 @@ impl BitcosMatrix {
         let mut sum1 = 0.0f32;
         let mut sum2 = 0.0f32;
         let mut sum3 = 0.0f32;
-        let zero_acc = vdupq_n_s32(0);
 
         for g_idx in 0..groups_per_row {
             let mut g0 = 0.0f32;
@@ -1217,7 +1216,7 @@ impl BitcosMatrix {
                         let m_hi = (mask >> 32) as u32;
                         let pop_lo = if m_lo != 0 {
                             let (q0, q1, p_lo) = unpack_m32_to_neon(m_lo, sbits64);
-                            let acc = vdotq_s32(vdotq_s32(zero_acc, q0, y0_lo), q1, y1_lo);
+                            let acc = super::neon::vdotq_s32_pair(q0, y0_lo, q1, y1_lo);
                             *g_acc += dy_lo * (vaddvq_s32(acc) as f32);
                             p_lo
                         } else {
@@ -1225,7 +1224,7 @@ impl BitcosMatrix {
                         };
                         let pop_hi = if m_hi != 0 {
                             let (q0, q1, p_hi) = unpack_m32_to_neon(m_hi, sbits64 >> pop_lo);
-                            let acc = vdotq_s32(vdotq_s32(zero_acc, q0, y0_hi), q1, y1_hi);
+                            let acc = super::neon::vdotq_s32_pair(q0, y0_hi, q1, y1_hi);
                             *g_acc += dy_hi * (vaddvq_s32(acc) as f32);
                             p_hi
                         } else {
@@ -1513,7 +1512,6 @@ unsafe fn row_dot_q8_0_neon_dotprod(
     use std::arch::aarch64::*;
     let words_per_group = group_size.words_per_group();
     let mut sumf = 0.0f32;
-    let zero_acc = vdupq_n_s32(0);
 
     for (g_idx, &scale_f16) in row_scales.iter().enumerate() {
         let d0 = scale_f16.to_f32();
@@ -1533,7 +1531,7 @@ unsafe fn row_dot_q8_0_neon_dotprod(
                 let (q0, q1, p_lo) = unpack_m32_to_neon(m_lo, sbits64);
                 let y0 = vld1q_s8(yb.qs.as_ptr());
                 let y1 = vld1q_s8(yb.qs.as_ptr().add(16));
-                let acc = vdotq_s32(vdotq_s32(zero_acc, q0, y0), q1, y1);
+                let acc = super::neon::vdotq_s32_pair(q0, y0, q1, y1);
                 sumi += yb.d.to_f32() * (vaddvq_s32(acc) as f32);
                 p_lo
             } else {
@@ -1544,7 +1542,7 @@ unsafe fn row_dot_q8_0_neon_dotprod(
                 let (q0, q1, p_hi) = unpack_m32_to_neon(m_hi, sbits64 >> pop_lo);
                 let y0 = vld1q_s8(yb.qs.as_ptr());
                 let y1 = vld1q_s8(yb.qs.as_ptr().add(16));
-                let acc = vdotq_s32(vdotq_s32(zero_acc, q0, y0), q1, y1);
+                let acc = super::neon::vdotq_s32_pair(q0, y0, q1, y1);
                 sumi += yb.d.to_f32() * (vaddvq_s32(acc) as f32);
                 p_hi
             } else {
@@ -1840,7 +1838,8 @@ mod tests {
 
     #[test]
     fn matvec_q8_0_and_f32_parity_vs_pq2_and_ptq1() {
-        let rows = 128;
+        // Exercise both four-row batches and the single-row tail on dotprod hosts.
+        let rows = 129;
         let cols = 1024;
         let mut st = 0x1234_5678_9ABC_DEF0u64;
         let x: Vec<f32> = (0..cols)
