@@ -139,7 +139,7 @@ void gemm_ternary_blackwell_fp4_tiled(
     float* __restrict__ C,
     int M, int N, int K
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (__CUDA_ARCH__ < 1300)
     __shared__ __align__(16) uint8_t smem_A[64][64];
     __shared__ __align__(8)  uint8_t smem_Sa[64][8];
     __shared__ __align__(16) uint8_t smem_W[64][32];
@@ -341,6 +341,29 @@ extern "C" int hanzo_blackwell_fp4_ternary_compiled() {
 #if defined(HANZO_HAS_BLACKWELL_FP4_MMA)
     return 1;
 #else
+    return 0;
+#endif
+}
+
+extern "C" int hanzo_blackwell_fp4_ternary_compiled_for_cc(int cc) {
+#if defined(HANZO_HAS_BLACKWELL_FP4_MMA)
+    if (cc == 1200) {
+#if defined(HANZO_HAS_BLACKWELL_FP4_SM120A) || !defined(HANZO_HAS_BLACKWELL_FP4_SM121A)
+        return 1;
+#else
+        return 0;
+#endif
+    }
+    if (cc == 1210) {
+#if defined(HANZO_HAS_BLACKWELL_FP4_SM121A) || !defined(HANZO_HAS_BLACKWELL_FP4_SM120A)
+        return 1;
+#else
+        return 0;
+#endif
+    }
+    return 0;
+#else
+    (void)cc;
     return 0;
 #endif
 }

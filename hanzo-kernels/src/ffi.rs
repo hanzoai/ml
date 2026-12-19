@@ -1273,6 +1273,7 @@ extern "C" {
     // Native Blackwell SM120a/SM121a packed ternary (PQ2_0 / PTQ1_0) -> register-local FP4
     // block-scaled Tensor Core MMA (`OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`).
     pub fn hanzo_blackwell_fp4_ternary_compiled() -> i32;
+    pub fn hanzo_blackwell_fp4_ternary_compiled_for_cc(cc: i32) -> i32;
     pub fn hanzo_blackwell_fp4_ternary_scratch_bytes(m: i64, k: i64) -> usize;
     pub fn launch_blackwell_fp4_pq2_0(
         w_pq2: *const c_void,
