@@ -1529,7 +1529,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     type TestRuntime = cubecl::cuda::CudaRuntime;
     #[cfg(all(not(feature = "cuda"), feature = "cpu"))]
-    type TestRuntime = cubecl::cpu::TestRuntime;
+    type TestRuntime = cubecl::cpu::CpuRuntime;
 
     fn test_client() -> ComputeClient<TestRuntime> {
         #[cfg(feature = "cuda")]
@@ -1538,7 +1538,7 @@ mod tests {
         }
         #[cfg(all(not(feature = "cuda"), feature = "cpu"))]
         {
-            cubecl::cpu::TestRuntime::client(&cubecl::cpu::CpuDevice)
+            TestRuntime::client(&cubecl::cpu::CpuDevice::default())
         }
     }
 

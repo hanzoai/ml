@@ -19,7 +19,13 @@ fn rotates_adjacent_pairs() -> Result<()> {
     Ok(())
 }
 
-fn check_views(device: &Device, t: usize, batched_cos: bool, batched_sin: bool) -> Result<()> {
+fn check_views(
+    device: &Device,
+    t: usize,
+    batched_cos: bool,
+    batched_sin: bool,
+    extra_rows: (usize, usize),
+) -> Result<()> {
     let (b, h, d) = (2, 3, 10);
     let values: Vec<f32> = (0..(b + 1) * h * t * d)
         .map(|i| ((i * 3 % 23) as f32 - 11.) / 8.)
@@ -47,8 +53,8 @@ fn check_views(device: &Device, t: usize, batched_cos: bool, batched_sin: bool) 
         let x = Tensor::from_vec(values.clone(), (b + 1, h, t, d), dev)?.narrow(0, 1, b)?;
         Ok((
             x,
-            table(dev, batched_cos, t + 1, 2, true)?,
-            table(dev, batched_sin, t + 2, 3, false)?,
+            table(dev, batched_cos, t + extra_rows.0, 2, true)?,
+            table(dev, batched_sin, t + extra_rows.1, 3, false)?,
         ))
     };
 
@@ -90,13 +96,10 @@ fn check_views(device: &Device, t: usize, batched_cos: bool, batched_sin: bool) 
     let actual = rope_i(&x, &c, &s)?;
     assert_eq!(actual.dims(), &[b, h, t, d]);
     assert!(actual.device().same_device(device));
-    for (i, (a, e)) in actual
-        .flatten_all()?
-        .to_vec1::<f32>()?
-        .iter()
-        .zip(expected)
-        .enumerate()
-    {
+    let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+    assert_eq!(expected.len(), b * h * t * d);
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
         assert!((a - e).abs() < 1e-5, "element {i}: got {a}, expected {e}");
     }
     Ok(())
@@ -105,7 +108,9 @@ fn check_views(device: &Device, t: usize, batched_cos: bool, batched_sin: bool) 
 fn check_all(device: &Device) -> Result<()> {
     for t in [1, 5] {
         for (c, s) in [(false, false), (true, true), (true, false), (false, true)] {
-            check_views(device, t, c, s)?;
+            for extra in [(0, 0), (1, 0), (0, 1), (1, 2)] {
+                check_views(device, t, c, s, extra)?;
+            }
         }
     }
     let xs = Tensor::zeros((2, 3, 5, 8), DType::F32, device)?;

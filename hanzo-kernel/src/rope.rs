@@ -199,6 +199,80 @@ mod tests {
 
     #[cfg(feature = "cpu")]
     #[test]
+    fn strided_rope_cpu_matches_independent_oracle() {
+        use cubecl::cpu::{CpuDevice, CpuRuntime};
+        let client = CpuRuntime::client(&CpuDevice::default());
+        let (b, h, t, d) = (2usize, 3usize, 7usize, 10usize);
+        let n = b * h * t * d;
+        let (xo, co, so) = (11usize, 7usize, 9usize);
+        let x = xdata(n + xo, 1);
+        for (cs, ss) in [(0, 0), (35, 35), (45, 0), (0, 50), (45, 50)] {
+            let cos = xdata(co + cs + t * d / 2, 1);
+            let sin = xdata(so + ss + t * d / 2, 1);
+            // Construct the reference batch by batch, with no flat-index
+            // arithmetic shared with the device implementation.
+            let rows = |src: &[f32], offset: usize, stride: usize| {
+                let mut out = Vec::new();
+                for batch in 0..b {
+                    let start = offset + batch * stride;
+                    for _ in 0..h {
+                        out.extend_from_slice(&src[start..start + t * d / 2]);
+                    }
+                }
+                out
+            };
+            let expected = rope_ref(
+                &x[xo..],
+                &rows(&cos, co, cs),
+                &rows(&sin, so, ss),
+                b * h * t,
+                d,
+                true,
+            );
+            let params =
+                [n / 2, t * d / 2, h * t * d / 2, xo, co, so, cs, ss].map(|word| word as u32);
+            let mut output = vec![f32::NAN; n];
+            output.extend_from_slice(&[123.0; 12]);
+            let dst = client.create_from_slice(f32::as_bytes(&output));
+            // SAFETY: all five arrays own the extents described above. Use
+            // a second grid row and unused lanes to exercise both index
+            // linearization and tail masking even with a small fixture.
+            unsafe {
+                rope_interleaved_strided::launch_unchecked::<CpuRuntime>(
+                    &client,
+                    Grid::Static(2, 2, 1),
+                    Block::new_1d(64),
+                    ArrayArg::from_raw_parts(client.create_from_slice(f32::as_bytes(&x)), x.len()),
+                    ArrayArg::from_raw_parts(
+                        client.create_from_slice(f32::as_bytes(&cos)),
+                        cos.len(),
+                    ),
+                    ArrayArg::from_raw_parts(
+                        client.create_from_slice(f32::as_bytes(&sin)),
+                        sin.len(),
+                    ),
+                    ArrayArg::from_raw_parts(dst.clone(), output.len()),
+                    ArrayArg::from_raw_parts(
+                        client.create_from_slice(u32::as_bytes(&params)),
+                        params.len(),
+                    ),
+                );
+            }
+            let bytes = client.read_one_unchecked(dst);
+            let got = f32::from_bytes(&bytes);
+            assert_eq!(got.len(), n + 12);
+            for (index, (y, r)) in got[..n].iter().zip(expected).enumerate() {
+                assert!(
+                    (y - r).abs() <= 1e-6,
+                    "strides {cs:?}/{ss:?}, {index}: {y} vs {r}"
+                );
+            }
+            assert_eq!(&got[n..], &[123.0; 12]);
+        }
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
     fn rope_cpu_bit_exact() {
         use cubecl::cpu::{CpuDevice, CpuRuntime};
         let c = CpuRuntime::client(&CpuDevice::default());

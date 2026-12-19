@@ -1,8 +1,9 @@
 //! CUDA DSL kernel artifact registry, single-compile NVRTC loader, and dispatch seam.
 //!
 //! Mirrors `metal_backend::kernel_msl` + `dispatch_dsl`: every `.cu` file under `src/cuda/dsl/` is
-//! generated from `hanzo-kernel` via `kernel-gen --target cuda --out hanzo-ml/src/cuda/dsl` and
-//! drift-checked with `--check`. Compiled once per `(device, artifact)` via NVRTC and cached.
+//! generated from `hanzo-kernel` via `spirv-offline` for interleaved RoPE and
+//! `kernel-gen --target cuda` for other artifacts. Both commands support `--check`.
+//! Compiled once per `(device, artifact)` via NVRTC and cached.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -40,7 +41,60 @@ macro_rules! cuda_dsl_artifacts {
     };
 }
 
+impl CudaStorage {
+    /// One F32 dispatch for independently strided interleaved rotary tables.
+    pub fn rope_i(
+        &self,
+        layout: &crate::Layout,
+        cos: &Self,
+        cos_l: &crate::Layout,
+        sin: &Self,
+        sin_l: &crate::Layout,
+    ) -> Result<Self> {
+        let (CudaStorageSlice::F32(x), CudaStorageSlice::F32(c), CudaStorageSlice::F32(s)) =
+            (&self.slice, &cos.slice, &sin.slice)
+        else {
+            crate::bail!("CUDA rope_i requires F32 buffers")
+        };
+        let dev = &self.device;
+        if [cos, sin].iter().any(|t| t.device.id() != dev.id()) {
+            crate::bail!("CUDA rope_i requires one device")
+        }
+        let mut plan = crate::rope_plan::RopePlan::new(
+            layout, cos_l, sin_l, [x.len(), c.len(), s.len()],
+        )?;
+        let mut out = dev.alloc_dsl_float(plan.count, DType::F32)?;
+        if plan.count == 0 {
+            return Ok(out);
+        }
+        // Pass view offsets in device pointers. Successive tokens reuse
+        // the same cached metadata, even as position table offsets advance.
+        plan.params[3..6].fill(0);
+        let dims = dev.dsl_const_u32_slice(&plan.params)?;
+        let stream = dev.cuda_stream();
+        {
+            let (xp, _gx) = cuda_storage_ptr(self, layout.start_offset(), DType::F32, &stream)?;
+            let (cp, _gc) = cuda_storage_ptr(cos, cos_l.start_offset(), DType::F32, &stream)?;
+            let (sp, _gs) = cuda_storage_ptr(sin, sin_l.start_offset(), DType::F32, &stream)?;
+            let (op, _go) = cuda_storage_ptr_mut(&mut out, 0, DType::F32, &stream)?;
+            let (dp, _gd) = dims.device_ptr(&stream);
+            // SAFETY: RopePlan validated all offsets and extents against the
+            // backing allocations. All stream guards live through the launch.
+            unsafe {
+                dev.dispatch_dsl_raw::<10>(
+                    "rope_interleaved_strided",
+                    &[xp, cp, sp, op, dp],
+                    plan.grid,
+                    (64, 1, 1),
+                )?;
+            }
+        }
+        Ok(out)
+    }
+}
+
 cuda_dsl_artifacts! {
+    "rope_interleaved_strided" => "rope_interleaved_strided",
     "matvec_pq2_0_gguf_nsg2_nr2_f32" => "matvec_pq2_0_gguf_f_f32",
     "matvec_pq2_0_gguf_nsg2_nr4_f32" => "matvec_pq2_0_gguf_f_f32",
     "matvec_pq2_0_gguf_nsg2_nr8_f32" => "matvec_pq2_0_gguf_f_f32",

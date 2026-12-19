@@ -60,10 +60,13 @@ impl RopePlan {
         // A Vulkan device need only support 65535 groups per axis. The DSL
         // maps both X and Y into a linear pair index with a final bounds check.
         let groups = pairs.div_ceil(64);
-        let gx = groups.min(65535);
+        // Choose the minimum row count first, then balance the row widths.
+        // Just over one full row, fixing X at 65535 nearly doubles the work.
+        let gy = groups.div_ceil(65_535);
+        let gx = groups.div_ceil(gy);
         Ok(Self {
             params,
-            grid: (gx, groups.div_ceil(gx), 1),
+            grid: (gx, gy, 1),
             count,
         })
     }
@@ -87,11 +90,17 @@ mod tests {
     }
     #[test]
     fn long_prompts_split_at_exact_grid_boundary() -> Result<()> {
-        for t in [65535usize, 65536, 65537, 262144, 1048576] {
+        for (t, expected) in [
+            (65_535usize, (65_535, 1, 1)),
+            (65_536, (32_768, 2, 1)),
+            (65_537, (32_769, 2, 1)),
+            (262_144, (52_429, 5, 1)),
+            (1_048_576, (61_681, 17, 1)),
+        ] {
             let x = Layout::contiguous((1, 1, t, 128));
             let cs = Layout::contiguous((t, 64));
             let p = RopePlan::new(&x, &cs, &cs, [t * 128, t * 64, t * 64])?;
-            assert_eq!(p.grid, (65535, t.div_ceil(65535) as u32, 1));
+            assert_eq!(p.grid, expected);
             assert_eq!(p.params[0] as usize, t * 64);
             let last = p.params[0] - 1;
             let (gx, gy, _) = p.grid;
@@ -102,6 +111,31 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn all_grid_row_boundaries_cover_every_pair_without_wraparound() -> Result<()> {
+        // Exercise all changes in Y for the 32-bit ABI. Layouts only,
+        // including the largest even input. Never allocate the tensors.
+        let max_pairs = (u32::MAX / 2) as usize;
+        for count in (0..=max_pairs).step_by(64 * 65_535).chain([max_pairs]) {
+            for pairs in [count.saturating_sub(1), count, count + 1] {
+                if pairs == 0 || pairs > max_pairs {
+                    continue;
+                }
+                let x = Layout::contiguous((1, 1, pairs, 2));
+                let cs = Layout::contiguous((pairs, 1));
+                let p = RopePlan::new(&x, &cs, &cs, [2 * pairs, pairs, pairs])?;
+                let (gx, gy, z) = p.grid;
+                assert_eq!(z, 1);
+                assert!((1..=65_535).contains(&gx) && (1..=65_535).contains(&gy));
+                let groups = pairs.div_ceil(64);
+                let launched = gx as usize * gy as usize;
+                assert!(launched >= groups && launched - groups < gy as usize);
+                assert!(u32::try_from(launched * 64).is_ok());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_wraparound_and_wrong_table_shapes() {
         let x = Layout::contiguous((2, 1, 3, 8));

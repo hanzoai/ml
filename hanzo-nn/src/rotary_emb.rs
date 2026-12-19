@@ -8,8 +8,46 @@ use rayon::prelude::*;
 /// The resulting y0 and y1 are also interleaved with:
 ///   y0 = x0*cos - x1*sin
 ///   y1 = x0*sin + x1*cos
-#[derive(Debug, Clone)]
-struct RotaryEmbI;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotaryEmbI {
+    Packed,
+    Strided,
+}
+
+impl RotaryEmbI {
+    // Packed CUDA and Metal kernels have one batch stride. Both tables
+    // must be shared, or both must contain exactly t rows per batch.
+    fn tables(t: usize, cos: &[usize], sin: &[usize]) -> Self {
+        match (cos, sin) {
+            ([_, _], [_, _]) => Self::Packed,
+            ([_, c, _], [_, s, _]) if *c == t && *s == t => Self::Packed,
+            _ => Self::Strided,
+        }
+    }
+}
+
+#[cfg(test)]
+mod interleaved_dispatch {
+    use super::RotaryEmbI::{self, Packed, Strided};
+
+    #[test]
+    fn packed_kernels_require_compatible_batch_strides() {
+        let shared = &[5, 4];
+        let batch = &[2, 5, 4];
+        let padded = &[2, 6, 4];
+        assert_eq!(RotaryEmbI::tables(5, shared, &[7, 4]), Packed);
+        assert_eq!(RotaryEmbI::tables(5, batch, batch), Packed);
+        for (c, s) in [
+            (shared.as_slice(), batch.as_slice()),
+            (batch.as_slice(), shared.as_slice()),
+            (padded, batch),
+            (batch, padded),
+            (padded, padded),
+        ] {
+            assert_eq!(RotaryEmbI::tables(5, c, s), Strided);
+        }
+    }
+}
 
 impl hanzo_ml::CustomOp3 for RotaryEmbI {
     /// A rotation is orthogonal: `dx = R(−θ) dy`, the same op with `sin` negated. `cos` and
@@ -152,6 +190,10 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
         use hanzo_ml::cuda_backend::{kernel_name, kernels, WrapErr};
         use hanzo_ml::{CudaDevice, WithDType};
 
+        if *self == Self::Strided {
+            return Ok((s1.rope_i(l1, s2, l2, s3, l3)?, l1.shape().clone()));
+        }
+
         fn inner<T: DeviceRepr + WithDType>(
             src: &CudaSlice<T>,
             l_src: &Layout,
@@ -228,6 +270,12 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
         l_sin: &Layout,
     ) -> Result<(hanzo_ml::MetalStorage, Shape)> {
         use hanzo_ml::backend::BackendStorage;
+        if *self == Self::Strided {
+            return Ok((
+                src.rope_i(l_src, cos, l_cos, sin, l_sin)?,
+                l_src.shape().clone(),
+            ));
+        }
         let device = src.device();
         let encoder = device.command_encoder()?;
         encoder.set_label("rope_i");
@@ -330,21 +378,15 @@ pub fn rope_i(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     if xs.elem_count() == 0 {
         return Ok(xs.clone());
     }
-    // The CUDA and Metal packed kernels share a single batch stride. They
-    // cannot express padding between batches or a shared table paired with
-    // a batched table. Keep the common path unchanged. For other layouts
-    // use tensor operations on the same device, with independent table views.
-    let shared = cos.rank() == 2 && sin.rank() == 2;
-    let packed = cos.rank() == 3
-        && sin.rank() == 3
-        && cos_seq_len == seq_len
-        && sin_seq_len == seq_len;
-    if (xs.device().is_rocm() && xs.dtype() != hanzo_ml::DType::F32)
-        || ((xs.device().is_cuda() || xs.device().is_metal()) && !shared && !packed)
+    let op = RotaryEmbI::tables(seq_len, cos.dims(), sin.dims());
+    // Preserve precision when the F32-only strided DSL does not apply.
+    if xs.dtype() != F32
+        && (xs.device().is_rocm()
+            || (op == RotaryEmbI::Strided && (xs.device().is_cuda() || xs.device().is_metal())))
     {
         return rope_i_slow(xs, cos, sin);
     }
-    xs.apply_op3(cos, sin, RotaryEmbI)
+    xs.apply_op3(cos, sin, op)
 }
 
 pub fn rope_i_slow(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {

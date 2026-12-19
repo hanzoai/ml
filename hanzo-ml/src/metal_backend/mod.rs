@@ -2037,6 +2037,49 @@ impl MetalStorage {
         &self.buffer
     }
 
+    /// One F32 dispatch, including slices with nonzero element offsets.
+    pub fn rope_i(
+        &self,
+        layout: &Layout,
+        cos: &Self,
+        cos_l: &Layout,
+        sin: &Self,
+        sin_l: &Layout,
+    ) -> Result<Self> {
+        for t in [self, cos, sin] {
+            if t.dtype != DType::F32 || !self.device.same_device(&t.device) {
+                crate::bail!("Metal rope_i requires F32 buffers on one device")
+            }
+        }
+        let plan = crate::rope_plan::RopePlan::new(
+            layout, cos_l, sin_l, [self.count, cos.count, sin.count],
+        )?;
+        let output = self.device.new_buffer(plan.count, DType::F32, "rope_i")?;
+        if plan.count > 0 {
+            use objc2_metal::MTLSize;
+            // Bind the whole buffers and place offsets in the inlined
+            // parameters. No alignment-sensitive per-view Metal bindings.
+            self.device.dispatch_dsl_bindings(
+                "rope_interleaved_strided",
+                &[
+                    DslBinding::In(&self.buffer, 0),
+                    DslBinding::In(&cos.buffer, 0),
+                    DslBinding::In(&sin.buffer, 0),
+                    DslBinding::Out(&output, 0),
+                    DslBinding::Bytes(slice_as_bytes(&plan.params)),
+                ],
+                &[0; 10],
+                MTLSize {
+                    width: plan.grid.0 as usize,
+                    height: plan.grid.1 as usize,
+                    depth: 1,
+                },
+                MTLSize { width: 64, height: 1, depth: 1 },
+            )?;
+        }
+        Ok(Self::new(output, self.device.clone(), plan.count, DType::F32))
+    }
+
     pub fn binary(
         &self,
         op: &'static str,
@@ -2527,11 +2570,12 @@ macro_rules! dsl_artifacts {
 
 // The Metal twin of `vulkan_backend::kernel_spv`. A `#[kernel]` authored once in hanzo-kernel is
 // lowered to MSL by cubecl-cpp's metal dialect and committed under src/metal/dsl/<artifact>.metal by
-// `kernel-gen` (hanzo-kernel/src/kernel_gen.rs), never by hand; `kernel-gen --check` is the drift gate.
+// `spirv-offline` for interleaved RoPE or `kernel-gen` for other kernels. Both support `--check`.
 // The ARTIFACT name is the pipeline identity: comptime specializations of one kernel (NSG/NR0) share
 // cubecl's entry name (kernel + elem suffix; bf16's suffix is empty in cubecl 0.10), so keying on the
 // entry would let two tile schedules collide in one cache slot.
 dsl_artifacts! {
+    "rope_interleaved_strided" => "rope_interleaved_strided",
     "rms_norm_blk" => "rms_norm_blk_f_f32",
     "gemv" => "gemv_f_f32",
     "matvec_pq2_0_gguf_nsg2_nr2_f32" => "matvec_pq2_0_gguf_f_f32",

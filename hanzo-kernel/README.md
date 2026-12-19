@@ -1,8 +1,10 @@
 # hanzo-kernel
 
-### Interleaved rotary embeddings on Vulkan and ROCm
+### Interleaved rotary embeddings on Vulkan, ROCm, CUDA and Metal
 
-The `rope_interleaved_strided` kernel in `src/rope.rs` generates both the Vulkan SPIR-V module and the F32 HIP source. Both interpret adjacent pairs in a contiguous BHTD tensor and read independently strided sine and cosine tables. The 64-thread workgroup needs no subgroup operations. Vulkan binds four storage buffers and eight u32 push constants. HIP passes offsets in the pointers and reuses the other parameters across decode positions.
+The `rope_interleaved_strided` kernel in `src/rope.rs` generates the Vulkan SPIR-V module and F32 source for HIP, CUDA and Metal. It rotates adjacent pairs in a contiguous BHTD tensor. Each sine or cosine table can be shared across batches or supply an independent row count per batch. The kernel operates directly on slices. The 64-thread workgroup needs no subgroup operations.
+
+`RopePlan` bounds the two-dimensional grid to 65,535 groups per axis. It balances the width across rows to limit excess workgroups when a prompt crosses an axis boundary. Vulkan binds four storage buffers and eight u32 push constants. HIP, CUDA and Metal pass offsets through buffer bindings or pointers. CUDA and Metal keep their packed fast paths for two shared tables and for two batched tables with exactly T rows each. Mixed or padded batched tables use the generated F32 kernel. Other precisions on these strided CUDA and Metal paths use same-device tensor operations.
 
 Run these commands in `hanzo-kernel` to regenerate and verify the checked-in artifacts on a CPU-only host.
 
@@ -12,7 +14,9 @@ cargo test --no-default-features --features spirv-offline --bin spirv-offline
 cargo run --no-default-features --features spirv-offline --bin spirv-offline -- --check
 ```
 
-Offline tests verify artifact reproducibility, SPIR-V layout and source generation for CUDA and Metal. Runtime CUDA and Metal retain their packed paths and use same-device tensor operations for mixed or padded tables. The GPU tests are opt-in. On a managed runner, select the intended feature and run `cargo test -p hanzo-nn --no-default-features --features vulkan --test rope_interleaved -- --ignored`. Substitute `rocm`, `cuda` or `metal` for each additional target. Report the adapter, driver and precision for each hardware result.
+Offline tests verify artifact reproducibility and ABI layout. Run `cargo test --no-default-features --features cpu --lib -- rope::` in this directory to compare the DSL on CubeCL CPU with a scalar reference, including untouched output guards. From the repository root, `cargo test -p hanzo-nn --no-default-features --test rope_interleaved` checks 32 combinations of table layouts, offsets, decode and prefill.
+
+Hardware tests are opt-in. On a managed runner, select the intended feature and run `cargo test -p hanzo-nn --no-default-features --features vulkan --test rope_interleaved -- --ignored`. Substitute `rocm`, `cuda` or `metal` for each additional target. Report the adapter, driver and precision for each hardware result.
 
 **Write a GPU kernel once in Rust. Run it on CUDA, ROCm, Vulkan, Metal, WebGPU, and CPU — at or above hand-tuned speed.**
 
