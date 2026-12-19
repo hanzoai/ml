@@ -8,6 +8,9 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 use ash::vk;
+#[path = "vulkan/device_features.rs"]
+mod device_features;
+use device_features::DotProduct;
 use rand::Rng;
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -2086,7 +2089,8 @@ impl VulkanDevice {
         // m==1, and VK_Q4K_LEGACY fall to the column-per-invocation mul_mat_q4k. The dp4a/2d tiles
         // stay reachable via the per-kernel A/B env vars (VK_Q4K_{DP4A,TILED2D,COOPMAT_OFF,LEGACY}).
         let legacy = std::env::var_os("VK_Q4K_LEGACY").is_some();
-        let force_dp4a = std::env::var_os("VK_Q4K_DP4A").is_some();
+        // A user preference may select among enabled variants only.
+        let force_dp4a = self.inner.int_dot8 && std::env::var_os("VK_Q4K_DP4A").is_some();
         let force_2d = std::env::var_os("VK_Q4K_TILED2D").is_some();
         // L4 coopmat (matrix cores) -- decode the Q4_K weight to f16 LDS tiles + coopMatMulAdd, the
         // llama-parity path (llama-Vulkan uses KHR_coopmat for Q4_K prefill on this device). The 16x16
@@ -8099,15 +8103,22 @@ impl BackendDevice for VulkanDevice {
             // Integer dot-product (OpSDotAccSat 4x8) feature: gates the int8 dp4a prefill GEMM. Core in
             // Vulkan 1.3 but optional, so query it; the dp4a kernels declare the SPIR-V capability and
             // only validate where this is true. VK_INT_DOT=0 forces the f32 2D-tile path instead.
+            let dot_api = DotProduct::advertised(
+                pdev_api_version,
+                dev_exts.iter().any(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::shader_integer_dot_product::NAME
+                }),
+            );
             let mut idot_feat = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
-            {
+            if dot_api.available() {
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut idot_feat);
                 instance.get_physical_device_features2(pdev, &mut f2);
             }
-            let int_dot8 = idot_feat.shader_integer_dot_product != 0
-                && std::env::var("VK_INT_DOT")
-                    .map(|v| v != "0")
-                    .unwrap_or(true);
+            let dot = dot_api.enabled(
+                idot_feat.shader_integer_dot_product,
+                std::env::var("VK_INT_DOT").map_or(true, |v| v != "0"),
+            );
+            let int_dot8 = dot.available();
 
             // Probe cooperative-matrix support AFTER subgroup-size negotiation and int_dot8 query:
             // - Explicitly select 16x16x16 f16 x f16 -> f32 at SUBGROUP scope (Intel Arc / Xe2
@@ -8117,6 +8128,11 @@ impl BackendDevice for VulkanDevice {
             //   so drivers advertising the extension without float16/memory-model never fail
             //   vkCreateDevice, and skip AMD RDNA2 (vendor 0x1002 without int_dot8 / WMMA).
             let (cm_mnk, coopmat_i8_16x16x16) = if has_cm_ext {
+                let mut cm_props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+                instance.get_physical_device_properties2(
+                    pdev,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut cm_props),
+                );
                 let mut q_cm_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
                 let mut q_mm_feat = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
                 let mut q_f16_feat = vk::PhysicalDeviceShaderFloat16Int8Features::default();
@@ -8135,7 +8151,8 @@ impl BackendDevice for VulkanDevice {
                     .unwrap_or_default();
                 let f16_mnk = select_coopmat_f16_16x16x16(
                     &props,
-                    q_cm_feat.cooperative_matrix != 0,
+                    q_cm_feat.cooperative_matrix != 0
+                        && cm_props.cooperative_matrix_supported_stages.contains(vk::ShaderStageFlags::COMPUTE),
                     q_mm_feat.vulkan_memory_model != 0
                         && q_mm_feat.vulkan_memory_model_device_scope != 0,
                     q_f16_feat.shader_float16 != 0,
@@ -8185,6 +8202,9 @@ impl BackendDevice for VulkanDevice {
                 has_wg_layout_ext && wg_layout_feat.workgroup_memory_explicit_layout != 0;
 
             let mut ext_names: Vec<*const std::os::raw::c_char> = Vec::new();
+            if dot == DotProduct::Khr {
+                ext_names.push(ash::khr::shader_integer_dot_product::NAME.as_ptr());
+            }
             if coopmat {
                 ext_names.push(ash::khr::cooperative_matrix::NAME.as_ptr());
             }
@@ -8233,6 +8253,12 @@ impl BackendDevice for VulkanDevice {
                 .compute_full_subgroups(require_full_subgroups);
             if required_subgroup_size.is_some() {
                 dci = dci.push_next(&mut sg_ctrl_enable);
+            }
+            // get_physical_device_features2 only queried support. Opt in for
+            // this logical device before dispatching any signed dot shader.
+            let mut dot_enable = dot.device_feature();
+            if int_dot8 {
+                dci = dci.push_next(&mut dot_enable);
             }
             let device = instance.create_device(pdev, &dci, None).map_err(vkerr)?;
             // Load push_descriptor device fns now that the device exists with the extension enabled.
@@ -13662,6 +13688,7 @@ fn select_coopmat_f16_16x16x16(
         .iter()
         .find(|p| {
             p.scope == vk::ScopeKHR::SUBGROUP
+                && p.saturating_accumulation == vk::FALSE
                 && (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
                 && p.a_type == vk::ComponentTypeKHR::FLOAT16
                 && p.b_type == vk::ComponentTypeKHR::FLOAT16
