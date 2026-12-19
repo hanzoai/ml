@@ -1,8 +1,10 @@
 # hanzo-kernel
 
-### Interleaved rotary embeddings on Vulkan
+### Interleaved rotary embeddings on Vulkan and ROCm
 
-The Vulkan fast path consumes the SPIR-V from `rope_interleaved_strided` in `src/rope.rs`. It reads the original contiguous position tables, including independent batch strides, and uses four storage buffers and eight u32 push constants. The 64-thread group needs no subgroup operations. Regenerate and verify from `hanzo-kernel` on a CPU-only host with
+The `rope_interleaved_strided` kernel in `src/rope.rs` generates both the Vulkan SPIR-V module and the F32 HIP source. Both interpret adjacent pairs in a contiguous BHTD tensor and read independently strided sine and cosine tables. The 64-thread workgroup needs no subgroup operations. Vulkan binds four storage buffers and eight u32 push constants. HIP passes offsets in the pointers and reuses the other parameters across decode positions.
+
+Run these commands in `hanzo-kernel` to regenerate and verify the checked-in artifacts on a CPU-only host.
 
 ```sh
 cargo run --no-default-features --features spirv-offline --bin spirv-offline -- --write
@@ -10,7 +12,7 @@ cargo test --no-default-features --features spirv-offline --bin spirv-offline
 cargo run --no-default-features --features spirv-offline --bin spirv-offline -- --check
 ```
 
-This checks the generated SPIR-V and its layout. A hardware result also needs the opt-in `hanzo-nn` test `rope_interleaved` on the intended adapter. The numeric comparisons with the CPU reference run independently of the generator.
+Offline tests verify artifact reproducibility, SPIR-V layout and source generation for CUDA and Metal. Runtime CUDA and Metal retain their packed paths and use same-device tensor operations for mixed or padded tables. The GPU tests are opt-in. On a managed runner, select the intended feature and run `cargo test -p hanzo-nn --no-default-features --features vulkan --test rope_interleaved -- --ignored`. Substitute `rocm`, `cuda` or `metal` for each additional target. Report the adapter, driver and precision for each hardware result.
 
 **Write a GPU kernel once in Rust. Run it on CUDA, ROCm, Vulkan, Metal, WebGPU, and CPU — at or above hand-tuned speed.**
 

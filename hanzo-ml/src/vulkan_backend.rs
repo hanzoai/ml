@@ -8899,60 +8899,23 @@ impl VulkanStorage {
     ) -> Result<VulkanStorage> {
         // Vulkan stores F16/BF16 activations in F32 buffers. Never reinterpret
         // integer tensors or buffers owned by another Vulkan device.
-        for (s, l) in [(self, layout), (cos, cos_l), (sin, sin_l)] {
+        for s in [self, cos, sin] {
             if !self.device.same_device(&s.device) || s.dtype != DType::F32 {
                 crate::bail!("Vulkan rope_i requires F32 buffers on one device")
             }
-            let end = l
-                .dims()
-                .iter()
-                .try_fold(1usize, |n, d| n.checked_mul(*d))
-                .and_then(|n| l.start_offset().checked_add(n));
-            if !matches!(end, Some(n) if n <= s.count && n <= u32::MAX as usize)
-                || !l.is_contiguous()
-            {
-                crate::bail!("Vulkan rope_i requires an in-bounds contiguous u32 layout")
-            }
         }
-        let (b, h, t, d) = layout.shape().dims4()?;
-        if d % 2 != 0 {
-            crate::bail!("Vulkan rope_i requires an even head dimension")
-        }
-        let table_stride = |l: &Layout| -> Result<u32> {
-            match *l.dims() {
-                [rows, w] if rows >= t && w == d / 2 => Ok(0),
-                [batch, rows, w] if batch == b && rows >= t && w == d / 2 => {
-                    Ok((rows * w) as u32)
-                }
-                _ => crate::bail!("Vulkan rope_i expected [t,d/2] or [b,t,d/2] position tables"),
-            }
-        };
-        let n = layout.shape().elem_count();
-        if n == 0 {
-            return self.device.alloc_f32(0);
-        }
-        let pairs = (n / 2) as u32;
-        let push = push_u32(&[
-            pairs,
-            (t * (d / 2)) as u32,
-            (pairs as usize / b) as u32,
-            layout.start_offset() as u32,
-            cos_l.start_offset() as u32,
-            sin_l.start_offset() as u32,
-            table_stride(cos_l)?,
-            table_stride(sin_l)?,
-        ]);
-        // Vulkan guarantees at least 65535 groups per axis. Tile large prefills
-        // across Y rather than exceeding the device's X dispatch limit.
-        let groups = pairs.div_ceil(WG1D);
-        let gx = groups.min(65535);
-        let out = self.device.alloc_f32(n)?;
-        self.device.dispatch(
-            "rope_i",
-            &[self.buffer, cos.buffer, sin.buffer, out.buffer],
-            &push,
-            (gx, groups.div_ceil(gx), 1),
+        let plan = crate::rope_plan::RopePlan::new(
+            layout, cos_l, sin_l, [self.count, cos.count, sin.count],
         )?;
+        let out = self.device.alloc_f32(plan.count)?;
+        if plan.count > 0 {
+            self.device.dispatch(
+                "rope_i",
+                &[self.buffer, cos.buffer, sin.buffer, out.buffer],
+                &push_u32(&plan.params),
+                plan.grid,
+            )?;
+        }
         Ok(out)
     }
 

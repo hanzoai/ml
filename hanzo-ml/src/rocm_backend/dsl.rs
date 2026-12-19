@@ -1,8 +1,9 @@
 //! ROCm/HIP DSL kernel artifact registry, single-compile disk-cached loader, and dispatch seam.
 //!
 //! Mirrors `cuda_backend::dsl`: every `.hip` file under `src/rocm/dsl/` is generated from
-//! `hanzo-kernel` via `kernel-gen --target rocm --out hanzo-ml/src/rocm/dsl` and drift-checked
-//! with `--check`. Compiled once per `(arch, rocm_version, artifact)` via `hanzo-rocm-kernels`'s
+//! `hanzo-kernel`. Use `spirv-offline` for interleaved RoPE and `kernel-gen --target rocm`
+//! for the remaining artifacts. Both commands support `--check`. Compiled once per
+//! `(arch, rocm_version, artifact)` via `hanzo-rocm-kernels`'s
 //! `KernelCache` (which caches `.cso` code objects on disk and resolved `hipFunction_t` handles in
 //! memory).
 
@@ -46,7 +47,57 @@ macro_rules! rocm_dsl_artifacts {
     };
 }
 
+impl RocmStorage {
+    /// One F32 HIP dispatch. Offsets go in pointers so decoding successive
+    /// token positions can reuse one constant parameter buffer.
+    pub fn rope_i(
+        &self,
+        layout: &crate::Layout,
+        cos: &Self,
+        cos_l: &crate::Layout,
+        sin: &Self,
+        sin_l: &crate::Layout,
+    ) -> Result<Self> {
+        let (RocmStorageSlice::F32(x), RocmStorageSlice::F32(c), RocmStorageSlice::F32(s)) =
+            (&self.slice, &cos.slice, &sin.slice)
+        else {
+            crate::bail!("HIP rope_i requires F32 buffers")
+        };
+        if [cos, sin].iter().any(|t| t.device.id() != self.device.id()) {
+            crate::bail!("HIP rope_i requires one device")
+        }
+        let mut plan = crate::rope_plan::RopePlan::new(
+            layout, cos_l, sin_l, [x.count(), c.count(), s.count()],
+        )?;
+        let out = self.device.alloc_dsl_float(plan.count, DType::F32)?;
+        if plan.count == 0 {
+            return Ok(out);
+        }
+        plan.params[3..6].fill(0);
+        let meta = self.device.dsl_const_u32_slice(&plan.params)?;
+        // The shared plan proved contiguous extents and backing-buffer bounds.
+        // The stream orders accesses and the device cache keeps graph
+        // parameters pinned across replay.
+        unsafe {
+            self.device.dispatch_dsl_raw(
+                "rope_interleaved_strided",
+                &[
+                    x.offset_ptr(layout.start_offset()),
+                    c.offset_ptr(cos_l.start_offset()),
+                    s.offset_ptr(sin_l.start_offset()),
+                    out.slice.as_ptr(),
+                    meta.as_ptr(),
+                ],
+                plan.grid,
+                (64, 1, 1),
+            )?;
+        }
+        Ok(out)
+    }
+}
+
 rocm_dsl_artifacts! {
+    "rope_interleaved_strided" => "rope_interleaved_strided",
     "moe_grouped_q4k_gfx1201" => "moe_grouped_q4k_gfx1201",
     "matvec_pq2_0_gguf_nsg2_nr2_f32" => "matvec_pq2_0_gguf_f_f32",
     "matvec_pq2_0_gguf_nsg2_nr4_f32" => "matvec_pq2_0_gguf_f_f32",

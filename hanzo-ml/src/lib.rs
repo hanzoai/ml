@@ -91,6 +91,8 @@ pub mod rocm_backend;
 pub(crate) mod rocm_pool;
 pub mod safetensors;
 pub mod scalar;
+#[cfg(any(feature = "rocm", feature = "vulkan", test))]
+mod rope_plan;
 pub mod shape;
 mod sort;
 mod storage;

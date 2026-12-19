@@ -79,6 +79,14 @@ fn check_views(device: &Device, t: usize, batched_cos: bool, batched_sin: bool) 
         true,
     );
     let (x, c, s) = inputs(device)?;
+    if device.is_cpu() {
+        let fallback = hanzo_nn::rotary_emb::rope_i_slow(&x, &c, &s)?;
+        let v = fallback.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(v.len(), expected.len());
+        for (&a, &e) in v.iter().zip(&expected) {
+            assert!((a - e).abs() < 1e-5, "tensor path got {a}, expected {e}");
+        }
+    }
     let actual = rope_i(&x, &c, &s)?;
     assert_eq!(actual.dims(), &[b, h, t, d]);
     assert!(actual.device().same_device(device));
@@ -107,6 +115,12 @@ fn check_all(device: &Device) -> Result<()> {
     assert!(rope_i(&xs, &wrong_batch, &wrong_batch).is_err());
     let uint = Tensor::zeros((5, 4), DType::U32, device)?;
     assert!(rope_i(&xs, &uint, &uint).is_err());
+    let fp = Tensor::zeros((5, 4), DType::F32, device)?;
+    assert!(rope_i(&xs, &fp, &uint).is_err());
+    let odd = Tensor::zeros((2, 3, 5, 9), DType::F32, device)?;
+    assert!(rope_i(&odd, &fp, &fp).is_err());
+    let empty = xs.narrow(0, 0, 0)?;
+    assert_eq!(rope_i(&empty, &fp, &fp)?.dims(), empty.dims());
     Ok(())
 }
 
@@ -120,4 +134,25 @@ fn cpu_interleaved_views() -> Result<()> {
 #[ignore = "requires a Vulkan adapter"]
 fn vulkan_interleaved_matches_cpu() -> Result<()> {
     check_all(&Device::new_vulkan(0)?)
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "requires a real rocm adapter"]
+fn rocm_interleaved_matches_cpu() -> Result<()> {
+    check_all(&Device::new_rocm(0)?)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a real cuda adapter"]
+fn cuda_interleaved_matches_cpu() -> Result<()> {
+    check_all(&Device::new_cuda(0)?)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "requires a real metal adapter"]
+fn metal_interleaved_matches_cpu() -> Result<()> {
+    check_all(&Device::new_metal(0)?)
 }

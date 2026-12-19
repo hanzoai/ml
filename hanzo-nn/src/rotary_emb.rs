@@ -122,6 +122,20 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
         Ok((out, l1.shape().clone()))
     }
 
+    #[cfg(feature = "rocm")]
+    fn rocm_fwd(
+        &self,
+        s1: &hanzo_ml::RocmStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::RocmStorage,
+        l2: &Layout,
+        s3: &hanzo_ml::RocmStorage,
+        l3: &Layout,
+    ) -> Result<(hanzo_ml::RocmStorage, Shape)> {
+        let out = s1.rope_i(l1, s2, l2, s3, l3)?;
+        Ok((out, l1.shape().clone()))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -305,7 +319,29 @@ pub fn rope_i(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     if !sin.is_contiguous() {
         hanzo_ml::bail!("sin has to be contiguous in rope")
     }
-    if xs.device().is_rocm() {
+    // Check before either the custom kernel or the compositional fallback.
+    // An integer table must never reach an implementation that treats it as F32.
+    use hanzo_ml::DType::{BF16, F16, F32, F64};
+    if !matches!(xs.dtype(), BF16 | F16 | F32 | F64)
+        || [cos, sin].iter().any(|m| m.dtype() != xs.dtype() || !xs.device().same_device(m.device()))
+    {
+        hanzo_ml::bail!("rope_i requires one floating-point dtype and one device")
+    }
+    if xs.elem_count() == 0 {
+        return Ok(xs.clone());
+    }
+    // The CUDA and Metal packed kernels share a single batch stride. They
+    // cannot express padding between batches or a shared table paired with
+    // a batched table. Keep the common path unchanged. For other layouts
+    // use tensor operations on the same device, with independent table views.
+    let shared = cos.rank() == 2 && sin.rank() == 2;
+    let packed = cos.rank() == 3
+        && sin.rank() == 3
+        && cos_seq_len == seq_len
+        && sin_seq_len == seq_len;
+    if (xs.device().is_rocm() && xs.dtype() != hanzo_ml::DType::F32)
+        || ((xs.device().is_cuda() || xs.device().is_metal()) && !shared && !packed)
+    {
         return rope_i_slow(xs, cos, sin);
     }
     xs.apply_op3(cos, sin, RotaryEmbI)
@@ -313,14 +349,20 @@ pub fn rope_i(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
 
 pub fn rope_i_slow(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let (b_sz, n_head, seq_len, n_embd) = x.dims4()?;
-    let cos = cos
-        .narrow(0, 0, seq_len)?
-        .reshape((seq_len, n_embd / 2, 1))?;
-    let sin = sin
-        .narrow(0, 0, seq_len)?
-        .reshape((seq_len, n_embd / 2, 1))?;
-    let cos = cos.broadcast_as((b_sz, 1, seq_len, n_embd / 2, 1))?;
-    let sin = sin.broadcast_as((b_sz, 1, seq_len, n_embd / 2, 1))?;
+    let table = |cs: &Tensor| -> Result<Tensor> {
+        let (rows, width) = rope_check_cs(cs, b_sz)?;
+        if rows < seq_len || width != n_embd / 2 || n_embd % 2 != 0 {
+            hanzo_ml::bail!("inconsistent rotary table {:?} for {:?}", cs.shape(), x.shape())
+        }
+        let view = if cs.rank() == 3 {
+            cs.narrow(1, 0, seq_len)?.unsqueeze(1)?
+        } else {
+            cs.narrow(0, 0, seq_len)?.unsqueeze(0)?.unsqueeze(0)?
+        };
+        view.unsqueeze(4)?.broadcast_as((b_sz, 1, seq_len, width, 1))
+    };
+    let cos = table(cos)?;
+    let sin = table(sin)?;
     let x = x.reshape((b_sz, n_head, seq_len, n_embd / 2, 2))?;
     let x0 = x.narrow(D::Minus1, 0, 1)?;
     let x1 = x.narrow(D::Minus1, 1, 1)?;
