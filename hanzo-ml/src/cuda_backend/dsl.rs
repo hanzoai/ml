@@ -303,17 +303,45 @@ fn cuda_include_paths() -> Vec<PathBuf> {
 /// Build the concrete NVRTC `--gpu-architecture` flag for compute capability
 /// `cc = major * 100 + minor * 10`.
 ///
-/// Using a real `sm_*` target (`sm_121a` on GB10, `sm_90a` on Hopper, `sm_89` on Ada, ...)
-/// causes NVRTC to emit a native SASS CUBIN alongside PTX so `cuModuleLoadData` can load the
-/// binary directly without invoking the driver's PTX JIT compiler.
+/// Using a real `sm_*` target (`sm_121a` on GB10, `sm_120a` on RTX PRO 6000 / RTX 50xx,
+/// `sm_110` on IGX Thor, `sm_100a`/`sm_103a` on B200/B300, `sm_90a` on Hopper, `sm_89` on Ada,
+/// `sm_86`/`sm_80` on Ampere) causes NVRTC to emit a native SASS CUBIN alongside PTX so
+/// `cuModuleLoadData` can load the binary directly without invoking the driver's PTX JIT compiler.
 fn cuda_arch_flag(cc: i32) -> String {
     let major = cc / 100;
     let minor = (cc % 100) / 10;
-    if major >= 9 {
-        format!("--gpu-architecture=sm_{major}{minor}a")
-    } else {
-        format!("--gpu-architecture=sm_{major}{minor}")
+    // Family-specific `a` suffix applies to Hopper (90a), Blackwell DC/Ultra (100a/103a),
+    // and Blackwell Workstation/Spark (120a/121a). IGX/Jetson Thor uses `sm_110`.
+    match (major, minor) {
+        (9, 0) | (10, 0) | (10, 3) | (12, 0) | (12, 1) => {
+            format!("--gpu-architecture=sm_{major}{minor}a")
+        }
+        _ => format!("--gpu-architecture=sm_{major}{minor}"),
     }
+}
+
+/// Ordered NVRTC architecture fallback chain for `cc`: tries the preferred concrete `sm_*` target
+/// first, falls back to base `sm_{major}{minor}` if the `a` suffix is unsupported by the loaded
+/// NVRTC library, and finally falls back to forward-compatible `compute_80` PTX so newer GPUs
+/// (e.g. `sm_110` Thor, `sm_121` GB10) never fail when paired with an older NVRTC toolkit.
+fn cuda_arch_fallback_chain(cc: i32) -> Vec<String> {
+    let major = cc / 100;
+    let minor = (cc % 100) / 10;
+    let primary = cuda_arch_flag(cc);
+    let mut chain = vec![primary.clone()];
+    let plain = format!("--gpu-architecture=sm_{major}{minor}");
+    if plain != primary {
+        chain.push(plain);
+    }
+    let ptx_fallback = if cc >= 800 {
+        "--gpu-architecture=compute_80".to_string()
+    } else {
+        format!("--gpu-architecture=compute_{major}{minor}")
+    };
+    if !chain.contains(&ptx_fallback) {
+        chain.push(ptx_fallback);
+    }
+    chain
 }
 
 /// Output of NVRTC compilation: native SASS CUBIN (preferred) or PTX source fallback.
@@ -363,52 +391,65 @@ unsafe fn get_nvrtc_cubin(prog: cudarc::nvrtc::sys::nvrtcProgram) -> Option<Vec<
 /// is newer than the kernel driver (e.g. CUDA 13.0). Falls back to PTX only if NVRTC yields
 /// no CUBIN.
 fn compile_cu_to_ptx(src: &str, cc: i32) -> Result<CompiledKernel> {
-    let arch = cuda_arch_flag(cc);
     let inc_opts: Vec<String> = cuda_include_paths()
         .into_iter()
         .map(|p| format!("--include-path={}", p.display()))
         .collect();
-    let mut opts: Vec<&str> = Vec::with_capacity(2 + inc_opts.len());
-    opts.push(&arch);
-    for inc in &inc_opts {
-        opts.push(inc.as_str());
-    }
-    opts.push("-lineinfo");
-
     let csrc = CString::new(src).map_err(|e| Error::Msg(format!("NVRTC CString: {e}")))?;
-    // SAFETY: NVRTC FFI lifecycle; program is destroyed before returning.
-    unsafe {
-        let prog = cudarc::nvrtc::result::create_program(csrc.as_c_str(), None)
-            .map_err(|e| Error::Msg(format!("NVRTC create_program: {e:?}")))?;
-        let compile_res = cudarc::nvrtc::result::compile_program(prog, &opts);
-        if let Err(err) = compile_res {
-            let log = cudarc::nvrtc::result::get_program_log(prog)
-                .ok()
-                .and_then(|raw| {
-                    CStr::from_ptr(raw.as_ptr())
-                        .to_str()
-                        .ok()
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
-            let _ = cudarc::nvrtc::result::destroy_program(prog);
-            return Err(Error::Msg(format!(
-                "NVRTC compile failed ({err:?}, arch={arch}):\n{log}"
-            )));
+    let candidates = cuda_arch_fallback_chain(cc);
+    let mut last_err: Option<Error> = None;
+
+    for (attempt, arch) in candidates.iter().enumerate() {
+        let mut opts: Vec<&str> = Vec::with_capacity(2 + inc_opts.len());
+        opts.push(arch.as_str());
+        for inc in &inc_opts {
+            opts.push(inc.as_str());
         }
-        if let Some(cubin) = get_nvrtc_cubin(prog) {
+        opts.push("-lineinfo");
+
+        // SAFETY: NVRTC FFI lifecycle; program is destroyed before returning or retrying.
+        unsafe {
+            let prog = cudarc::nvrtc::result::create_program(csrc.as_c_str(), None)
+                .map_err(|e| Error::Msg(format!("NVRTC create_program: {e:?}")))?;
+            let compile_res = cudarc::nvrtc::result::compile_program(prog, &opts);
+            if let Err(err) = compile_res {
+                let log = cudarc::nvrtc::result::get_program_log(prog)
+                    .ok()
+                    .and_then(|raw| {
+                        CStr::from_ptr(raw.as_ptr())
+                            .to_str()
+                            .ok()
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let _ = cudarc::nvrtc::result::destroy_program(prog);
+                let is_invalid_arch = matches!(
+                    err.0,
+                    cudarc::nvrtc::sys::nvrtcResult::NVRTC_ERROR_INVALID_OPTION
+                ) || log.contains("gpu-architecture");
+                last_err = Some(Error::Msg(format!(
+                    "NVRTC compile failed ({err:?}, arch={arch}):\n{log}"
+                )));
+                if is_invalid_arch && attempt + 1 < candidates.len() {
+                    continue;
+                }
+                return Err(last_err.unwrap());
+            }
+            if let Some(cubin) = get_nvrtc_cubin(prog) {
+                let _ = cudarc::nvrtc::result::destroy_program(prog);
+                return Ok(CompiledKernel::Cubin(cubin));
+            }
+            let ptx_raw = cudarc::nvrtc::result::get_ptx(prog);
             let _ = cudarc::nvrtc::result::destroy_program(prog);
-            return Ok(CompiledKernel::Cubin(cubin));
+            let ptx_bytes = ptx_raw.map_err(|e| Error::Msg(format!("NVRTC get_ptx: {e:?}")))?;
+            let ptx = CStr::from_ptr(ptx_bytes.as_ptr())
+                .to_str()
+                .map_err(|e| Error::Msg(format!("NVRTC PTX utf8: {e}")))?
+                .to_owned();
+            return Ok(CompiledKernel::Ptx(ptx));
         }
-        let ptx_raw = cudarc::nvrtc::result::get_ptx(prog);
-        let _ = cudarc::nvrtc::result::destroy_program(prog);
-        let ptx_bytes = ptx_raw.map_err(|e| Error::Msg(format!("NVRTC get_ptx: {e:?}")))?;
-        let ptx = CStr::from_ptr(ptx_bytes.as_ptr())
-            .to_str()
-            .map_err(|e| Error::Msg(format!("NVRTC PTX utf8: {e}")))?
-            .to_owned();
-        Ok(CompiledKernel::Ptx(ptx))
     }
+    Err(last_err.unwrap_or_else(|| Error::Msg("NVRTC compile failed: no arch candidates".into())))
 }
 
 type ShmemCache = HashMap<(DeviceId, String), u32>;
@@ -2842,10 +2883,34 @@ mod tests {
     fn cuda_arch_flag_uses_concrete_sm_targets() {
         assert_eq!(cuda_arch_flag(1210), "--gpu-architecture=sm_121a");
         assert_eq!(cuda_arch_flag(1200), "--gpu-architecture=sm_120a");
+        assert_eq!(cuda_arch_flag(1100), "--gpu-architecture=sm_110");
+        assert_eq!(cuda_arch_flag(1030), "--gpu-architecture=sm_103a");
         assert_eq!(cuda_arch_flag(1000), "--gpu-architecture=sm_100a");
         assert_eq!(cuda_arch_flag(900), "--gpu-architecture=sm_90a");
         assert_eq!(cuda_arch_flag(890), "--gpu-architecture=sm_89");
+        assert_eq!(cuda_arch_flag(860), "--gpu-architecture=sm_86");
         assert_eq!(cuda_arch_flag(800), "--gpu-architecture=sm_80");
+
+        assert_eq!(
+            cuda_arch_fallback_chain(1100),
+            vec!["--gpu-architecture=sm_110", "--gpu-architecture=compute_80",]
+        );
+        assert_eq!(
+            cuda_arch_fallback_chain(1210),
+            vec![
+                "--gpu-architecture=sm_121a",
+                "--gpu-architecture=sm_121",
+                "--gpu-architecture=compute_80",
+            ]
+        );
+        assert_eq!(
+            cuda_arch_fallback_chain(1200),
+            vec![
+                "--gpu-architecture=sm_120a",
+                "--gpu-architecture=sm_120",
+                "--gpu-architecture=compute_80",
+            ]
+        );
     }
 
     #[test]

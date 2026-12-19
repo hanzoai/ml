@@ -440,10 +440,11 @@ pub fn try_fwd(
     // Opt-in via `HANZO_TERNARY_FP4_MMA=1` (preserves exact Q8_1 MMQ default for existing tests).
     if matches!(w_dtype, GgmlDType::PQ2_0 | GgmlDType::PTQ1_0)
         && di.cc >= 1200
+        && di.cc < 1300
         && b_size >= 16
         && k.is_multiple_of(128)
         && blackwell_ternary_fp4_enabled()
-        && unsafe { hanzo_kernels::ffi::hanzo_blackwell_fp4_ternary_compiled() } != 0
+        && unsafe { hanzo_kernels::ffi::hanzo_blackwell_fp4_ternary_compiled_for_cc(di.cc) } != 0
     {
         let fp4_scratch_bytes = unsafe {
             hanzo_kernels::ffi::hanzo_blackwell_fp4_ternary_scratch_bytes(b_size as i64, k as i64)

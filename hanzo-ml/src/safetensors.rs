@@ -729,16 +729,47 @@ impl MmapedSafetensors {
         })
     }
 
+    /// Read optional sibling `model.safetensors.index.json` `weight_map` when all shards share
+    /// a directory, so duplicate tensors across shards (e.g. `ngram_embedding.weight_scale`
+    /// appearing in both shard 1 and shard 6) deterministically resolve to their indexed owner.
+    fn read_sibling_weight_map<P: AsRef<Path>>(paths: &[P]) -> Option<HashMap<String, String>> {
+        let dir = paths.first()?.as_ref().parent()?;
+        if !paths.iter().all(|p| p.as_ref().parent() == Some(dir)) {
+            return None;
+        }
+        let idx_path = dir.join("model.safetensors.index.json");
+        let bytes = std::fs::read(&idx_path).ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let wm = val.get("weight_map")?.as_object()?;
+        Some(
+            wm.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
+        )
+    }
+
     /// Creates a wrapper around multiple memory mapped file and deserialize the safetensors headers.
     ///
-    /// If a tensor name appears in multiple files, the last entry is returned.
+    /// When a tensor name appears in multiple files:
+    /// - If a sibling `model.safetensors.index.json` designates an owner shard present in `paths`,
+    ///   that indexed owner shard is selected deterministically.
+    /// - Otherwise, the last entry in `paths` wins (preserving overlay semantics).
     ///
     /// # Safety
     ///
     /// The unsafe is inherited from [`memmap2::MmapOptions`].
     pub unsafe fn multi<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
-        let mut routing = HashMap::new();
+        let mut routing: HashMap<String, usize> = HashMap::new();
         let mut safetensors = vec![];
+        let weight_map = Self::read_sibling_weight_map(paths);
+        let file_names: Vec<Option<String>> = paths
+            .iter()
+            .map(|p| {
+                p.as_ref()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
             let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
@@ -754,7 +785,17 @@ impl MmapedSafetensors {
                 },
             )?;
             for k in data.get().0.names() {
-                routing.insert(k.to_string(), index);
+                let k_str = k.to_string();
+                if let Some(&prev_idx) = routing.get(&k_str) {
+                    if let Some(owner) = weight_map.as_ref().and_then(|wm| wm.get(&k_str)) {
+                        let prev_is_owner = file_names[prev_idx].as_deref() == Some(owner.as_str());
+                        let curr_is_owner = file_names[index].as_deref() == Some(owner.as_str());
+                        if prev_is_owner && !curr_is_owner {
+                            continue;
+                        }
+                    }
+                }
+                routing.insert(k_str, index);
             }
             safetensors.push(data)
         }
@@ -770,10 +811,17 @@ impl MmapedSafetensors {
 
     pub fn tensors(&self) -> Vec<(String, st::TensorView<'_>)> {
         let mut tensors = vec![];
-        for safetensors in self.safetensors.iter() {
-            tensors.push(safetensors.get().0.tensors())
+        for (idx, safetensors) in self.safetensors.iter().enumerate() {
+            for (name, view) in safetensors.get().0.tensors() {
+                if let Some(routing) = &self.routing {
+                    if routing.get(&name) != Some(&idx) {
+                        continue;
+                    }
+                }
+                tensors.push((name, view));
+            }
         }
-        tensors.into_iter().flatten().collect()
+        tensors
     }
 
     pub fn get(&self, name: &str) -> Result<st::TensorView<'_>> {
@@ -918,5 +966,80 @@ mod tests {
         let data: Vec<u8> = tensor.to_vec1().unwrap();
         assert_eq!(data, vec![1, 3]);
         std::fs::remove_file("test_u8.safetensors").unwrap();
+    }
+
+    #[test]
+    fn multi_deduplicates_duplicate_tensor_using_index_owner() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hanzo_ml_st_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let s1 = tmp.join("model-00001-of-00011.safetensors");
+        let s6 = tmp.join("model-00006-of-00011.safetensors");
+        let scale_key =
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+
+        let m1: HashMap<_, _> = [(
+            scale_key,
+            Tensor::from_slice(&[0.25f32], &[1], &Device::Cpu).unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        save(&m1, &s1).unwrap();
+
+        let m6: HashMap<_, _> = [
+            (
+                scale_key,
+                Tensor::from_slice(&[0.50f32], &[1], &Device::Cpu).unwrap(),
+            ),
+            (
+                "dense.weight",
+                Tensor::from_slice(&[1.0f32, 2.0f32], &[2], &Device::Cpu).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        save(&m6, &s6).unwrap();
+
+        // Without index: overlay semantics (last shard wins), tensors() still deduplicated.
+        {
+            let mm = unsafe { MmapedSafetensors::multi(&[&s1, &s6]).unwrap() };
+            let names: Vec<String> = mm.tensors().into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names.len(), 2, "tensors() must deduplicate keys: {names:?}");
+            let v: Vec<f32> = mm.load(scale_key, &Device::Cpu).unwrap().to_vec1().unwrap();
+            assert_eq!(v, vec![0.50f32]);
+        }
+
+        // With sibling model.safetensors.index.json owning shard 1: shard 1 wins deterministically
+        // and tensors() yields each key exactly once.
+        let idx = serde_json::json!({
+            "metadata": { "total_size": 12 },
+            "weight_map": {
+                scale_key: "model-00001-of-00011.safetensors",
+                "dense.weight": "model-00006-of-00011.safetensors",
+            }
+        });
+        std::fs::write(
+            tmp.join("model.safetensors.index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let mm = unsafe { MmapedSafetensors::multi(&[&s1, &s6]).unwrap() };
+        let names: Vec<String> = mm.tensors().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "tensors() must yield unique keys: {names:?}"
+        );
+        let v: Vec<f32> = mm.load(scale_key, &Device::Cpu).unwrap().to_vec1().unwrap();
+        assert_eq!(v, vec![0.25f32]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
