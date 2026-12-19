@@ -60,41 +60,33 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
                 Some((o1, o2)) => &sin[o1..o2],
             };
             let (b, h, t, d) = l_src.shape().dims4()?;
-            let unbatched_rope = l_cos.dims().len() == 3 && l_sin.dims().len() == 3;
-            let el_count = b * h * t * d;
-            let mut dst = vec![T::zero(); el_count];
-            if t == 1 {
-                for bh_i in 0..b * h {
-                    let off = bh_i * d;
-                    for i_over_2 in 0..d / 2 {
-                        let i = off + 2 * i_over_2;
-                        let rope_i = if unbatched_rope {
-                            let b_i = bh_i / h;
-                            i_over_2 + b_i * d / 2
-                        } else {
-                            i_over_2
-                        };
-                        dst[i] = src[i] * cos[rope_i] - src[i + 1] * sin[rope_i];
-                        dst[i + 1] = src[i] * sin[rope_i] + src[i + 1] * cos[rope_i];
-                    }
+            // Batched tables may include cached positions beyond this request.
+            // Use each table's physical row count, independently of the input t.
+            let batch_stride = |l: &Layout| match l.dims() {
+                [_, rows, w] => rows * w,
+                _ => 0,
+            };
+            let cos_stride = batch_stride(l_cos);
+            let sin_stride = batch_stride(l_sin);
+            let mut dst = vec![T::zero(); src.len()];
+            let rotate = |bh: usize, src: &[T], dst: &mut [T]| {
+                let c = &cos[bh / h * cos_stride..];
+                let s = &sin[bh / h * sin_stride..];
+                for j in 0..src.len() / 2 {
+                    let i = 2 * j;
+                    dst[i] = src[i] * c[j] - src[i + 1] * s[j];
+                    dst[i + 1] = src[i] * s[j] + src[i + 1] * c[j];
                 }
-            } else {
+            };
+            if t == 1 && d != 0 {
+                for (bh, (x, y)) in src.chunks(d).zip(dst.chunks_mut(d)).enumerate() {
+                    rotate(bh, x, y);
+                }
+            } else if !src.is_empty() {
                 src.par_chunks(t * d)
                     .zip(dst.par_chunks_mut(t * d))
                     .enumerate()
-                    .for_each(|(bh_i, (src, dst))| {
-                        for i_over_2 in 0..t * d / 2 {
-                            let i = 2 * i_over_2;
-                            let rope_i = if unbatched_rope {
-                                let b_i = bh_i / h;
-                                i_over_2 + b_i * t * d / 2
-                            } else {
-                                i_over_2
-                            };
-                            dst[i] = src[i] * cos[rope_i] - src[i + 1] * sin[rope_i];
-                            dst[i + 1] = src[i] * sin[rope_i] + src[i + 1] * cos[rope_i];
-                        }
-                    });
+                    .for_each(|(bh, (x, y))| rotate(bh, x, y));
             }
             let storage = hanzo_ml::WithDType::to_cpu_storage_owned(dst);
             Ok((storage, (b, h, t, d).into()))
@@ -114,6 +106,20 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
                 s3.dtype()
             ),
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &hanzo_ml::VulkanStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::VulkanStorage,
+        l2: &Layout,
+        s3: &hanzo_ml::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(hanzo_ml::VulkanStorage, Shape)> {
+        let out = s1.rope_i(l1, s2, l2, s3, l3)?;
+        Ok((out, l1.shape().clone()))
     }
 
     #[cfg(feature = "cuda")]
@@ -277,8 +283,9 @@ pub fn rope_i(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let (b_sz, _n_head, seq_len, n_embd) = xs.dims4()?;
     let (cos_seq_len, cos_n_embd) = rope_check_cs(cos, b_sz)?;
     let (sin_seq_len, sin_n_embd) = rope_check_cs(sin, b_sz)?;
-    if cos_n_embd * 2 != n_embd
-        || sin_n_embd * 2 != n_embd
+    if n_embd % 2 != 0
+        || cos_n_embd != n_embd / 2
+        || sin_n_embd != n_embd / 2
         || seq_len > cos_seq_len
         || seq_len > sin_seq_len
     {
