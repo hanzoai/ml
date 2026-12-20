@@ -106,6 +106,8 @@ pub mod autograd_live;
 pub mod dflash2_qsa;
 pub mod moe_grouped;
 pub mod ple_ngram;
+pub mod qsa;
+pub mod ttt;
 mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
