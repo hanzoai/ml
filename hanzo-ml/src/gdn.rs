@@ -928,3 +928,773 @@ pub fn try_recurrence(
     };
     Ok(Some(out))
 }
+
+// ========================= Differentiable GDN Scan (Forward + Analytical Backward) ==============
+
+/// Output selector for the differentiable Gated DeltaNet scan autograd node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdnScanOutput {
+    /// Sequence output tensor `out` with shape `[B, S, H, V]`.
+    Out,
+    /// Final recurrent state tensor `state_final` with shape `[B, H, K, V]`.
+    FinalState,
+}
+
+/// Exact analytical reverse-mode gradients for [`gdn_scan`].
+#[derive(Clone, Debug)]
+pub struct GdnScanGrads {
+    /// Gradient w.r.t. queries `q`: `[B, S, H, K]` (in `q.dtype()`).
+    pub dq: Tensor,
+    /// Gradient w.r.t. keys `k`: `[B, S, H, K]` (in `k.dtype()`).
+    pub dk: Tensor,
+    /// Gradient w.r.t. values `v`: `[B, S, H, V]` (in `v.dtype()`).
+    pub dv: Tensor,
+    /// Gradient w.r.t. log-decay gate `g`: `[B, S, H]` (in `g.dtype()`).
+    pub dg: Tensor,
+    /// Gradient w.r.t. step gate `beta`: `[B, S, H]` (in `beta.dtype()`).
+    pub dbeta: Tensor,
+    /// Gradient w.r.t. initial state `state0`: `[B, H, K, V]` (in `state0.dtype()`).
+    pub dstate0: Tensor,
+}
+
+/// Backend-independent execution contract for differentiable Gated DeltaNet recurrent scans.
+///
+/// Implementations supply a forward pass returning `(out, final_state, saved_states)` and an
+/// exact reverse-mode adjoint [`GdnScanBackend::backward`]. `saved_states` stores the pre-step
+/// recurrent state trajectory `[B, H, S, K, V]` (state `S_t` entering step `t`), so the reverse
+/// pass computes exact gradients with zero division even when `exp(g_t) -> 0` or `beta_t == 0`.
+pub trait GdnScanBackend: Send + Sync {
+    /// Forward scan returning `(out, final_state, saved_states)`.
+    ///
+    /// - `q`, `k`: `[B, S, H, K]`
+    /// - `v`: `[B, S, H, V]`
+    /// - `g`, `beta`: `[B, S, H]`
+    /// - `state0`: `[B, H, K, V]`
+    /// - `apply_q_scale`: scales `q` by `1 / sqrt(K)` when `true`
+    /// - `save_states`: when `false`, `saved_states` may be an empty placeholder (inference mode)
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state0: &Tensor,
+        apply_q_scale: bool,
+        save_states: bool,
+    ) -> Result<(Tensor, Tensor, Tensor)>;
+
+    /// Exact reverse-mode adjoint given upstream `d_out` (`[B, S, H, V]`) and/or
+    /// `d_state_final` (`[B, H, K, V]`), using saved pre-step states `[B, H, S, K, V]`.
+    #[allow(clippy::too_many_arguments)]
+    fn backward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state0: &Tensor,
+        saved_states: &Tensor,
+        d_out: Option<&Tensor>,
+        d_state_final: Option<&Tensor>,
+        apply_q_scale: bool,
+    ) -> Result<GdnScanGrads>;
+}
+
+/// CPU reference implementation of [`GdnScanBackend`].
+///
+/// Supports `F64` (full `f64` forward and backward), `F32` (`f32` forward matching the DSL
+/// recurrence contract and `f64`-accumulated analytical backward), and `F16`/`BF16` (promoted to
+/// `F32` internally and cast back to caller dtypes). Works transparently for tensors on any device
+/// by staging host buffers and returning results on the caller's device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuGdnScanBackend;
+
+fn validate_gdn_shapes(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state0: &Tensor,
+) -> Result<(usize, usize, usize, usize, usize)> {
+    let (b, s, h, kd) = q.dims4()?;
+    let (kb, ks, kh, kkd) = k.dims4()?;
+    let (vb, vs, vh, vd) = v.dims4()?;
+    let (gb, gs, gh) = g.dims3()?;
+    let (bb, bs, bh) = beta.dims3()?;
+    let (sb, sh, sk, sv) = state0.dims4()?;
+
+    if (kb, ks, kh, kkd) != (b, s, h, kd) {
+        crate::bail!(
+            "gdn_scan: k shape {:?} does not match q shape {:?}",
+            k.dims(),
+            q.dims()
+        );
+    }
+    if (vb, vs, vh) != (b, s, h) {
+        crate::bail!(
+            "gdn_scan: v leading dims {:?} do not match q leading dims {:?}",
+            &v.dims()[..3],
+            &q.dims()[..3]
+        );
+    }
+    if (gb, gs, gh) != (b, s, h) {
+        crate::bail!(
+            "gdn_scan: g shape {:?} does not match [B, S, H] = [{b}, {s}, {h}]",
+            g.dims()
+        );
+    }
+    if (bb, bs, bh) != (b, s, h) {
+        crate::bail!(
+            "gdn_scan: beta shape {:?} does not match [B, S, H] = [{b}, {s}, {h}]",
+            beta.dims()
+        );
+    }
+    if (sb, sh, sk, sv) != (b, h, kd, vd) {
+        crate::bail!(
+            "gdn_scan: state0 shape {:?} does not match [B, H, K, V] = [{b}, {h}, {kd}, {vd}]",
+            state0.dims()
+        );
+    }
+    if kd == 0 || vd == 0 {
+        crate::bail!("gdn_scan: head dims K={kd}, V={vd} must be non-zero");
+    }
+    Ok((b, s, h, kd, vd))
+}
+
+fn to_host_f64(t: &Tensor) -> Result<Vec<f64>> {
+    t.detach()
+        .to_device(&crate::Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()
+}
+
+fn to_host_f32(t: &Tensor) -> Result<Vec<f32>> {
+    t.detach()
+        .to_device(&crate::Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()
+}
+
+fn from_host_f64(
+    data: Vec<f64>,
+    shape: impl Into<crate::Shape>,
+    dtype: DType,
+    dev: &crate::Device,
+) -> Result<Tensor> {
+    let t = Tensor::from_vec(data, shape, &crate::Device::Cpu)?;
+    let t = if dtype == DType::F64 {
+        t
+    } else {
+        t.to_dtype(dtype)?
+    };
+    if dev.is_cpu() {
+        Ok(t)
+    } else {
+        t.to_device(dev)
+    }
+}
+
+fn from_host_f32(
+    data: Vec<f32>,
+    shape: impl Into<crate::Shape>,
+    dtype: DType,
+    dev: &crate::Device,
+) -> Result<Tensor> {
+    let t = Tensor::from_vec(data, shape, &crate::Device::Cpu)?;
+    let t = if dtype == DType::F32 {
+        t
+    } else {
+        t.to_dtype(dtype)?
+    };
+    if dev.is_cpu() {
+        Ok(t)
+    } else {
+        t.to_device(dev)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gdn_scan_fwd_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    state0: &[f32],
+    b: usize,
+    s: usize,
+    h: usize,
+    kd: usize,
+    vd: usize,
+    apply_q_scale: bool,
+    save_states: bool,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let q_scale = if apply_q_scale {
+        1.0f32 / (kd as f32).sqrt()
+    } else {
+        1.0f32
+    };
+    let mut out = vec![0.0f32; b * s * h * vd];
+    let mut final_state = state0.to_vec();
+    let mut saved = if save_states {
+        vec![0.0f32; b * h * s * kd * vd]
+    } else {
+        Vec::new()
+    };
+
+    let kv = kd * vd;
+    for bi in 0..b {
+        for hi in 0..h {
+            let bh = bi * h + hi;
+            let st_off = bh * kv;
+            let st = &mut final_state[st_off..st_off + kv];
+
+            for t in 0..s {
+                if save_states {
+                    let save_off = (bh * s + t) * kv;
+                    saved[save_off..save_off + kv].copy_from_slice(st);
+                }
+                let gb_idx = (bi * s + t) * h + hi;
+                let decay = g[gb_idx].exp();
+                let beta_t = beta[gb_idx];
+                let qk_off = gb_idx * kd;
+                let v_off = gb_idx * vd;
+
+                for vi in 0..vd {
+                    let mut kv_mem = 0.0f32;
+                    for j in 0..kd {
+                        let idx = j * vd + vi;
+                        let sj = st[idx] * decay;
+                        st[idx] = sj;
+                        kv_mem += sj * k[qk_off + j];
+                    }
+                    let delta = (v[v_off + vi] - kv_mem) * beta_t;
+                    let mut y_t = 0.0f32;
+                    for j in 0..kd {
+                        let idx = j * vd + vi;
+                        let sj = st[idx] + k[qk_off + j] * delta;
+                        st[idx] = sj;
+                        y_t += sj * (q[qk_off + j] * q_scale);
+                    }
+                    out[v_off + vi] = y_t;
+                }
+            }
+        }
+    }
+
+    (out, final_state, saved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gdn_scan_fwd_f64(
+    q: &[f64],
+    k: &[f64],
+    v: &[f64],
+    g: &[f64],
+    beta: &[f64],
+    state0: &[f64],
+    b: usize,
+    s: usize,
+    h: usize,
+    kd: usize,
+    vd: usize,
+    apply_q_scale: bool,
+    save_states: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let q_scale = if apply_q_scale {
+        1.0f64 / (kd as f64).sqrt()
+    } else {
+        1.0f64
+    };
+    let mut out = vec![0.0f64; b * s * h * vd];
+    let mut final_state = state0.to_vec();
+    let mut saved = if save_states {
+        vec![0.0f64; b * h * s * kd * vd]
+    } else {
+        Vec::new()
+    };
+
+    let kv = kd * vd;
+    for bi in 0..b {
+        for hi in 0..h {
+            let bh = bi * h + hi;
+            let st_off = bh * kv;
+            let st = &mut final_state[st_off..st_off + kv];
+
+            for t in 0..s {
+                if save_states {
+                    let save_off = (bh * s + t) * kv;
+                    saved[save_off..save_off + kv].copy_from_slice(st);
+                }
+                let gb_idx = (bi * s + t) * h + hi;
+                let decay = g[gb_idx].exp();
+                let beta_t = beta[gb_idx];
+                let qk_off = gb_idx * kd;
+                let v_off = gb_idx * vd;
+
+                for vi in 0..vd {
+                    let mut kv_mem = 0.0f64;
+                    for j in 0..kd {
+                        let idx = j * vd + vi;
+                        let sj = st[idx] * decay;
+                        st[idx] = sj;
+                        kv_mem += sj * k[qk_off + j];
+                    }
+                    let delta = (v[v_off + vi] - kv_mem) * beta_t;
+                    let mut y_t = 0.0f64;
+                    for j in 0..kd {
+                        let idx = j * vd + vi;
+                        let sj = st[idx] + k[qk_off + j] * delta;
+                        st[idx] = sj;
+                        y_t += sj * (q[qk_off + j] * q_scale);
+                    }
+                    out[v_off + vi] = y_t;
+                }
+            }
+        }
+    }
+
+    (out, final_state, saved)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn gdn_scan_bwd_f64(
+    q: &[f64],
+    k: &[f64],
+    v: &[f64],
+    g: &[f64],
+    beta: &[f64],
+    saved_states: &[f64],
+    d_out: Option<&[f64]>,
+    d_state_final: Option<&[f64]>,
+    b: usize,
+    s: usize,
+    h: usize,
+    kd: usize,
+    vd: usize,
+    apply_q_scale: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let q_scale = if apply_q_scale {
+        1.0f64 / (kd as f64).sqrt()
+    } else {
+        1.0f64
+    };
+    let mut dq = vec![0.0f64; b * s * h * kd];
+    let mut dk = vec![0.0f64; b * s * h * kd];
+    let mut dv = vec![0.0f64; b * s * h * vd];
+    let mut dg = vec![0.0f64; b * s * h];
+    let mut dbeta = vec![0.0f64; b * s * h];
+    let mut dstate0 = vec![0.0f64; b * h * kd * vd];
+
+    let kv = kd * vd;
+    let mut ds = vec![0.0f64; kv];
+    let mut s_tilde = vec![0.0f64; kv];
+    let mut s_next = vec![0.0f64; kv];
+    let mut err = vec![0.0f64; vd];
+    let mut delta = vec![0.0f64; vd];
+    let mut d_delta = vec![0.0f64; vd];
+    let mut de = vec![0.0f64; vd];
+
+    for bi in 0..b {
+        for hi in 0..h {
+            let bh = bi * h + hi;
+            let st_off = bh * kv;
+            if let Some(dsf) = d_state_final {
+                ds.copy_from_slice(&dsf[st_off..st_off + kv]);
+            } else {
+                ds.fill(0.0);
+            }
+
+            for t in (0..s).rev() {
+                let save_off = (bh * s + t) * kv;
+                let s_t = &saved_states[save_off..save_off + kv];
+                let gb_idx = (bi * s + t) * h + hi;
+                let alpha = g[gb_idx].exp();
+                let beta_t = beta[gb_idx];
+                let qk_off = gb_idx * kd;
+                let v_off = gb_idx * vd;
+
+                // Reconstruct step-t intermediates from saved pre-step state S_t (zero division).
+                for idx in 0..kv {
+                    s_tilde[idx] = alpha * s_t[idx];
+                }
+                for vi in 0..vd {
+                    let mut kv_mem = 0.0f64;
+                    for j in 0..kd {
+                        kv_mem += s_tilde[j * vd + vi] * k[qk_off + j];
+                    }
+                    let e_vi = v[v_off + vi] - kv_mem;
+                    err[vi] = e_vi;
+                    delta[vi] = beta_t * e_vi;
+                }
+                for j in 0..kd {
+                    let kj = k[qk_off + j];
+                    for vi in 0..vd {
+                        let idx = j * vd + vi;
+                        s_next[idx] = s_tilde[idx] + kj * delta[vi];
+                    }
+                }
+
+                // Step 5 backward: y_t = S_{t+1}^T (q_scale * q_t).
+                if let Some(dout) = d_out {
+                    for j in 0..kd {
+                        let q_eff = q[qk_off + j] * q_scale;
+                        let mut dq_acc = 0.0f64;
+                        for vi in 0..vd {
+                            let idx = j * vd + vi;
+                            let dy = dout[v_off + vi];
+                            dq_acc += s_next[idx] * dy;
+                            ds[idx] += q_eff * dy;
+                        }
+                        dq[qk_off + j] = dq_acc * q_scale;
+                    }
+                }
+
+                // Step 4 backward: S_{t+1} = S_tilde + k_t * delta_t^T.
+                for vi in 0..vd {
+                    let mut dd_acc = 0.0f64;
+                    for j in 0..kd {
+                        dd_acc += ds[j * vd + vi] * k[qk_off + j];
+                    }
+                    d_delta[vi] = dd_acc;
+                }
+
+                // Step 3 backward: delta_t = beta_t * (v_t - kv_mem).
+                let mut dbeta_acc = 0.0f64;
+                for vi in 0..vd {
+                    dbeta_acc += d_delta[vi] * err[vi];
+                    let de_vi = beta_t * d_delta[vi];
+                    de[vi] = de_vi;
+                    dv[v_off + vi] = de_vi;
+                }
+                dbeta[gb_idx] = dbeta_acc;
+
+                // Step 4 + Step 2 backward for k_t: dk = dS_{t+1} delta - S_tilde de.
+                for j in 0..kd {
+                    let mut dk_acc = 0.0f64;
+                    for vi in 0..vd {
+                        let idx = j * vd + vi;
+                        dk_acc += ds[idx] * delta[vi] - s_tilde[idx] * de[vi];
+                    }
+                    dk[qk_off + j] = dk_acc;
+                }
+
+                // Step 2 + Step 1 backward for S_tilde, g_t, and S_t:
+                // dS_tilde = dS_{t+1} - k_t * de^T
+                // dg_t = <dS_tilde, S_tilde> = alpha * <dS_tilde, S_t>
+                // dS_t = alpha * dS_tilde
+                let mut dg_acc = 0.0f64;
+                for j in 0..kd {
+                    let kj = k[qk_off + j];
+                    for vi in 0..vd {
+                        let idx = j * vd + vi;
+                        let dst = ds[idx] - kj * de[vi];
+                        dg_acc += dst * s_tilde[idx];
+                        ds[idx] = alpha * dst;
+                    }
+                }
+                dg[gb_idx] = dg_acc;
+            }
+
+            dstate0[st_off..st_off + kv].copy_from_slice(&ds);
+        }
+    }
+
+    (dq, dk, dv, dg, dbeta, dstate0)
+}
+
+impl GdnScanBackend for CpuGdnScanBackend {
+    fn forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state0: &Tensor,
+        apply_q_scale: bool,
+        save_states: bool,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, s, h, kd, vd) = validate_gdn_shapes(q, k, v, g, beta, state0)?;
+        let dev = q.device();
+        let out_dtype = q.dtype();
+        let state_dtype = state0.dtype();
+        let use_f64 = q.dtype() == DType::F64
+            || k.dtype() == DType::F64
+            || v.dtype() == DType::F64
+            || g.dtype() == DType::F64
+            || beta.dtype() == DType::F64
+            || state0.dtype() == DType::F64;
+
+        if use_f64 {
+            let qv = to_host_f64(q)?;
+            let kv_in = to_host_f64(k)?;
+            let vv = to_host_f64(v)?;
+            let gv = to_host_f64(g)?;
+            let bv = to_host_f64(beta)?;
+            let s0v = to_host_f64(state0)?;
+            let (out_v, final_v, saved_v) = gdn_scan_fwd_f64(
+                &qv,
+                &kv_in,
+                &vv,
+                &gv,
+                &bv,
+                &s0v,
+                b,
+                s,
+                h,
+                kd,
+                vd,
+                apply_q_scale,
+                save_states,
+            );
+            let out = from_host_f64(out_v, (b, s, h, vd), out_dtype, dev)?;
+            let final_state = from_host_f64(final_v, (b, h, kd, vd), state_dtype, dev)?;
+            let saved = if save_states {
+                Tensor::from_vec(saved_v, (b, h, s, kd, vd), &crate::Device::Cpu)?
+            } else {
+                Tensor::zeros((0,), DType::F64, &crate::Device::Cpu)?
+            };
+            Ok((out, final_state, saved))
+        } else {
+            let qv = to_host_f32(q)?;
+            let kv_in = to_host_f32(k)?;
+            let vv = to_host_f32(v)?;
+            let gv = to_host_f32(g)?;
+            let bv = to_host_f32(beta)?;
+            let s0v = to_host_f32(state0)?;
+            let (out_v, final_v, saved_v) = gdn_scan_fwd_f32(
+                &qv,
+                &kv_in,
+                &vv,
+                &gv,
+                &bv,
+                &s0v,
+                b,
+                s,
+                h,
+                kd,
+                vd,
+                apply_q_scale,
+                save_states,
+            );
+            let out = from_host_f32(out_v, (b, s, h, vd), out_dtype, dev)?;
+            let final_state = from_host_f32(final_v, (b, h, kd, vd), state_dtype, dev)?;
+            let saved = if save_states {
+                Tensor::from_vec(saved_v, (b, h, s, kd, vd), &crate::Device::Cpu)?
+            } else {
+                Tensor::zeros((0,), DType::F32, &crate::Device::Cpu)?
+            };
+            Ok((out, final_state, saved))
+        }
+    }
+
+    fn backward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state0: &Tensor,
+        saved_states: &Tensor,
+        d_out: Option<&Tensor>,
+        d_state_final: Option<&Tensor>,
+        apply_q_scale: bool,
+    ) -> Result<GdnScanGrads> {
+        let (b, s, h, kd, vd) = validate_gdn_shapes(q, k, v, g, beta, state0)?;
+        if saved_states.dims() != [b, h, s, kd, vd] {
+            crate::bail!(
+                "gdn_scan_bwd: saved_states shape {:?} does not match [B, H, S, K, V] = [{b}, {h}, {s}, {kd}, {vd}]",
+                saved_states.dims()
+            );
+        }
+        if let Some(do_t) = d_out {
+            if do_t.dims() != [b, s, h, vd] {
+                crate::bail!(
+                    "gdn_scan_bwd: d_out shape {:?} does not match [B, S, H, V] = [{b}, {s}, {h}, {vd}]",
+                    do_t.dims()
+                );
+            }
+        }
+        if let Some(ds_t) = d_state_final {
+            if ds_t.dims() != [b, h, kd, vd] {
+                crate::bail!(
+                    "gdn_scan_bwd: d_state_final shape {:?} does not match [B, H, K, V] = [{b}, {h}, {kd}, {vd}]",
+                    ds_t.dims()
+                );
+            }
+        }
+
+        let qv = to_host_f64(q)?;
+        let kv_in = to_host_f64(k)?;
+        let vv = to_host_f64(v)?;
+        let gv = to_host_f64(g)?;
+        let bv = to_host_f64(beta)?;
+        let saved_v = to_host_f64(saved_states)?;
+        let dout_v = d_out.map(to_host_f64).transpose()?;
+        let dsf_v = d_state_final.map(to_host_f64).transpose()?;
+
+        let (dq_v, dk_v, dv_v, dg_v, dbeta_v, ds0_v) = gdn_scan_bwd_f64(
+            &qv,
+            &kv_in,
+            &vv,
+            &gv,
+            &bv,
+            &saved_v,
+            dout_v.as_deref(),
+            dsf_v.as_deref(),
+            b,
+            s,
+            h,
+            kd,
+            vd,
+            apply_q_scale,
+        );
+
+        Ok(GdnScanGrads {
+            dq: from_host_f64(dq_v, (b, s, h, kd), q.dtype(), q.device())?,
+            dk: from_host_f64(dk_v, (b, s, h, kd), k.dtype(), k.device())?,
+            dv: from_host_f64(dv_v, (b, s, h, vd), v.dtype(), v.device())?,
+            dg: from_host_f64(dg_v, (b, s, h), g.dtype(), g.device())?,
+            dbeta: from_host_f64(dbeta_v, (b, s, h), beta.dtype(), beta.device())?,
+            dstate0: from_host_f64(ds0_v, (b, h, kd, vd), state0.dtype(), state0.device())?,
+        })
+    }
+}
+
+fn attach_gdn_op(raw: Tensor, op: BackpropOp) -> Result<Tensor> {
+    if op.is_none() {
+        return Ok(raw);
+    }
+    let c = if raw.layout().start_offset() == 0 {
+        raw.contiguous()?
+    } else {
+        raw.force_contiguous()?
+    };
+    let storage = c.storage().try_clone(c.layout())?;
+    Ok(Tensor::from_storage(storage, c.shape().clone(), op, false))
+}
+
+/// Differentiable Gated DeltaNet recurrent scan with a pluggable [`GdnScanBackend`].
+///
+/// Computes the exact recurrence:
+/// - `S_tilde = exp(g_t) * S_t`
+/// - `kv_mem = S_tilde^T k_t`
+/// - `delta = (v_t - kv_mem) * beta_t`
+/// - `S_{t+1} = S_tilde + k_t delta^T`
+/// - `out_t = S_{t+1}^T (q_scale * q_t)`
+///
+/// Returns `(out, state_final)` where both outputs are wired into `hanzo-ml`'s autograd graph
+/// when any input tracks gradients. When no input tracks gradients, forward states are not saved.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_scan_with_backend(
+    backend: std::sync::Arc<dyn GdnScanBackend>,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state0: &Tensor,
+    apply_q_scale: bool,
+) -> Result<(Tensor, Tensor)> {
+    let track_grad = [q, k, v, g, beta, state0].iter().any(|t| t.track_op());
+    let (out_raw, state_raw, saved_states) =
+        backend.forward(q, k, v, g, beta, state0, apply_q_scale, track_grad)?;
+
+    if !track_grad {
+        return Ok((out_raw, state_raw));
+    }
+
+    let saved_detached = saved_states.detach();
+    let out_op = BackpropOp::new(&[q, k, v, g, beta, state0], |args| {
+        crate::op::Op::GdnScan {
+            q: args[0].clone(),
+            k: args[1].clone(),
+            v: args[2].clone(),
+            g: args[3].clone(),
+            beta: args[4].clone(),
+            state0: args[5].clone(),
+            saved_states: saved_detached.clone(),
+            apply_q_scale,
+            output: GdnScanOutput::Out,
+            backend: backend.clone(),
+        }
+    });
+    let state_op = BackpropOp::new(&[q, k, v, g, beta, state0], |args| {
+        crate::op::Op::GdnScan {
+            q: args[0].clone(),
+            k: args[1].clone(),
+            v: args[2].clone(),
+            g: args[3].clone(),
+            beta: args[4].clone(),
+            state0: args[5].clone(),
+            saved_states: saved_detached.clone(),
+            apply_q_scale,
+            output: GdnScanOutput::FinalState,
+            backend: backend.clone(),
+        }
+    });
+
+    let out = attach_gdn_op(out_raw, out_op)?;
+    let state_final = attach_gdn_op(state_raw, state_op)?;
+    Ok((out, state_final))
+}
+
+/// Differentiable Gated DeltaNet recurrent scan using [`CpuGdnScanBackend`].
+///
+/// - `q`, `k`: `[B, S, H, K]`
+/// - `v`: `[B, S, H, V]`
+/// - `g`, `beta`: `[B, S, H]`
+/// - `state0`: `[B, H, K, V]`
+/// - `apply_q_scale`: scales `q` by `1 / sqrt(K)` when `true`
+///
+/// Returns `(out: [B, S, H, V], state_final: [B, H, K, V])`, both end-to-end differentiable via
+/// `Tensor::backward()`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_scan(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state0: &Tensor,
+    apply_q_scale: bool,
+) -> Result<(Tensor, Tensor)> {
+    let backend: std::sync::Arc<dyn GdnScanBackend> = std::sync::Arc::new(CpuGdnScanBackend);
+    gdn_scan_with_backend(backend, q, k, v, g, beta, state0, apply_q_scale)
+}
+
+/// Standalone analytical reverse-mode adjoint for the Gated DeltaNet recurrent scan.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_scan_bwd(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state0: &Tensor,
+    saved_states: &Tensor,
+    d_out: Option<&Tensor>,
+    d_state_final: Option<&Tensor>,
+    apply_q_scale: bool,
+) -> Result<GdnScanGrads> {
+    CpuGdnScanBackend.backward(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state0,
+        saved_states,
+        d_out,
+        d_state_final,
+        apply_q_scale,
+    )
+}
