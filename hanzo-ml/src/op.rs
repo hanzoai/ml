@@ -187,6 +187,18 @@ pub enum Op {
         Tensor,
         std::sync::Arc<Box<dyn crate::CustomOp3 + Send + Sync>>,
     ),
+    GdnScan {
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        state0: Tensor,
+        saved_states: Tensor,
+        apply_q_scale: bool,
+        output: crate::gdn::GdnScanOutput,
+        backend: std::sync::Arc<dyn crate::gdn::GdnScanBackend>,
+    },
 }
 
 pub trait UnaryOpT {

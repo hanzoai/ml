@@ -102,6 +102,23 @@ impl Tensor {
                         track_grad |= tg;
                         nodes
                     }),
+                    Op::GdnScan {
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        state0,
+                        ..
+                    } => {
+                        let mut nodes = nodes;
+                        for arg in [q, k, v, g, beta, state0] {
+                            let (tg, next) = walk(arg, nodes, already_seen);
+                            track_grad |= tg;
+                            nodes = next;
+                        }
+                        nodes
+                    }
                     Op::Affine { arg, mul, .. } => {
                         if *mul == 0. {
                             nodes
@@ -619,6 +636,53 @@ impl Tensor {
                         }
                         if let Some(arg_grad3) = arg_grad3 {
                             grads.accumulate(arg3, &arg_grad3)?
+                        }
+                    }
+                    Op::GdnScan {
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        state0,
+                        saved_states,
+                        apply_q_scale,
+                        output,
+                        backend,
+                    } => {
+                        let (d_out, d_state_final) = match output {
+                            crate::gdn::GdnScanOutput::Out => (Some(&grad), None),
+                            crate::gdn::GdnScanOutput::FinalState => (None, Some(&grad)),
+                        };
+                        let gdn_grads = backend.backward(
+                            q,
+                            k,
+                            v,
+                            g,
+                            beta,
+                            state0,
+                            saved_states,
+                            d_out,
+                            d_state_final,
+                            *apply_q_scale,
+                        )?;
+                        if q.track_op() {
+                            grads.accumulate(q, &gdn_grads.dq)?;
+                        }
+                        if k.track_op() {
+                            grads.accumulate(k, &gdn_grads.dk)?;
+                        }
+                        if v.track_op() {
+                            grads.accumulate(v, &gdn_grads.dv)?;
+                        }
+                        if g.track_op() {
+                            grads.accumulate(g, &gdn_grads.dg)?;
+                        }
+                        if beta.track_op() {
+                            grads.accumulate(beta, &gdn_grads.dbeta)?;
+                        }
+                        if state0.track_op() {
+                            grads.accumulate(state0, &gdn_grads.dstate0)?;
                         }
                     }
                     Op::Unary(arg, UnaryOp::Sqr) => {
