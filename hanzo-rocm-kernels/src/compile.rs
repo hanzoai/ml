@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Single unified cache for compiled kernel modules.
 ///
@@ -115,15 +118,7 @@ impl KernelCache {
                 ))
             })?
         } else {
-            let binary = compile_kernel(name, source, &self.arch, &cache_file)?;
-            fs::write(&cache_file, &binary).map_err(|e| {
-                KernelError::Io(format!(
-                    "Failed to write cache file {}: {}",
-                    cache_file.display(),
-                    e
-                ))
-            })?;
-            binary
+            compile_kernel(name, source, &self.arch, &cache_file)?
         };
 
         // Load module from binary
@@ -274,10 +269,16 @@ fn compile_kernel(
 ) -> Result<Vec<u8>, KernelError> {
     let temp_dir = std::env::temp_dir();
     let source_hash = compute_source_hash(source);
-    let source_file = temp_dir.join(format!("hanzo_{}_{}.hip", name, source_hash));
-    let obj_file = temp_dir.join(format!("hanzo_{}_{}.o", name, source_hash));
-    let fatbin_file = temp_dir.join(format!("hanzo_{}_{}.fatbin", name, source_hash));
-    let hsaco_file = temp_dir.join(format!("hanzo_{}_{}.hsaco", name, source_hash));
+    let unique = format!(
+        "{}_{}_{}",
+        source_hash,
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let source_file = temp_dir.join(format!("hanzo_{}_{}.hip", name, unique));
+    let obj_file = temp_dir.join(format!("hanzo_{}_{}.o", name, unique));
+    let fatbin_file = temp_dir.join(format!("hanzo_{}_{}.fatbin", name, unique));
+    let hsaco_file = temp_dir.join(format!("hanzo_{}_{}.hsaco", name, unique));
 
     // Clean up temp files on any error
     let _cleanup = TempFileCleanup {
@@ -365,14 +366,25 @@ fn compile_kernel(
         ))
     })?;
 
-    // Write to cache location
-    fs::write(output_path, &binary).map_err(|e| {
+    // Atomically write to cache location (content-addressed, safe under parallel compiles).
+    let tmp_cache = output_path.with_extension(format!("cso.tmp.{unique}"));
+    fs::write(&tmp_cache, &binary).map_err(|e| {
         KernelError::Io(format!(
-            "Failed to write cache file {}: {}",
-            output_path.display(),
+            "Failed to write temp cache file {}: {}",
+            tmp_cache.display(),
             e
         ))
     })?;
+    if let Err(e) = fs::rename(&tmp_cache, output_path) {
+        let _ = fs::remove_file(&tmp_cache);
+        if !output_path.exists() {
+            return Err(KernelError::Io(format!(
+                "Failed to move cache file to {}: {}",
+                output_path.display(),
+                e
+            )));
+        }
+    }
 
     Ok(binary)
 }
