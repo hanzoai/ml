@@ -77,7 +77,7 @@ name = "flash-metal-check"
 path = "src/flash_metal_check.rs"
 required-features = ["metal"]
 
-# Our fork of the one cubecl crate we had to fix, vendored at its crates.io version so the diff is
+# CubeCL compiler and runtime fixes, vendored at their crates.io versions so the diff is
 # reviewable in-tree (`diff -r` against the registry copy shows only `HANZO PATCH` hunks):
 #   - bitcast-of-literal: `f32::reinterpret(<constant>)` lowered to a reference cast of an rvalue,
 #     which MSL rejects ("reinterpret_cast from rvalue to reference type"), so any DSL kernel using
@@ -85,3 +85,5 @@ required-features = ["metal"]
 # hanzo-ml consumes the generated artifacts (kernel-gen), not cubecl, so only this workspace needs it.
 [patch.crates-io]
 cubecl-cpp = { path = "vendor/cubecl-cpp" }
+# HANZO PATCH: avoid global spin barriers in the CPU reference backend.
+cubecl-cpu = { path = "vendor/cubecl-cpu" }

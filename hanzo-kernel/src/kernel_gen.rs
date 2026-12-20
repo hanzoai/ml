@@ -1709,7 +1709,12 @@ fn zen6_specs<R: Runtime>() -> Vec<Spec<R>> {
     ]
 }
 
-#[allow(dead_code)]
+#[cfg(any(
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 fn dflash2_qsa_specs<R: Runtime>() -> Vec<Spec<R>> {
     use hanzo_kernel::dflash2_qsa::{
         dflash2_block_conv_run, dflash2_greedy_walk_run, dflash2_topk_run, gdn_scan_trail_io_run,
