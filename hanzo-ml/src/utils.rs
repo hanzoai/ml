@@ -301,7 +301,7 @@ impl BarrierPool {
         if n_items == 0 {
             return;
         }
-        if IN_BARRIER_POOL.with(|f| f.get()) {
+        if n_items == 1 || IN_BARRIER_POOL.with(|f| f.get()) {
             f(0..n_items);
             return;
         }
@@ -318,8 +318,9 @@ impl BarrierPool {
         if n_items == 0 {
             return;
         }
-        // nested use from a worker would deadlock on the call lock; run inline instead
-        if IN_BARRIER_POOL.with(|f| f.get()) {
+        // Single-item work and nested use from a worker run inline to avoid waking the pool
+        // (and to prevent deadlock on `call_lock` when nested).
+        if n_items == 1 || IN_BARRIER_POOL.with(|f| f.get()) {
             f(0..n_items);
             return;
         }
@@ -497,13 +498,33 @@ fn linux_parse_cpu_list(mask: &str) -> Option<Vec<usize>> {
     (!cpus.is_empty()).then_some(cpus)
 }
 
+/// Select big/performance CPU indices from `(cpu_idx, capacity)` pairs.
+///
+/// Uses a 70% peak-capacity threshold so 3-cluster Armv9.2 SoCs (e.g. CIX Sky1:
+/// 4x A720 @ 1024 + 4x A720 @ ~850 + 4x A520 @ ~450) retain all big cores while
+/// excluding little/efficiency cores. Returns `None` on homogeneous topologies.
+#[cfg(any(target_os = "linux", test))]
+fn select_preferred_cpus(cpus: &[(usize, usize)]) -> Option<Vec<usize>> {
+    if cpus.len() < 2 {
+        return None;
+    }
+    let min = cpus.iter().map(|&(_, cap)| cap).min()?;
+    let max = cpus.iter().map(|&(_, cap)| cap).max()?;
+    if max == 0 || min * 10 >= max * 7 {
+        return None;
+    }
+    let total_cpus = cpus.len();
+    let mut preferred = cpus
+        .iter()
+        .filter(|&&(_, cap)| cap * 10 >= max * 7)
+        .map(|&(idx, _)| idx)
+        .collect::<Vec<_>>();
+    preferred.sort_unstable();
+    (!preferred.is_empty() && preferred.len() < total_cpus).then_some(preferred)
+}
+
 #[cfg(target_os = "linux")]
 fn linux_detect_preferred_cpus() -> Option<Vec<usize>> {
-    struct Cpu {
-        idx: usize,
-        capacity: usize,
-    }
-
     let mut cpus = Vec::new();
     for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
         let cpu_name = entry.file_name();
@@ -520,24 +541,9 @@ fn linux_detect_preferred_cpus() -> Option<Vec<usize>> {
             .trim()
             .parse::<usize>()
             .ok()?;
-        cpus.push(Cpu { idx, capacity });
+        cpus.push((idx, capacity));
     }
-    if cpus.len() < 2 {
-        return None;
-    }
-    let min = cpus.iter().map(|cpu| cpu.capacity).min()?;
-    let max = cpus.iter().map(|cpu| cpu.capacity).max()?;
-    if max == 0 || min * 10 >= max * 9 {
-        return None;
-    }
-    let total_cpus = cpus.len();
-    let mut preferred = cpus
-        .iter()
-        .filter(|cpu| cpu.capacity * 10 >= max * 9)
-        .map(|cpu| cpu.idx)
-        .collect::<Vec<_>>();
-    preferred.sort_unstable();
-    (preferred.len() < total_cpus).then_some(preferred)
+    select_preferred_cpus(&cpus)
 }
 
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -665,6 +671,48 @@ mod env_tests {
             std::env::remove_var(ml_k);
             std::env::remove_var(hz_k);
         }
+    }
+}
+
+#[cfg(test)]
+mod cpu_topology_tests {
+    use super::select_preferred_cpus;
+
+    #[test]
+    fn prefers_all_big_clusters_on_three_cluster_arm64() {
+        // CIX Sky1-style 4x A720 high + 4x A720 mid + 4x A520 little
+        let sky1: Vec<(usize, usize)> = vec![
+            (0, 450),
+            (1, 450),
+            (2, 450),
+            (3, 450),
+            (4, 860),
+            (5, 860),
+            (6, 860),
+            (7, 860),
+            (8, 1024),
+            (9, 1024),
+            (10, 1024),
+            (11, 1024),
+        ];
+        assert_eq!(select_preferred_cpus(&sky1), Some(vec![4, 5, 6, 7, 8, 9, 10, 11]));
+
+        // 2-cluster 4+4 big.LITTLE
+        let two_cluster: Vec<(usize, usize)> = vec![
+            (0, 420),
+            (1, 420),
+            (2, 420),
+            (3, 420),
+            (4, 1024),
+            (5, 1024),
+            (6, 1024),
+            (7, 1024),
+        ];
+        assert_eq!(select_preferred_cpus(&two_cluster), Some(vec![4, 5, 6, 7]));
+
+        // Homogeneous
+        let homo: Vec<(usize, usize)> = (0..8).map(|i| (i, 1024)).collect();
+        assert_eq!(select_preferred_cpus(&homo), None);
     }
 }
 

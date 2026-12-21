@@ -2876,12 +2876,14 @@ pub(crate) fn matmul_q4k_x8(
         let repacked_ptr = repacked.as_ptr() as usize;
         let x8_block_bytes = std::mem::size_of::<BlockQ4Kx8>();
 
-        // equal-sized gemv units: a static split skips the shared cursor, which costs
-        // several us per small decode matmul
+        // On macOS (homogeneous P-cores), static split skips the shared cursor.
+        // On Linux/other OSes (e.g. heterogeneous big.LITTLE Arm64 like CIX Sky1 8+4,
+        // especially under ACPI without cpu_capacity), dynamic chunking lets fast big cores
+        // absorb work instead of stalling at the barrier behind slow little cores.
         if m == 1 {
             let lhs_row_ptr = lhs_b.as_ptr() as usize;
             let dst_row_ptr = dst.as_mut_ptr() as usize;
-            pool.execute_static(n_groups, |range| {
+            let run_range = |range: std::ops::Range<usize>| {
                 let lhs_row: &[BlockQ8K] = unsafe {
                     std::slice::from_raw_parts(lhs_row_ptr as *const BlockQ8K, k_in_blocks)
                 };
@@ -2898,7 +2900,11 @@ pub(crate) fn matmul_q4k_x8(
                         std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
                     }
                 }
-            });
+            };
+            #[cfg(target_os = "macos")]
+            pool.execute_static(n_groups, run_range);
+            #[cfg(not(target_os = "macos"))]
+            pool.execute_chunked(n_groups, run_range);
             return Ok(());
         }
 
@@ -2907,7 +2913,7 @@ pub(crate) fn matmul_q4k_x8(
             let lhs_row_ptr = lhs_row.as_ptr() as usize;
             let dst_row_ptr = dst[row_idx * n..(row_idx + 1) * n].as_mut_ptr() as usize;
 
-            pool.execute_static(n_groups, |range| {
+            let run_range = |range: std::ops::Range<usize>| {
                 let lhs_row: &[BlockQ8K] = unsafe {
                     std::slice::from_raw_parts(lhs_row_ptr as *const BlockQ8K, k_in_blocks)
                 };
@@ -2924,7 +2930,11 @@ pub(crate) fn matmul_q4k_x8(
                         std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
                     }
                 }
-            });
+            };
+            #[cfg(target_os = "macos")]
+            pool.execute_static(n_groups, run_range);
+            #[cfg(not(target_os = "macos"))]
+            pool.execute_chunked(n_groups, run_range);
         }
 
         Ok(())

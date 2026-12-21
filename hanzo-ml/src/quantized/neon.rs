@@ -3636,6 +3636,26 @@ pub(crate) fn vec_dot_q5k_q8k(n: usize, xs: &[BlockQ5K], ys: &[BlockQ8K]) -> f32
 
 #[inline(always)]
 pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu::features::get().dotprod {
+            // SAFETY: runtime feature check above guarantees `dotprod` (`sdot`) is present,
+            // and marking the inner kernel with `#[target_feature(enable = "dotprod")]` lets
+            // LLVM inline `vdotq_s32` instead of emitting out-of-line calls on Linux aarch64.
+            return unsafe { vec_dot_q4k_q8k_dotprod(n, xs, ys) };
+        }
+    }
+    vec_dot_q4k_q8k_impl(n, xs, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q4k_q8k_dotprod(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
+    vec_dot_q4k_q8k_impl(n, xs, ys)
+}
+
+#[inline(always)]
+fn vec_dot_q4k_q8k_impl(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32 {
     debug_assert!(
         n.is_multiple_of(QK_K),
         "vec_dot_q4k_q8k: {n} is not divisible by {QK_K}"
@@ -3718,6 +3738,39 @@ pub(crate) fn vec_dot_q4k_q8k(n: usize, xs: &[BlockQ4K], ys: &[BlockQ8K]) -> f32
 /// Four Q4K dot products sharing one Q8K load.
 #[inline(always)]
 pub(crate) fn vec_dot_4_q4k_q8k(
+    n: usize,
+    xs0: &[BlockQ4K],
+    xs1: &[BlockQ4K],
+    xs2: &[BlockQ4K],
+    xs3: &[BlockQ4K],
+    ys: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu::features::get().dotprod {
+            // SAFETY: runtime feature check above guarantees `dotprod` (`sdot`) is present,
+            // allowing LLVM to inline `vdotq_s32_pair` on Linux aarch64 default targets.
+            return unsafe { vec_dot_4_q4k_q8k_dotprod(n, xs0, xs1, xs2, xs3, ys) };
+        }
+    }
+    vec_dot_4_q4k_q8k_impl(n, xs0, xs1, xs2, xs3, ys)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_4_q4k_q8k_dotprod(
+    n: usize,
+    xs0: &[BlockQ4K],
+    xs1: &[BlockQ4K],
+    xs2: &[BlockQ4K],
+    xs3: &[BlockQ4K],
+    ys: &[BlockQ8K],
+) -> (f32, f32, f32, f32) {
+    vec_dot_4_q4k_q8k_impl(n, xs0, xs1, xs2, xs3, ys)
+}
+
+#[inline(always)]
+fn vec_dot_4_q4k_q8k_impl(
     n: usize,
     xs0: &[BlockQ4K],
     xs1: &[BlockQ4K],
