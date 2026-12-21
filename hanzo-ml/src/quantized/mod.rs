@@ -1728,6 +1728,35 @@ impl QTensor {
                     QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), device, dtype)
                 })
             }
+            // Native aarch64 CPU MoE: route straight into `indexed_gemv` (cached repacked
+            // BlockQ4Kx8 / BlockQ6Kx8 / BlockQ8_0x4 + NEON dotprod/i8mm + single BarrierPool
+            // dispatch) instead of falling through to `moe_grouped_per_expert`, which copies every
+            // active expert into a fresh QTensor, repacks it single-threaded from scratch, and
+            // immediately drops it on every decode token.
+            #[cfg(target_arch = "aarch64")]
+            QStorage::Cpu(_) if x.device().is_cpu() => {
+                let x_contig = if x.is_contiguous() {
+                    None
+                } else {
+                    Some(x.contiguous()?)
+                };
+                let x_ref = x_contig.as_ref().unwrap_or(x);
+                if let Some(out) = self.indexed_gemv(x_ref, ids)? {
+                    return Ok(out);
+                }
+                let (e_cnt, n, k) = self.shape().dims3()?;
+                let dtype = self.storage.dtype();
+                let all_bytes = self.data()?;
+                let expert_bytes = all_bytes.len() / e_cnt;
+                moe_grouped_per_expert(x, ids, n, k, |eid, device| {
+                    let off = eid as usize * expert_bytes;
+                    QStorage::from_data(
+                        std::borrow::Cow::Borrowed(&all_bytes[off..off + expert_bytes]),
+                        device,
+                        dtype,
+                    )
+                })
+            }
             _ => {
                 // CPU / non-CUDA fallback: per-expert quantized matmul. The packed expert bank
                 // [E, n, k] is sliced into equal, contiguous per-expert quantized blocks; for
@@ -3309,7 +3338,10 @@ impl QTensor {
         #[cfg(target_arch = "aarch64")]
         {
             if !x.device().is_cpu()
-                || !matches!(x.dtype(), crate::DType::F32 | crate::DType::BF16)
+                || !matches!(
+                    x.dtype(),
+                    crate::DType::F32 | crate::DType::F16 | crate::DType::BF16
+                )
                 || !x.is_contiguous()
             {
                 return Ok(None);
@@ -3343,13 +3375,21 @@ impl QTensor {
             let offset = x.layout().start_offset();
             let n_rows = batch * x_t;
             let widened;
-            let lhs: &[f32] = if x.dtype() == crate::DType::BF16 {
-                let bslice = cpu.as_slice::<half::bf16>()?;
-                widened = widen_bf16(&bslice[offset..offset + n_rows * k]);
-                &widened
-            } else {
-                let slice = cpu.as_slice::<f32>()?;
-                &slice[offset..offset + n_rows * k]
+            let lhs: &[f32] = match x.dtype() {
+                crate::DType::BF16 => {
+                    let bslice = cpu.as_slice::<half::bf16>()?;
+                    widened = widen_bf16(&bslice[offset..offset + n_rows * k]);
+                    &widened
+                }
+                crate::DType::F16 => {
+                    let fslice = cpu.as_slice::<f16>()?;
+                    widened = widen_f16(&fslice[offset..offset + n_rows * k]);
+                    &widened
+                }
+                _ => {
+                    let slice = cpu.as_slice::<f32>()?;
+                    &slice[offset..offset + n_rows * k]
+                }
             };
             let mut dst = vec![0f32; batch * topk * n_out];
             let ok = repack::try_indexed_gemv(
@@ -3369,10 +3409,10 @@ impl QTensor {
                 return Ok(None);
             }
             let out = Tensor::from_vec(dst, (batch, topk, n_out), &crate::Device::Cpu)?;
-            if x.dtype() == crate::DType::BF16 {
-                Ok(Some(out.to_dtype(crate::DType::BF16)?))
-            } else {
-                Ok(Some(out))
+            match x.dtype() {
+                crate::DType::BF16 => Ok(Some(out.to_dtype(crate::DType::BF16)?)),
+                crate::DType::F16 => Ok(Some(out.to_dtype(crate::DType::F16)?)),
+                _ => Ok(Some(out)),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -3413,6 +3453,44 @@ fn narrow_bf16(src: &[f32]) -> Vec<half::bf16> {
             let hi = src.len().min(lo + WIDEN_CHUNK);
             for (i, v) in src[lo..hi].iter().enumerate() {
                 unsafe { *out_ptr.add(lo + i) = half::bf16::from_f32(*v) };
+            }
+        }
+    });
+    // SAFETY: every element written by exactly one unit.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
+fn widen_f16(src: &[f16]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(src.len());
+    let out_ptr = out.as_mut_ptr() as usize;
+    let n_units = src.len().div_ceil(WIDEN_CHUNK);
+    crate::utils::barrier_pool().execute_chunked(n_units, |range| {
+        let out_ptr = out_ptr as *mut f32;
+        for unit in range {
+            let lo = unit * WIDEN_CHUNK;
+            let hi = src.len().min(lo + WIDEN_CHUNK);
+            for (i, v) in src[lo..hi].iter().enumerate() {
+                unsafe { *out_ptr.add(lo + i) = v.to_f32() };
+            }
+        }
+    });
+    // SAFETY: every element written by exactly one unit.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
+fn narrow_f16(src: &[f32]) -> Vec<f16> {
+    let mut out: Vec<f16> = Vec::with_capacity(src.len());
+    let out_ptr = out.as_mut_ptr() as usize;
+    let n_units = src.len().div_ceil(WIDEN_CHUNK);
+    crate::utils::barrier_pool().execute_chunked(n_units, |range| {
+        let out_ptr = out_ptr as *mut f16;
+        for unit in range {
+            let lo = unit * WIDEN_CHUNK;
+            let hi = src.len().min(lo + WIDEN_CHUNK);
+            for (i, v) in src[lo..hi].iter().enumerate() {
+                unsafe { *out_ptr.add(lo + i) = f16::from_f32(*v) };
             }
         }
     });
@@ -3485,16 +3563,27 @@ impl crate::CustomOp1 for QTensor {
                 Ok((crate::CpuStorage::F32(dst_storage), dst_shape))
             }
             DType::F16 => {
+                // Widen to f32 once and take the multi-threaded repacked path (same as BF16),
+                // avoiding the single-threaded un-repacked `matmul_t_f16` fallback; output stays f16.
                 let slice = storage.as_slice::<f16>()?;
                 let slice =
                     &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
-                let mut dst_storage = vec![f16::ZERO; dst_shape.elem_count()];
-                self_storage.matmul_t_f16(
-                    (dst_shape.elem_count() / n, k, n),
-                    slice,
+                let lhs = widen_f16(slice);
+                let mut dst_storage = vec![0f32; dst_shape.elem_count()];
+
+                let mkn = (dst_shape.elem_count() / n, k, n);
+                let used_packed = repack::try_matmul_f32(
+                    self_storage.as_ref(),
+                    &self.repacked_qs,
+                    mkn,
+                    &lhs,
                     &mut dst_storage,
                 )?;
-                Ok((crate::CpuStorage::F16(dst_storage), dst_shape))
+                if !used_packed {
+                    self_storage.matmul_t(mkn, &lhs, &mut dst_storage)?;
+                }
+                let dst: Vec<f16> = narrow_f16(&dst_storage);
+                Ok((crate::CpuStorage::F16(dst), dst_shape))
             }
             DType::BF16 => {
                 // widen to f32 once and take the repacked path; output stays bf16

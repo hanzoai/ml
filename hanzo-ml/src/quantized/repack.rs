@@ -488,8 +488,11 @@ fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
     debug_assert_eq!(blocks.len() % n, 0);
     let k_blocks = blocks.len() / n;
     let n_groups = n / 8;
-    let mut packed = Vec::with_capacity(n_groups * k_blocks);
-    for g in 0..n_groups {
+    let total = n_groups * k_blocks;
+    let mut packed: Vec<BlockQ4Kx8> = Vec::with_capacity(total);
+    let packed_ptr = packed.as_mut_ptr() as usize;
+    let pack_group = |g: usize| {
+        let dst_base = (packed_ptr as *mut BlockQ4Kx8).wrapping_add(g * k_blocks);
         for b in 0..k_blocks {
             let src: [&BlockQ4K; 8] = std::array::from_fn(|i| &blocks[(g * 8 + i) * k_blocks + b]);
             let mut p = BlockQ4Kx8 {
@@ -510,9 +513,22 @@ fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
                     .copy_from_slice(&src[src_id].qs[src_offset..src_offset + 8]);
             }
             pack_k_scale_min_x8(&src.map(|s| &s.scales), &mut p.scales);
-            packed.push(p);
+            unsafe { dst_base.add(b).write(p) };
+        }
+    };
+    if n_groups >= 64 {
+        crate::utils::barrier_pool().execute_chunked(n_groups, |range| {
+            for g in range {
+                pack_group(g);
+            }
+        });
+    } else {
+        for g in 0..n_groups {
+            pack_group(g);
         }
     }
+    // SAFETY: every slot in 0..n_groups*k_blocks is written exactly once above.
+    unsafe { packed.set_len(total) };
     packed
 }
 
@@ -917,62 +933,72 @@ macro_rules! define_indexed_gemv {
                 return;
             };
 
-            // quantize each distinct lhs row once
-            let mut lhs_q: Vec<$lhs_blk> = Vec::with_capacity(n_rows * k_in_blocks);
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                lhs_q.set_len(n_rows * k_in_blocks)
-            };
-            let lhs_q_ptr = lhs_q.as_mut_ptr() as usize;
-            let pool = crate::utils::barrier_pool();
-            pool.execute_chunked(n_rows, |range| {
-                let lhs_q_ptr = lhs_q_ptr as *mut $lhs_blk;
-                for r in range {
-                    let row = &lhs[r * k..(r + 1) * k];
-                    let out = unsafe {
-                        std::slice::from_raw_parts_mut(lhs_q_ptr.add(r * k_in_blocks), k_in_blocks)
-                    };
-                    <$lhs_blk>::from_float(row, out);
+            // quantize each distinct lhs row once into a reused thread-local scratch buffer
+            thread_local! {
+                static INDEXED_LHS_SCRATCH: std::cell::RefCell<Vec<u64>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let elem_size = std::mem::size_of::<$lhs_blk>();
+            let required_len = (n_rows * k_in_blocks * elem_size).div_ceil(8);
+            INDEXED_LHS_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < required_len {
+                    scratch.resize(required_len, 0);
                 }
-            });
-
-            let groups_per_expert = n_out / $w;
-            let n_pairs = ids.len();
-            let total_units = n_pairs * groups_per_expert;
-            let packed_ptr = packed.as_ptr() as usize;
-            let lhs_q_ptr = lhs_q.as_ptr() as usize;
-            let dst_ptr = dst.as_mut_ptr() as usize;
-            let blk_bytes = std::mem::size_of::<$blk>();
-
-            pool.execute_chunked(total_units, |range| {
-                let packed_ptr = packed_ptr as *const u8;
-                let lhs_q_ptr = lhs_q_ptr as *const $lhs_blk;
-                let dst_ptr = dst_ptr as *mut f32;
-                for unit in range {
-                    let pair = unit / groups_per_expert;
-                    let g = unit % groups_per_expert;
-                    let expert = ids[pair] as usize;
-                    // x may carry one row per token (shared across that token's experts)
-                    let row = if n_rows == n_pairs { pair } else { pair / topk };
-                    let lhs_row = unsafe {
-                        std::slice::from_raw_parts(lhs_q_ptr.add(row * k_in_blocks), k_in_blocks)
-                    };
-                    let group_global = expert * groups_per_expert + g;
-                    let xs = unsafe {
-                        std::slice::from_raw_parts(
-                            packed_ptr.add(group_global * k_in_blocks * blk_bytes) as *const $blk,
-                            k_in_blocks,
-                        )
-                    };
-                    let r = $kernel(k, xs, lhs_row);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            r.as_ptr(),
-                            dst_ptr.add(pair * n_out + g * $w),
-                            $w,
-                        );
+                let lhs_q_ptr = scratch.as_mut_ptr() as *mut $lhs_blk as usize;
+                let pool = crate::utils::barrier_pool();
+                pool.execute_chunked(n_rows, |range| {
+                    let lhs_q_ptr = lhs_q_ptr as *mut $lhs_blk;
+                    for r in range {
+                        let row = &lhs[r * k..(r + 1) * k];
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                lhs_q_ptr.add(r * k_in_blocks),
+                                k_in_blocks,
+                            )
+                        };
+                        <$lhs_blk>::from_float(row, out);
                     }
-                }
+                });
+
+                let groups_per_expert = n_out / $w;
+                let n_pairs = ids.len();
+                let total_units = n_pairs * groups_per_expert;
+                let packed_ptr = packed.as_ptr() as usize;
+                let dst_ptr = dst.as_mut_ptr() as usize;
+                let blk_bytes = std::mem::size_of::<$blk>();
+
+                pool.execute_chunked(total_units, |range| {
+                    let packed_ptr = packed_ptr as *const u8;
+                    let lhs_q_ptr = lhs_q_ptr as *const $lhs_blk;
+                    let dst_ptr = dst_ptr as *mut f32;
+                    for unit in range {
+                        let pair = unit / groups_per_expert;
+                        let g = unit % groups_per_expert;
+                        let expert = ids[pair] as usize;
+                        // x may carry one row per token (shared across that token's experts)
+                        let row = if n_rows == n_pairs { pair } else { pair / topk };
+                        let lhs_row = unsafe {
+                            std::slice::from_raw_parts(lhs_q_ptr.add(row * k_in_blocks), k_in_blocks)
+                        };
+                        let group_global = expert * groups_per_expert + g;
+                        let xs = unsafe {
+                            std::slice::from_raw_parts(
+                                packed_ptr.add(group_global * k_in_blocks * blk_bytes)
+                                    as *const $blk,
+                                k_in_blocks,
+                            )
+                        };
+                        let r = $kernel(k, xs, lhs_row);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                r.as_ptr(),
+                                dst_ptr.add(pair * n_out + g * $w),
+                                $w,
+                            );
+                        }
+                    }
+                });
             });
         }
     };

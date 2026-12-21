@@ -1897,6 +1897,87 @@ fn indexed_gemv_matches_reference() -> Result<()> {
     Ok(())
 }
 
+// QTensor::indexed_moe_forward on CPU must route through the cached repacked NEON dotprod/i8mm
+// `indexed_gemv` path on aarch64 and match dequantize + matmul across F32/F16/BF16, decode (t=1),
+// prefill (t>1), and non-contiguous inputs.
+#[test]
+fn indexed_moe_forward_cpu_q4k_matches_reference() -> Result<()> {
+    let dev = Device::Cpu;
+    let (n_experts, n_out, k) = (8usize, 64usize, 512usize);
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+        let w = Tensor::rand(-1f32, 1f32, (n_experts, n_out, k), &dev)?;
+        let qt = quantized::QTensor::quantize(&w, dtype)?;
+        let wref = qt.dequantize(&dev)?;
+        for (act_dtype, tol) in [
+            (DType::F32, 5e-2f32),
+            (DType::F16, 6e-2f32),
+            (DType::BF16, 8e-2f32),
+        ] {
+            for (batch, topk, x_t) in [(1usize, 4usize, 1usize), (1, 4, 4), (10, 4, 1)] {
+                let x = Tensor::rand(-1f32, 1f32, (batch, x_t, k), &dev)?.to_dtype(act_dtype)?;
+                let ids_v: Vec<u32> = (0..batch * topk)
+                    .map(|i| ((i * 5 + 3) % n_experts) as u32)
+                    .collect();
+                let ids = Tensor::from_vec(ids_v.clone(), (batch, topk), &dev)?;
+                let got = qt.indexed_moe_forward(&x, &ids)?;
+                assert_eq!(got.dtype(), act_dtype);
+                let got_f32 = got.to_dtype(DType::F32)?;
+                let x_f32 = x.to_dtype(DType::F32)?;
+                for b in 0..batch {
+                    for t in 0..topk {
+                        let e = ids_v[b * topk + t] as usize;
+                        let xr = x_f32
+                            .narrow(0, b, 1)?
+                            .narrow(1, t.min(x_t - 1), 1)?
+                            .squeeze(0)?;
+                        let we = wref.narrow(0, e, 1)?.squeeze(0)?;
+                        let want = xr.matmul(&we.t()?)?.squeeze(0)?;
+                        let g = got_f32
+                            .narrow(0, b, 1)?
+                            .narrow(1, t, 1)?
+                            .squeeze(0)?
+                            .squeeze(0)?;
+                        let diff = (&g - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                        let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+                        assert!(
+                            diff / scale < tol,
+                            "{dtype:?} act={act_dtype:?} b={b} t={t}: rel diff {}",
+                            diff / scale
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// QTensor::cpu_fwd for DType::F16 must use the multi-threaded repacked Q4_K path and match F32.
+#[test]
+fn q4k_f16_cpu_matmul_matches_f32() -> Result<()> {
+    let dev = Device::Cpu;
+    let (m, k, n) = (1usize, 512usize, 128usize);
+    let w = Tensor::rand(-1f32, 1f32, (n, k), &dev)?;
+    let qt = quantized::QTensor::quantize(&w, GgmlDType::Q4K)?;
+    let qm = quantized::QMatMul::from_qtensor(qt)?;
+    let x_f32 = Tensor::rand(-1f32, 1f32, (m, k), &dev)?;
+    let x_f16 = x_f32.to_dtype(DType::F16)?;
+    let y_f32 = qm.forward(&x_f32)?;
+    let y_f16 = qm.forward(&x_f16)?;
+    assert_eq!(y_f16.dtype(), DType::F16);
+    let diff = (&y_f16.to_dtype(DType::F32)? - &y_f32)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    let scale = y_f32.abs()?.max_all()?.to_scalar::<f32>()?.max(1.0);
+    assert!(
+        diff / scale < 2e-2,
+        "q4k f16 vs f32 rel diff {}",
+        diff / scale
+    );
+    Ok(())
+}
+
 #[test]
 fn bf16_lhs_matmul_matches_f32() -> Result<()> {
     let dev = Device::Cpu;

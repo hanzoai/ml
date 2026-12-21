@@ -191,6 +191,7 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "softmax_rows" => include_bytes!("vulkan/spv/softmax_rows_blk.spv"),
         "rms_norm" => include_bytes!("vulkan/spv/rms_norm_blk.spv"),
         "rope" => spv!("rope"),
+        "rope_i" => spv!("rope_i"),
         "rope_norm" => spv!("rope_norm"),
         "add_rmsnorm" => include_bytes!("vulkan/spv/add_rmsnorm_blk.spv"),
         "sin" => spv!("sin"),
@@ -8884,6 +8885,49 @@ impl VulkanStorage {
             &push_u32(&[b as u32, h as u32, t as u32, d as u32, unbatched]),
             Self::groups_1d(pairs),
         )?;
+        Ok(out)
+    }
+
+    // Interleaved rotary embedding (hanzo-nn "rotary-emb-int"). `self`=src [b,h,t,d],
+    // cos/sin [t,d/2] (shared across batch) or [b,t,d/2] (per-batch).
+    pub fn rope_i(
+        &self,
+        layout: &Layout,
+        cos: &VulkanStorage,
+        cos_l: &Layout,
+        sin: &VulkanStorage,
+        sin_l: &Layout,
+    ) -> Result<VulkanStorage> {
+        if !matches!(self.dtype, DType::F32 | DType::F16 | DType::BF16)
+            || !matches!(cos.dtype, DType::F32 | DType::F16 | DType::BF16)
+            || !matches!(sin.dtype, DType::F32 | DType::F16 | DType::BF16)
+        {
+            crate::bail!(
+                "unsupported dtype for rope-i {:?} {:?} {:?}",
+                self.dtype,
+                cos.dtype,
+                sin.dtype
+            );
+        }
+        let mut srck = None;
+        let mut ck = None;
+        let mut sk = None;
+        let srcb = self.contig_buf(layout, &mut srck)?;
+        let cb = cos.contig_buf(cos_l, &mut ck)?;
+        let sb = sin.contig_buf(sin_l, &mut sk)?;
+        let (b, h, t, d) = layout.shape().dims4()?;
+        let unbatched = (cos_l.dims().len() == 3 && sin_l.dims().len() == 3) as u32;
+        let mut out = self.device.alloc_f32(b * h * t * d)?;
+        out.dtype = self.dtype;
+        let pairs = b * h * t * (d / 2);
+        if pairs > 0 {
+            self.device.dispatch(
+                "rope_i",
+                &[srcb, cb, sb, out.buffer],
+                &push_u32(&[b as u32, h as u32, t as u32, d as u32, unbatched]),
+                Self::groups_1d(pairs),
+            )?;
+        }
         Ok(out)
     }
 
