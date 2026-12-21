@@ -1,0 +1,32 @@
+#version 450
+// Interleaved rotary embedding (hanzo-nn "rotary-emb-int"). src is [b,h,t,d] contiguous;
+// cos/sin are [t,d/2] (shared across batch, unbatched==0) or [b,t,d/2] (per-batch, unbatched!=0).
+// One invocation per (bh, t, d/2) pair:
+//   dst[i0] = src[i0]*cos - src[i1]*sin
+//   dst[i1] = src[i0]*sin + src[i1]*cos
+// with i0 = 2*gid, i1 = i0 + 1, cs index = rem (+ (bh_i / h) * per_bh if unbatched != 0).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly  buffer S { float src[]; };
+layout(set = 0, binding = 1) readonly  buffer C { float cosb[]; };
+layout(set = 0, binding = 2) readonly  buffer N { float sinb[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float dst[]; };
+layout(push_constant) uniform Pc { uint b; uint h; uint t; uint d; uint unbatched; };
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint hd = d / 2u;
+    uint per_bh = t * hd;            // (i_t, i_d) pairs per (b,h) slice
+    uint total = b * h * per_bh;
+    if (gid >= total) { return; }
+    uint bh_i = gid / per_bh;        // which [b,h] slice
+    uint rem  = gid % per_bh;        // i_over_2 within this [b,h] slice
+    uint i0 = 2u * gid;
+    uint i1 = i0 + 1u;
+    uint i_cs = rem;
+    if (unbatched != 0u) { i_cs += (bh_i / h) * per_bh; }
+    float c = cosb[i_cs];
+    float s = sinb[i_cs];
+    float x0 = src[i0];
+    float x1 = src[i1];
+    dst[i0] = x0 * c - x1 * s;
+    dst[i1] = x0 * s + x1 * c;
+}

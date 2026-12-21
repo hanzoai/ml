@@ -116,6 +116,20 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &hanzo_ml::VulkanStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::VulkanStorage,
+        l2: &Layout,
+        s3: &hanzo_ml::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(hanzo_ml::VulkanStorage, Shape)> {
+        let out = s1.rope_i(l1, s2, l2, s3, l3)?;
+        Ok((out, l1.shape().clone()))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -938,4 +952,133 @@ pub fn rope_thd(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         hanzo_ml::bail!("sin has to be contiguous in rope")
     }
     xs.apply_op3(cos, sin, RotaryEmbThd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hanzo_ml::{DType, Device};
+
+    fn rope_i_reference(
+        src: &[f32],
+        cos: &[f32],
+        sin: &[f32],
+        b: usize,
+        h: usize,
+        t: usize,
+        d: usize,
+        per_batch_cs: bool,
+    ) -> Vec<f32> {
+        let hd = d / 2;
+        let mut dst = vec![0f32; b * h * t * d];
+        for b_i in 0..b {
+            for h_i in 0..h {
+                for t_i in 0..t {
+                    for i_d in 0..hd {
+                        let base = (((b_i * h + h_i) * t + t_i) * d) + 2 * i_d;
+                        let cs_idx = if per_batch_cs {
+                            (b_i * t + t_i) * hd + i_d
+                        } else {
+                            t_i * hd + i_d
+                        };
+                        let x0 = src[base];
+                        let x1 = src[base + 1];
+                        let c = cos[cs_idx];
+                        let s = sin[cs_idx];
+                        dst[base] = x0 * c - x1 * s;
+                        dst[base + 1] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        }
+        dst
+    }
+
+    #[test]
+    fn rotary_emb_int_cpu_matches_reference_and_slow() -> Result<()> {
+        let dev = Device::Cpu;
+        for (b, h, t, d) in [(1, 4, 1, 16), (2, 3, 1, 8), (2, 4, 5, 16)] {
+            let hd = d / 2;
+            let src_v: Vec<f32> = (0..b * h * t * d)
+                .map(|i| ((i as f32 * 0.37).sin()) * 1.5)
+                .collect();
+            let cos2d_v: Vec<f32> = (0..(t + 2) * hd)
+                .map(|i| (i as f32 * 0.19).cos())
+                .collect();
+            let sin2d_v: Vec<f32> = (0..(t + 2) * hd)
+                .map(|i| (i as f32 * 0.19).sin())
+                .collect();
+
+            // Shared 2D cos/sin [t+2, d/2] (covers cos_seq_len > t)
+            let want_2d = rope_i_reference(&src_v, &cos2d_v, &sin2d_v, b, h, t, d, false);
+            for (dtype, tol) in [
+                (DType::F32, 1e-6f32),
+                (DType::F16, 5e-3f32),
+                (DType::BF16, 3e-2f32),
+            ] {
+                let xs = Tensor::from_vec(src_v.clone(), (b, h, t, d), &dev)?.to_dtype(dtype)?;
+                let cos =
+                    Tensor::from_vec(cos2d_v.clone(), (t + 2, hd), &dev)?.to_dtype(dtype)?;
+                let sin =
+                    Tensor::from_vec(sin2d_v.clone(), (t + 2, hd), &dev)?.to_dtype(dtype)?;
+                let got = rope_i(&xs, &cos, &sin)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let err = got
+                    .iter()
+                    .zip(&want_2d)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    err <= tol,
+                    "rope_i 2D {dtype:?} ({b},{h},{t},{d}) max err {err} > {tol}"
+                );
+                if dtype == DType::F32 {
+                    let slow = rope_i_slow(&xs, &cos, &sin)?.flatten_all()?.to_vec1::<f32>()?;
+                    let slow_err = got
+                        .iter()
+                        .zip(&slow)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    assert!(
+                        slow_err <= 1e-6,
+                        "rope_i vs rope_i_slow ({b},{h},{t},{d}) max err {slow_err}"
+                    );
+                }
+            }
+
+            // Per-batch 3D cos/sin [b, t, d/2]
+            let cos3d_v: Vec<f32> = (0..b * t * hd)
+                .map(|i| (i as f32 * 0.23 + 0.1).cos())
+                .collect();
+            let sin3d_v: Vec<f32> = (0..b * t * hd)
+                .map(|i| (i as f32 * 0.23 + 0.1).sin())
+                .collect();
+            let want_3d = rope_i_reference(&src_v, &cos3d_v, &sin3d_v, b, h, t, d, true);
+            for (dtype, tol) in [
+                (DType::F32, 1e-6f32),
+                (DType::F16, 5e-3f32),
+                (DType::BF16, 3e-2f32),
+            ] {
+                let xs = Tensor::from_vec(src_v.clone(), (b, h, t, d), &dev)?.to_dtype(dtype)?;
+                let cos = Tensor::from_vec(cos3d_v.clone(), (b, t, hd), &dev)?.to_dtype(dtype)?;
+                let sin = Tensor::from_vec(sin3d_v.clone(), (b, t, hd), &dev)?.to_dtype(dtype)?;
+                let got = rope_i(&xs, &cos, &sin)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let err = got
+                    .iter()
+                    .zip(&want_3d)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    err <= tol,
+                    "rope_i 3D {dtype:?} ({b},{h},{t},{d}) max err {err} > {tol}"
+                );
+            }
+        }
+        Ok(())
+    }
 }
