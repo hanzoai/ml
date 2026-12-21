@@ -1571,6 +1571,60 @@ impl Map2 for MatMul {
             // over itself, so a stride-zero batch on lhs goes through the loop below.
             (b, m, n, k)
         };
+        // For short projections each depth panel would start another parallel packing and
+        // compute pass. Give each task whole weight rows and let it finish the reduction.
+        const COLS: usize = 32;
+        // F16 packing widens the left panel per task. Share that work on taller inputs.
+        let max_rows = match T::DTYPE {
+            DType::F32 => 512,
+            DType::F16 => 64,
+            _ => 0,
+        };
+        if cfg!(target_arch = "x86_64")
+            && num_threads > 1
+            && b == 1
+            && (2..=max_rows).contains(&m)
+            && n >= 1024
+            && k >= 1024
+            && (lhs_rs, lhs_cs) == (k, 1)
+            && (rhs_rs, rhs_cs) == (1, k)
+        {
+            let dst_addr = dst.as_mut_ptr().expose_provenance();
+            rhs[..n * k]
+                .par_chunks(COLS * k)
+                .enumerate()
+                .for_each(|(block, weights)| {
+                    let cols = weights.len() / k;
+                    // SAFETY: each task writes disjoint columns [block*COLS, block*COLS+cols)
+                    // of every n-wide row. The allocation stays live until all tasks have joined.
+                    unsafe {
+                        let out =
+                            std::ptr::with_exposed_provenance_mut::<T>(dst_addr).add(block * COLS);
+                        gemm(
+                            m,
+                            cols,
+                            k,
+                            out,
+                            1,
+                            n as isize,
+                            false,
+                            lhs.as_ptr(),
+                            1,
+                            k as isize,
+                            weights.as_ptr(),
+                            k as isize,
+                            1,
+                            T::zero(),
+                            T::one(),
+                            false,
+                            false,
+                            false,
+                            Parallelism::None,
+                        );
+                    }
+                });
+            return Ok(dst);
+        }
         for step in 0..b {
             let lhs_p = &lhs[step * a_skip..];
             let rhs_p = &rhs[step * b_skip..];

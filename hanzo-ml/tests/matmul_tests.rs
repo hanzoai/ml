@@ -294,3 +294,34 @@ test_device!(
 );
 test_device!(squeeze_mm, squeeze_mm_cpu, squeeze_mm_gpu, squeeze_mm_metal);
 test_device!(mm_layout, mm_layout_cpu, mm_layout_gpu, mm_layout_metal);
+
+#[test]
+fn short_projection_with_offset_broadcast_and_column_tail() -> Result<()> {
+    let (b, m, k, n) = (2, 7, 1024, 1031);
+    let x = Tensor::from_vec(
+        (0..b * m * k)
+            .map(|i| if i % k == i / k { 1f32 } else { 0. })
+            .collect::<Vec<_>>(),
+        (b, m, k),
+        &Device::Cpu,
+    )?;
+    let w = Tensor::from_vec(
+        (0..(n + 1) * k)
+            .map(|i| (i % 251) as f32)
+            .collect::<Vec<_>>(),
+        (n + 1, k),
+        &Device::Cpu,
+    )?
+    .narrow(0, 1, n)?;
+    for dtype in [DType::F32, DType::F16] {
+        let weights = w.to_dtype(dtype)?.t()?.broadcast_left(b)?;
+        let y = x.to_dtype(dtype)?.matmul(&weights)?.to_dtype(DType::F32)?;
+        assert_eq!(y.dims(), [b, m, n]);
+        for (i, row) in y.reshape((b * m, n))?.to_vec2::<f32>()?.iter().enumerate() {
+            for (j, val) in row.iter().enumerate() {
+                assert_eq!(*val, (((j + 1) * k + i) % 251) as f32);
+            }
+        }
+    }
+    Ok(())
+}
