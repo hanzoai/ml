@@ -1589,6 +1589,7 @@ impl Map2 for MatMul {
             && (lhs_rs, lhs_cs) == (k, 1)
             && (rhs_rs, rhs_cs) == (1, k)
         {
+            // `b == 1` (see the guard), so `dst` is one row-major (m, n) matrix.
             let dst_addr = dst.as_mut_ptr().expose_provenance();
             rhs[..n * k]
                 .par_chunks(COLS * k)

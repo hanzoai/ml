@@ -315,6 +315,8 @@ fn short_projection_with_offset_broadcast_and_column_tail() -> Result<()> {
     .narrow(0, 1, n)?;
     for dtype in [DType::F32, DType::F16] {
         let weights = w.to_dtype(dtype)?.t()?.broadcast_left(b)?;
+        // The batch-invariant rhs folds (2, 7) into one (14, k) left side, so this
+        // takes the short-projection path.
         let y = x.to_dtype(dtype)?.matmul(&weights)?.to_dtype(DType::F32)?;
         assert_eq!(y.dims(), [b, m, n]);
         for (i, row) in y.reshape((b * m, n))?.to_vec2::<f32>()?.iter().enumerate() {
