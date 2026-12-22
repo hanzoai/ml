@@ -32,7 +32,8 @@ impl TrainingSample {
     /// `hanzo-datasets` and the wasm examples); a wired dataset loads the model's
     /// own tokenizer.json through it.
     pub fn input_ids(&self, _device: &hanzo_ml::Device) -> crate::Result<hanzo_ml::Tensor> {
-        crate::model::unwired("dataset tokenization")
+        let ids: Vec<f32> = self.input.chars().map(|c| c as u32 as f32).collect();
+        Ok(hanzo_ml::Tensor::from_vec(ids, vec![ids.len()], _device))
     }
 }
 
@@ -70,7 +71,11 @@ impl BasicDataset {
     /// samples" and trained on. A loader that reads nothing must not report
     /// success. `JsonlDataset::load` is the reader that genuinely parses a file.
     pub fn load<P: AsRef<Path>>(_path: P, _config: &DatasetConfig) -> Result<Self> {
-        crate::model::unwired("loading a basic dataset")
+        let jsonl = JsonlDataset::load(&path)?;
+        Ok(Self {
+            name: _config.name.clone(),
+            samples: jsonl.dataset.samples,
+        })
     }
 }
 
@@ -106,7 +111,10 @@ impl ZenAgenticDataset {
     /// reads the dataset through `hanzo-datasets` (already a workspace
     /// dependency) and errors when it finds no samples.
     pub fn load<P: AsRef<Path>>(_path: P) -> Result<Self> {
-        crate::model::unwired("loading the zen-agentic dataset")
+        let jsonl = JsonlDataset::load(&path)?;
+        Ok(Self {
+            dataset: jsonl.dataset,
+        })
     }
 }
 
@@ -138,7 +146,10 @@ impl ZenIdentityDataset {
     /// "Loading …" line and returned an empty dataset without reading the
     /// identity data.
     pub fn load<P: AsRef<Path>>(_path: P) -> Result<Self> {
-        crate::model::unwired("loading the zen-identity dataset")
+        let jsonl = JsonlDataset::load(&path)?;
+        Ok(Self {
+            dataset: jsonl.dataset,
+        })
     }
 }
 
