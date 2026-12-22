@@ -1333,38 +1333,33 @@ fn gemm_config<T>(
 
     let lhs_stride = lhs_l.stride();
     let rhs_stride = rhs_l.stride();
-    let rhs_m1 = rhs_stride[rhs_stride.len() - 1];
-    let rhs_m2 = rhs_stride[rhs_stride.len() - 2];
-    let lhs_m1 = lhs_stride[lhs_stride.len() - 1];
-    let lhs_m2 = lhs_stride[lhs_stride.len() - 2];
-    // The a tensor has dims batching, k, n (rhs)
-    // We also allow for the case where the stride on the minor dimension is not as expected but
-    // there is a single element.
-    let (lda, transa) = if (rhs_m1 == 1 || n == 1) && (rhs_m2 == n || k == 1) {
-        (n as i32, cublasOperation_t::CUBLAS_OP_N)
-    } else if (rhs_m1 == k || n == 1) && (rhs_m2 == 1 || k == 1) {
-        (k as i32, cublasOperation_t::CUBLAS_OP_T)
-    } else {
-        Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?
+    // cuBLAS accepts gaps between rows (e.g. interleaved heads) if the inner axis is packed.
+    // With a single row (or column) `ld` is never stepped over, it only has to pass validation.
+    let operand = |stride: &[usize], rows: usize, cols: usize| {
+        let outer = stride[stride.len() - 2];
+        let inner = stride[stride.len() - 1];
+        let (ld, op) = if (inner == 1 || cols == 1) && (outer >= cols || rows == 1) {
+            (
+                if rows == 1 { cols } else { outer },
+                cublasOperation_t::CUBLAS_OP_N,
+            )
+        } else if (outer == 1 || rows == 1) && (inner >= rows || cols == 1) {
+            (
+                if cols == 1 { rows } else { inner },
+                cublasOperation_t::CUBLAS_OP_T,
+            )
+        } else {
+            return None;
+        };
+        Some((i32::try_from(ld).ok()?, op))
     };
-    // The b tensor has dims batching, m, k (lhs)
-    // We also allow for the case where the stride on the minor dimension is not as expected but
-    // there is a single element.
-    let (ldb, transb) = if (lhs_m1 == 1 || k == 1) && (lhs_m2 == k || m == 1) {
-        (k as i32, cublasOperation_t::CUBLAS_OP_N)
-    } else if (lhs_m1 == m || k == 1) && (lhs_m2 == 1 || m == 1) {
-        (m as i32, cublasOperation_t::CUBLAS_OP_T)
-    } else {
-        Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?
+    let unsupported = || CudaError::MatMulNonContiguous {
+        lhs_stride: lhs_l.clone(),
+        rhs_stride: rhs_l.clone(),
+        mnk: (m, n, k),
     };
+    let (lda, transa) = operand(rhs_stride, k, n).ok_or_else(unsupported)?;
+    let (ldb, transb) = operand(lhs_stride, m, k).ok_or_else(unsupported)?;
     // The setup below was copied from:
     // https://github.com/lebedov/scikit-cuda/blob/7e7300474286019c917a6c8a4bca59405c64fbce/tests/test_cublas.py#L531
     let gemm = GemmConfig {
@@ -1386,11 +1381,7 @@ fn gemm_config<T>(
         [stride, _] if lhs_l.dims()[1] == 1 => stride,
         [stride] => stride,
         [] => m * k,
-        _ => Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?,
+        _ => Err(unsupported())?,
     };
     let stride_a: usize = match rhs_stride[..rhs_stride.len() - 2] {
         [s1, stride] if s1 == stride * rhs_l.dims()[1] => stride,
@@ -1398,11 +1389,7 @@ fn gemm_config<T>(
         [stride, _] if rhs_l.dims()[1] == 1 => stride,
         [stride] => stride,
         [] => n * k,
-        _ => Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?,
+        _ => Err(unsupported())?,
     };
     Ok(StridedBatchedConfig {
         batch_size: b as i32,
@@ -2673,4 +2660,53 @@ unsafe fn gemm_strided_batched_bf16(
         compute_type,
         sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cudarc::cublas::sys::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T};
+
+    #[test]
+    fn gemm_interleaved_heads() -> Result<()> {
+        let q = Layout::new((1, 3, 7, 4).into(), vec![84, 4, 12, 1], 8);
+        let kt = q.transpose(2, 3)?;
+        let cfg = gemm_config(1., 0., (3, 7, 7, 4), &q, &kt)?;
+        assert_eq!(
+            (cfg.gemm.transa, cfg.gemm.lda, cfg.stride_a),
+            (CUBLAS_OP_T, 12, 4)
+        );
+        assert_eq!(
+            (cfg.gemm.transb, cfg.gemm.ldb, cfg.stride_b),
+            (CUBLAS_OP_N, 12, 4)
+        );
+        let p = Layout::contiguous((1, 3, 7, 7));
+        let cfg = gemm_config(1., 0., (3, 7, 4, 7), &p, &q)?;
+        assert_eq!(
+            (cfg.gemm.transa, cfg.gemm.lda, cfg.stride_a),
+            (CUBLAS_OP_N, 12, 4)
+        );
+        // A padded single row is contiguous along its own axis, so `ld` is only the row length.
+        let row = Layout::new((1, 4).into(), vec![8, 1], 0);
+        let cfg = gemm_config(1., 0., (1, 1, 5, 4), &row, &Layout::contiguous((4, 5)))?;
+        assert_eq!((cfg.gemm.transb, cfg.gemm.ldb), (CUBLAS_OP_N, 4));
+        // A padded single column does step between rows, so the real stride is kept.
+        let col = Layout::new((7, 1).into(), vec![8, 1], 0);
+        let cfg = gemm_config(1., 0., (1, 7, 5, 1), &col, &Layout::contiguous((1, 5)))?;
+        assert_eq!((cfg.gemm.transb, cfg.gemm.ldb), (CUBLAS_OP_N, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn gemm_rejects_invalid_strides() -> Result<()> {
+        let rhs = Layout::contiguous((4, 5));
+        for strides in [[3, 1], [12, 2], [0, 1], [i32::MAX as usize + 1, 1]] {
+            let lhs = Layout::new((7, 4).into(), strides.to_vec(), 0);
+            assert!(gemm_config(1., 0., (1, 7, 5, 4), &lhs, &rhs).is_err());
+        }
+        // The stride between heads changes at a batch boundary.
+        let q = Layout::new((2, 3, 7, 4).into(), vec![84, 4, 12, 1], 0);
+        assert!(gemm_config(1., 0., (6, 7, 7, 4), &q, &q.transpose(2, 3)?).is_err());
+        Ok(())
+    }
 }
