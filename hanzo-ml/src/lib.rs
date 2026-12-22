@@ -114,6 +114,8 @@ pub mod ttt;
 mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
+#[cfg(feature = "vulkan")]
+pub mod vulkan_subgroup;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 pub mod zen;
