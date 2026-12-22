@@ -7979,7 +7979,7 @@ impl BackendDevice for VulkanDevice {
                 let is_cpu = p.device_type == vk::PhysicalDeviceType::CPU
                     || name.to_lowercase().contains("llvmpipe");
                 // Narrow-subgroup tests run on Mesa lavapipe (8 lanes); never set in production.
-                let allow_cpu = std::env::var("HANZO_VK_ALLOW_CPU")
+                let allow_cpu = crate::ml_env_var("ML_VK_ALLOW_CPU", "HANZO_VK_ALLOW_CPU")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
                 if !is_cpu || allow_cpu {
                     gpus.push(pd);

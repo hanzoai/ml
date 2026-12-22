@@ -676,7 +676,7 @@ fn vulkan_differential_op_suite() -> Result<()> {
         }
     }
 
-    // 5. Narrow planes (8 lanes: Mesa lavapipe under HANZO_VK_ALLOW_CPU=1; 16 lanes: Mali):
+    // 5. Narrow planes (8 lanes: Mesa lavapipe under ML_VK_ALLOW_CPU=1; 16 lanes: Mali):
     //    run ONLY the plane-32 allowlist (`hanzo_ml::vulkan_subgroup`) against the CPU, and
     //    require every fixed-32-lane kernel to decline (fall back) instead of computing.
     if let Device::Vulkan(vk) = &vk_dev {

@@ -9,7 +9,7 @@
 //! The allowlist below names the plane-32 kernels proven width-independent: scratch sized for the
 //! narrowest plane (`CUBE_DIM / 8` slots) summed over `CUBE_DIM / PLANE_DIM` planes, with every
 //! other step element-independent. Each is held against the CPU in
-//! `hanzo-ml/tests/vulkan_differential_parity.rs` (`HANZO_VK_ALLOW_CPU=1` selects lavapipe).
+//! `hanzo-ml/tests/vulkan_differential_parity.rs` (`ML_VK_ALLOW_CPU=1` selects lavapipe).
 //! Anything not listed declines on 8/16 lanes exactly as before narrow planes were accepted, so
 //! callers fall back to the CPU path.
 
