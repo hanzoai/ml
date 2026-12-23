@@ -20,6 +20,115 @@ use super::GgmlDType;
 
 /// Runtime gate, default OFF so resident behaviour is unchanged. The loader flips it on.
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Explicit cache byte budget (0 = auto-size from live OS available memory).
+static BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bypass OS file page cache (`F_NOCACHE` on macOS/iOS, `POSIX_FADV_DONTNEED` on Linux) for
+/// deterministic low-RAM execution and honest streaming benchmarks.
+static NO_PAGE_CACHE: AtomicBool = AtomicBool::new(false);
+
+
+/// First-class device & memory tier presets covering mobile/iOS SSD streaming through
+/// consoles, handheld APUs, laptops, and workstations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LowMemoryProfile {
+    /// Automatic hardware probe (desktop / workstation / datacenter default).
+    #[default]
+    Auto = 0,
+    /// 2–4 GB RAM (mobile / iOS / edge): 256 MiB streamed expert LRU + page-cache bypass.
+    Ultra = 1,
+    /// 4–8 GB RAM (mobile / thin laptop): 1 GiB streamed expert LRU + page-cache bypass.
+    Mobile = 2,
+    /// 8–16 GB RAM (laptops / unified-memory notebooks): 2 GiB streamed expert LRU.
+    Laptop = 3,
+    /// 12–16 GB UMA console / compact GPU: resident weights, Int8 KV, 1024-tok prefill chunk.
+    Console = 4,
+    /// 16–24 GB UMA handheld / mobile APU: resident weights, Int8 KV, 2048-tok prefill chunk.
+    Handheld = 5,
+    /// Unconstrained desktop / server GPU (resident weights, auto KV).
+    Desktop = 6,
+}
+
+impl LowMemoryProfile {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Ultra),
+            2 => Some(Self::Mobile),
+            3 => Some(Self::Laptop),
+            4 => Some(Self::Console),
+            5 => Some(Self::Handheld),
+            6 => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ultra" | "ios" | "edge" => Ok(Self::Ultra),
+            "mobile" | "phone" => Ok(Self::Mobile),
+            "laptop" | "macos" => Ok(Self::Laptop),
+            "console" => Ok(Self::Console),
+            "handheld" | "apu" => Ok(Self::Handheld),
+            "desktop" | "workstation" | "off" => Ok(Self::Desktop),
+            other => Err(format!(
+                "unknown low-memory profile `{other}` (expected auto|ultra|mobile|laptop|console|handheld|desktop)"
+            )),
+        }
+    }
+
+    pub const fn streams_experts(self) -> bool {
+        matches!(self, Self::Ultra | Self::Mobile | Self::Laptop)
+    }
+
+    pub const fn default_budget_bytes(self) -> Option<u64> {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        match self {
+            Self::Ultra => Some(256 * MIB),
+            Self::Mobile => Some(GIB),
+            Self::Laptop => Some(2 * GIB),
+            Self::Auto | Self::Console | Self::Handheld | Self::Desktop => None,
+        }
+    }
+
+    pub const fn default_no_page_cache(self) -> bool {
+        matches!(self, Self::Ultra | Self::Mobile)
+    }
+
+    pub const fn prefers_compact_kv(self) -> bool {
+        matches!(
+            self,
+            Self::Ultra | Self::Mobile | Self::Laptop | Self::Console | Self::Handheld
+        )
+    }
+
+    pub const fn recommended_prefill_chunk(self) -> Option<usize> {
+        match self {
+            Self::Ultra => Some(256),
+            Self::Mobile => Some(512),
+            Self::Laptop | Self::Console => Some(1024),
+            Self::Handheld => Some(2048),
+            Self::Auto | Self::Desktop => None,
+        }
+    }
+
+    /// Apply this preset to the global streaming runtime. Explicit `--mem-budget` /
+    /// `--no-page-cache` overrides called afterward take precedence.
+    pub fn apply(self) {
+        if self.streams_experts() {
+            set_enabled(true);
+            set_budget_bytes(self.default_budget_bytes());
+        } else if matches!(self, Self::Console | Self::Handheld | Self::Desktop) {
+            set_enabled(false);
+            set_budget_bytes(None);
+        }
+        if self.default_no_page_cache() {
+            set_no_page_cache(true);
+        }
+    }
+}
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
@@ -27,6 +136,119 @@ pub fn set_enabled(on: bool) {
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Set an explicit total expert-cache budget in bytes (e.g. `256 * 1024 * 1024` for 256 MiB).
+/// Passing `None` or `Some(0)` reverts to auto-sizing from live OS available memory.
+pub fn set_budget_bytes(bytes: Option<u64>) {
+    BUDGET_BYTES.store(bytes.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub fn budget_bytes() -> Option<u64> {
+    let b = BUDGET_BYTES.load(Ordering::Relaxed);
+    (b > 0).then_some(b)
+}
+
+/// Toggle OS page-cache bypass on streamed expert file descriptors (`F_NOCACHE` / `DONTNEED`).
+pub fn set_no_page_cache(on: bool) {
+    NO_PAGE_CACHE.store(on, Ordering::Relaxed);
+}
+
+pub fn no_page_cache() -> bool {
+    NO_PAGE_CACHE.load(Ordering::Relaxed)
+}
+
+/// Evict model weight files from the OS page cache before load (rootless cold-cache benchmarking).
+static EVICT_PAGE_CACHE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_evict_page_cache(on: bool) {
+    EVICT_PAGE_CACHE.store(on, Ordering::Relaxed);
+}
+
+pub fn evict_page_cache() -> bool {
+    EVICT_PAGE_CACHE.load(Ordering::Relaxed)
+}
+
+/// Evict a single model file from the OS page cache without root privileges:
+/// - Linux: `posix_fadvise(POSIX_FADV_DONTNEED)`
+/// - macOS: read-only `mmap` + `msync(MS_INVALIDATE)`
+/// - Other platforms: best-effort no-op.
+pub fn evict_file_page_cache(path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > 0 {
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    0,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len > 0 {
+            unsafe {
+                let ptr = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                );
+                if ptr != libc::MAP_FAILED {
+                    let _ = libc::msync(ptr, len, libc::MS_INVALIDATE);
+                    let _ = libc::munmap(ptr, len);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Aggregate telemetry snapshot across all live streamed expert banks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    pub banks: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_read: u64,
+    pub resident_bytes: u64,
+    pub total_cap_slots: usize,
+    pub pinned_slots: usize,
+}
+
+/// Snapshot aggregate cache statistics across all live streamed expert banks.
+pub fn stats() -> StreamStats {
+    let banks = registry().lock().expect("registry lock").live();
+    let mut out = StreamStats {
+        banks: banks.len(),
+        ..Default::default()
+    };
+    for b in &banks {
+        let st = b.inner.lock().expect("expert bank lock poisoned");
+        out.hits += st.hits;
+        out.misses += st.misses;
+        out.bytes_read += st.misses.saturating_mul(b.expert_bytes as u64);
+        out.resident_bytes += ((st.lru.len() + st.pinned.len()) as u64)
+            .saturating_mul(b.expert_bytes as u64);
+        out.total_cap_slots += st.cap;
+        out.pinned_slots += st.pinned.len();
+    }
+    out
 }
 
 /// Reserved out of the RAM budget for page cache and activations (desktop Linux/macOS).
@@ -96,7 +318,7 @@ impl ExpertStreamBank {
         k: usize,
     ) -> Result<Arc<Self>> {
         let file = File::open(path)?;
-        set_ios_nocache(&file);
+        configure_fd_nocache(&file);
         let bank = Arc::new(Self {
             name,
             file,
@@ -143,35 +365,148 @@ impl ExpertStreamBank {
         self.expert_bytes * self.n_experts
     }
 
-    /// pinned -> LRU -> disk.
+    /// pinned -> LRU -> disk (drops bank lock during disk I/O so concurrent readers do not stall).
     pub fn fetch(&self, eid: u32) -> Result<Arc<[u8]>> {
-        let mut guard = self.inner.lock().expect("expert bank lock poisoned");
-        // Reborrow so disjoint fields (hits/clock vs pinned/lru) can be borrowed independently.
-        let st = &mut *guard;
-        if (eid as usize) < st.usage.len() {
-            st.usage[eid as usize] = st.usage[eid as usize].saturating_add(1);
-            st.heat[eid as usize] = st.heat[eid as usize].saturating_add(1);
+        {
+            let mut guard = self.inner.lock().expect("expert bank lock poisoned");
+            let st = &mut *guard;
+            if (eid as usize) < st.usage.len() {
+                st.usage[eid as usize] = st.usage[eid as usize].saturating_add(1);
+                st.heat[eid as usize] = st.heat[eid as usize].saturating_add(1);
+            }
+            if let Some(bytes) = st.pinned.get(&eid) {
+                st.hits += 1;
+                return Ok(bytes.clone());
+            }
+            if let Some(entry) = st.lru.get_mut(&eid) {
+                st.hits += 1;
+                st.clock += 1;
+                entry.used = st.clock;
+                return Ok(entry.bytes.clone());
+            }
+            st.misses += 1;
         }
-        if let Some(bytes) = st.pinned.get(&eid) {
-            st.hits += 1;
-            return Ok(bytes.clone());
+        let bytes = self.read_expert(eid)?;
+        let mut guard = self.inner.lock().expect("expert bank lock poisoned");
+        let st = &mut *guard;
+        if let Some(existing) = st.pinned.get(&eid) {
+            return Ok(existing.clone());
         }
         if let Some(entry) = st.lru.get_mut(&eid) {
-            st.hits += 1;
             st.clock += 1;
             entry.used = st.clock;
             return Ok(entry.bytes.clone());
         }
-        st.misses += 1;
-        let bytes = self.read_expert(eid)?;
-        self.admit(st, eid, bytes.clone());
+        self.admit_protecting(st, eid, bytes.clone(), &[]);
         Ok(bytes)
     }
 
+    /// Batch-resolved concurrent fetch for all unique experts in `eids`.
+    /// Resolves all hits under lock, drops the lock, reads all misses in parallel via positional
+    /// `pread`/`seek_read`, and admits misses while protecting active batch members from evicting
+    /// one another.
+    pub fn fetch_batch(&self, eids: &[u32]) -> Result<HashMap<u32, Arc<[u8]>>> {
+        let mut unique: Vec<u32> = Vec::with_capacity(eids.len());
+        for &eid in eids {
+            if !unique.contains(&eid) {
+                unique.push(eid);
+            }
+        }
+        let mut out: HashMap<u32, Arc<[u8]>> = HashMap::with_capacity(unique.len());
+        let mut misses: Vec<u32> = Vec::new();
+        {
+            let mut guard = self.inner.lock().expect("expert bank lock poisoned");
+            let st = &mut *guard;
+            for &eid in &unique {
+                if (eid as usize) < st.usage.len() {
+                    st.usage[eid as usize] = st.usage[eid as usize].saturating_add(1);
+                    st.heat[eid as usize] = st.heat[eid as usize].saturating_add(1);
+                }
+                if let Some(bytes) = st.pinned.get(&eid) {
+                    st.hits += 1;
+                    out.insert(eid, bytes.clone());
+                } else if let Some(entry) = st.lru.get_mut(&eid) {
+                    st.hits += 1;
+                    st.clock += 1;
+                    entry.used = st.clock;
+                    out.insert(eid, entry.bytes.clone());
+                } else {
+                    st.misses += 1;
+                    misses.push(eid);
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(out);
+        }
+        let fetched: Vec<Result<(u32, Arc<[u8]>)>> = if misses.len() == 1 {
+            let eid = misses[0];
+            vec![self.read_expert(eid).map(|b| (eid, b))]
+        } else {
+            let max_threads = misses.len().min(8);
+            let chunk_size = misses.len().div_ceil(max_threads);
+            let mut results: Vec<Result<(u32, Arc<[u8]>)>> = Vec::with_capacity(misses.len());
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(max_threads);
+                for chunk in misses.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&eid| self.read_expert(eid).map(|b| (eid, b)))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for h in handles {
+                    results.extend(h.join().expect("expert_stream concurrent pread panicked"));
+                }
+            });
+            results
+        };
+        let mut loaded: Vec<(u32, Arc<[u8]>)> = Vec::with_capacity(misses.len());
+        for res in fetched {
+            loaded.push(res?);
+        }
+        {
+            let mut guard = self.inner.lock().expect("expert bank lock poisoned");
+            let st = &mut *guard;
+            for (eid, bytes) in loaded {
+                if !st.pinned.contains_key(&eid) && !st.lru.contains_key(&eid) {
+                    self.admit_protecting(st, eid, bytes.clone(), &unique);
+                }
+                out.insert(eid, bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Demote LRU entries (e.g. non-tail prefill union experts) to the eviction tail so decode
+    /// begins with early-layer / recent experts still warm.
+    pub fn demote(&self, eids: &[u32]) {
+        let mut guard = self.inner.lock().expect("expert bank lock poisoned");
+        let st = &mut *guard;
+        let stale_tick = st.clock.saturating_sub(1u64 << 40);
+        for &eid in eids {
+            if let Some(entry) = st.lru.get_mut(&eid) {
+                entry.used = entry.used.min(stale_tick);
+            }
+        }
+    }
+
     fn admit(&self, st: &mut BankState, eid: u32, bytes: Arc<[u8]>) {
+        self.admit_protecting(st, eid, bytes, &[]);
+    }
+
+    fn admit_protecting(&self, st: &mut BankState, eid: u32, bytes: Arc<[u8]>, protected: &[u32]) {
         if st.lru.len() >= st.cap {
-            if let Some(&victim) = st.lru.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k) {
-                st.lru.remove(&victim);
+            let victim = st
+                .lru
+                .iter()
+                .filter(|(k, _)| !protected.contains(k))
+                .min_by_key(|(_, e)| e.used)
+                .or_else(|| st.lru.iter().min_by_key(|(_, e)| e.used))
+                .map(|(&k, _)| k);
+            if let Some(v) = victim {
+                st.lru.remove(&v);
             }
         }
         st.clock += 1;
@@ -480,28 +815,44 @@ pub fn finalize() {
         .max(1);
     let n_banks = banks.len() as u64;
 
-    // STREAM_EXPERTS_RAM_GB forces the cache budget; otherwise size from live MemAvailable.
+    // Explicit cache budget (`set_budget_bytes` / `--mem-budget`) sizes directly without
+    // subtracting the 3.7 GB desktop reserve (so 256 MB / 512 MB / 2 GB caps work accurately).
+    // Otherwise fall back to STREAM_EXPERTS_RAM_GB or live OS available memory.
+    let explicit_budget = budget_bytes();
     let forced_gb = std::env::var("STREAM_EXPERTS_RAM_GB")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|g| *g > 0.0);
-    let avail = match forced_gb {
-        Some(gb) => (gb * 1e9) as u64,
-        None => mem_available_bytes(),
-    };
     let max_experts = banks.iter().map(|b| b.n_experts).max().unwrap_or(1);
-    let cap = compute_bank_cap(
-        avail,
-        n_banks,
-        expert_bytes,
-        max_experts,
-        cfg!(target_os = "ios"),
-    );
+    let (avail, cap) = if let Some(bytes) = explicit_budget {
+        let cap = compute_explicit_bank_cap(bytes, n_banks, expert_bytes, max_experts);
+        (bytes, cap)
+    } else {
+        let avail = match forced_gb {
+            Some(gb) => (gb * 1e9) as u64,
+            None => mem_available_bytes(),
+        };
+        let cap = compute_bank_cap(
+            avail,
+            n_banks,
+            expert_bytes,
+            max_experts,
+            cfg!(target_os = "ios") || no_page_cache(),
+        );
+        (avail, cap)
+    };
     for b in &banks {
         b.set_cap(cap);
     }
 
-    let pinned = load_and_pin(&banks, cap);
+    // Under tight explicit budgets (< 4 GiB) or `--no-page-cache`, pure LRU outperforms static
+    // sidecar pinning across multi-prompt sessions.
+    let skip_pin = no_page_cache() || explicit_budget.is_some_and(|b| b < 4 * 1024 * 1024 * 1024);
+    let pinned = if skip_pin {
+        0
+    } else {
+        load_and_pin(&banks, cap)
+    };
     register_atexit_save();
     spawn_usage_saver();
 
@@ -646,9 +997,35 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            crate::bail!("unexpected EOF reading streamed expert at offset {offset}");
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> Result<()> {
-    crate::bail!("streaming experts require a unix positional-read (pread) platform")
+    crate::bail!("streaming experts require positional file reads (unix pread or windows seek_read)")
+}
+
+/// Compute per-bank LRU capacity for an explicit total expert-cache budget (bytes).
+pub fn compute_explicit_bank_cap(
+    budget_bytes: u64,
+    n_banks: u64,
+    expert_bytes: usize,
+    max_experts: usize,
+) -> usize {
+    let denom = n_banks.max(1).saturating_mul((expert_bytes as u64).max(1));
+    let cap = (budget_bytes / denom) as usize;
+    cap.clamp(1, max_experts.max(1))
 }
 
 /// Compute per-bank LRU capacity from available RAM bytes.
@@ -657,10 +1034,10 @@ fn compute_bank_cap(
     n_banks: u64,
     expert_bytes: usize,
     max_experts: usize,
-    is_ios: bool,
+    low_overhead_reserve: bool,
 ) -> usize {
     let budget = (avail as f64 * BUDGET_FRACTION) as u64;
-    let slack = if is_ios {
+    let slack = if low_overhead_reserve {
         IOS_PAGE_CACHE_RESERVE + IOS_ACTIVATION_RESERVE
     } else {
         PAGE_CACHE_RESERVE + ACTIVATION_RESERVE
@@ -671,18 +1048,28 @@ fn compute_bank_cap(
     cap.clamp(1, max_experts.max(1))
 }
 
-/// On iOS, bypass the unified page cache (`F_NOCACHE`) on streaming expert file descriptors so
-/// GBs of NVMe reads never inflate Jetsam footprint.
-#[cfg(target_os = "ios")]
-fn set_ios_nocache(file: &File) {
+/// Configure OS page-cache bypass on streamed expert file descriptors (`F_NOCACHE` on iOS and when
+/// `no_page_cache()` is active on macOS; Linux uses per-read `POSIX_FADV_DONTNEED` + `RANDOM`).
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn configure_fd_nocache(file: &File) {
     use std::os::unix::io::AsRawFd;
-    unsafe {
-        let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+    if cfg!(target_os = "ios") || no_page_cache() {
+        unsafe {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
     }
 }
 
-#[cfg(not(target_os = "ios"))]
-fn set_ios_nocache(_file: &File) {}
+#[cfg(target_os = "linux")]
+fn configure_fd_nocache(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
+fn configure_fd_nocache(_file: &File) {}
 
 /// Drop the just-read file pages so the page cache stays bounded. Best-effort; no alignment needed.
 /// Linux-only: iOS sets `F_NOCACHE` on open; macOS self-evicts page cache without Jetsam kills.
@@ -729,6 +1116,25 @@ fn mem_available_bytes() -> u64 {
                     }
                 }
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut mem: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                &mut mem as *mut u64 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && mem > 0 {
+            return (mem as f64 * 0.60) as u64;
         }
     }
     static WARNED: AtomicU64 = AtomicU64::new(0);
@@ -956,6 +1362,83 @@ mod tests {
             diff_vs_cpu < 5e-2,
             "QStorage::Stream on Metal diverged from CPU: diff={diff_vs_cpu}"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod low_mem_tests {
+    use super::{compute_explicit_bank_cap, ExpertStreamBank, GgmlDType};
+    use std::io::Write;
+
+    #[test]
+    fn explicit_budget_sizes_tight_caches_without_desktop_reserve() {
+        let cap_256m = compute_explicit_bank_cap(256 * 1024 * 1024, 123, 262_144, 256);
+        assert_eq!(cap_256m, 8);
+        let cap_2g = compute_explicit_bank_cap(2 * 1024 * 1024 * 1024, 123, 262_144, 256);
+        assert_eq!(cap_2g, 66);
+    }
+
+    #[test]
+    fn low_memory_profiles_cover_mobile_console_handheld_desktop() {
+        use super::LowMemoryProfile;
+        assert!(LowMemoryProfile::Ultra.streams_experts());
+        assert_eq!(LowMemoryProfile::Ultra.default_budget_bytes(), Some(256 * 1024 * 1024));
+        assert!(LowMemoryProfile::Ultra.default_no_page_cache());
+        assert!(LowMemoryProfile::Mobile.streams_experts());
+        assert_eq!(LowMemoryProfile::Mobile.default_budget_bytes(), Some(1024 * 1024 * 1024));
+        assert!(LowMemoryProfile::Laptop.streams_experts());
+        assert!(!LowMemoryProfile::Laptop.default_no_page_cache());
+        assert!(!LowMemoryProfile::Console.streams_experts());
+        assert_eq!(LowMemoryProfile::Console.recommended_prefill_chunk(), Some(1024));
+        assert!(!LowMemoryProfile::Handheld.streams_experts());
+        assert_eq!(LowMemoryProfile::Handheld.recommended_prefill_chunk(), Some(2048));
+        assert_eq!(LowMemoryProfile::parse("ultra").unwrap(), LowMemoryProfile::Ultra);
+        assert_eq!(LowMemoryProfile::parse("console").unwrap(), LowMemoryProfile::Console);
+        assert_eq!(LowMemoryProfile::parse("handheld").unwrap(), LowMemoryProfile::Handheld);
+        assert!(LowMemoryProfile::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn fetch_batch_reads_concurrently_and_demote_prioritizes_tail_eviction() -> crate::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "hanzo_expert_stream_test_{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path)?;
+            for eid in 0u8..8 {
+                f.write_all(&[eid; 64])?;
+            }
+        }
+        let bank = ExpertStreamBank::open(
+            "blk.0.ffn_gate_exps.weight".into(),
+            &path,
+            0,
+            64,
+            8,
+            GgmlDType::PQ2_0,
+            4,
+            128,
+        )?;
+        bank.set_cap(4);
+
+        let batch = bank.fetch_batch(&[0, 1, 2, 2, 3])?;
+        assert_eq!(batch.len(), 4);
+        for eid in 0u32..4 {
+            assert_eq!(batch[&eid].as_ref(), &[eid as u8; 64]);
+        }
+
+        bank.demote(&[0, 1]);
+        let _ = bank.fetch(4)?;
+        let _ = bank.fetch(5)?;
+        let st = bank.inner.lock().unwrap();
+        assert!(st.lru.contains_key(&2), "tail expert 2 must stay warm");
+        assert!(st.lru.contains_key(&3), "tail expert 3 must stay warm");
+        assert!(!st.lru.contains_key(&0), "demoted expert 0 should evict");
+        assert!(!st.lru.contains_key(&1), "demoted expert 1 should evict");
+        drop(st);
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 }

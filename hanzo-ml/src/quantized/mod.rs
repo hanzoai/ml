@@ -1478,6 +1478,40 @@ impl QTensor {
                     // has no MMQ kernel yet and keeps the matvec, which is correct at any token count.
                     // VK_MOE_PREFILL_GEMM_OFF forces the matvec for the A/B.
                     if t > 1
+                        && dt == GgmlDType::PQ2_0
+                        && crate::zen6::zen6_dsl_enabled()
+                        && e_cnt <= 512
+                        && k.is_multiple_of(128)
+                        && matches!(vk_dev.subgroup_size(), 32 | 64)
+                        && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
+                    {
+                        let x_has_slot = s == topk;
+                        let x_dsl_rows = if x_has_slot { nrows } else { t };
+                        let x_dsl = x
+                            .reshape((x_dsl_rows, k))?
+                            .to_dtype(crate::DType::F32)?
+                            .contiguous()?;
+                        let x_dsl = packed(&x_dsl)?;
+                        let (xd_store, _) = x_dsl.storage_and_layout();
+                        let xd_v = match &*xd_store {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("vulkan PQ2_0 MoE: x not on vulkan"),
+                        };
+                        let (_counts, offsets, _cursor, rowids) =
+                            vk_dev.moe_bin_ids_dsl(ids_v, t, topk, e_cnt)?;
+                        vk_dev.moe_grouped_pq2_0_dsl(
+                            &resident.resident(),
+                            xd_v,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            x_has_slot,
+                        )?
+                    } else if t > 1
                         && dt == GgmlDType::Q4K
                         && vk_dev.has_int_dot8()
                         && vk_dev.supports_mmq_q4k_wave64()
@@ -1731,14 +1765,34 @@ impl QTensor {
             // instead of sliced out of a resident blob. Bit-identical -- only the fetch path differs.
             QStorage::Stream(bank) => {
                 let (e_cnt, n, k) = self.shape().dims3()?;
+                let (t, topk) = ids.dims2()?;
                 let dtype = bank.dtype();
-                moe_grouped_per_expert(x, ids, n, k, |eid, device| {
-                    if eid as usize >= e_cnt {
-                        crate::bail!("indexed_moe_forward: expert id {eid} >= num_experts {e_cnt}");
+                let ids_vec = ids
+                    .flatten_all()?
+                    .to_dtype(crate::DType::U32)?
+                    .to_vec1::<u32>()?;
+                if let Some(&bad) = ids_vec.iter().find(|&&e| e as usize >= e_cnt) {
+                    crate::bail!("indexed_moe_forward: expert id {bad} >= num_experts {e_cnt}");
+                }
+                let batch = bank.fetch_batch(&ids_vec)?;
+                let out = moe_grouped_per_expert(x, ids, n, k, |eid, device| {
+                    let bytes = batch
+                        .get(&eid)
+                        .ok_or_else(|| crate::Error::Msg(format!("stream batch missing expert {eid}")))?;
+                    QStorage::from_data(std::borrow::Cow::Borrowed(bytes), device, dtype)
+                })?;
+                if t > 1 && topk > 0 && ids_vec.len() >= topk {
+                    let tail = &ids_vec[ids_vec.len() - topk..];
+                    let to_demote: Vec<u32> = batch
+                        .keys()
+                        .copied()
+                        .filter(|eid| !tail.contains(eid))
+                        .collect();
+                    if !to_demote.is_empty() {
+                        bank.demote(&to_demote);
                     }
-                    let bytes = bank.fetch(eid)?;
-                    QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), device, dtype)
-                })
+                }
+                Ok(out)
             }
             // Native aarch64 CPU MoE: route straight into `indexed_gemv` (cached repacked
             // BlockQ4Kx8 / BlockQ6Kx8 / BlockQ8_0x4 + NEON dotprod/i8mm + single BarrierPool
@@ -2466,6 +2520,92 @@ pub fn moe_gate_up(
                             .to_dtype(out_dtype)?;
                             return Ok((g, u));
                         }
+                    }
+                }
+            }
+        }
+    }
+    // Vulkan PQ2_0 t > 1 persistent CSR-grouped MoE: gate and up share ONE GPU CSR bin pass
+    // and read unbroadcast [t, k] activations directly (BM=4 weight reuse, 32-lane coalesced K).
+    #[cfg(feature = "vulkan")]
+    if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+        if let (QStorage::Vulkan(gr), QStorage::Vulkan(ur)) = (&*gq.storage, &*uq.storage) {
+            let dt = gq.dtype();
+            if dt == GgmlDType::PQ2_0
+                && uq.dtype() == GgmlDType::PQ2_0
+                && crate::zen6::zen6_dsl_enabled()
+            {
+                if let (Ok((e_cnt, n, k)), Ok((ue, un, uk)), Ok((t, topk))) =
+                    (gq.shape().dims3(), uq.shape().dims3(), ids.dims2())
+                {
+                    let dev = gr.device();
+                    if t > 1
+                        && e_cnt <= 512
+                        && k.is_multiple_of(128)
+                        && matches!(dev.subgroup_size(), 32 | 64)
+                        && (ue, un, uk) == (e_cnt, n, k)
+                        && x.dim(1).ok() == Some(1)
+                        && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
+                    {
+                        let nrows = t * topk;
+                        let out_dtype = x.dtype();
+                        let x_flat = x
+                            .reshape((t, k))?
+                            .to_dtype(crate::DType::F32)?
+                            .contiguous()?;
+                        let ids_u32 = ids
+                            .reshape((nrows,))?
+                            .to_dtype(crate::DType::U32)?
+                            .contiguous()?;
+                        let x_flat = packed(&x_flat)?;
+                        let (xstore, _) = x_flat.storage_and_layout();
+                        let xv = match &*xstore {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("moe_gate_up PQ2_0: x not on vulkan"),
+                        };
+                        let ids_u32 = packed(&ids_u32)?;
+                        let (idstore, _) = ids_u32.storage_and_layout();
+                        let idv = match &*idstore {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("moe_gate_up PQ2_0: ids not on vulkan"),
+                        };
+                        let (_counts, offsets, _cursor, rowids) =
+                            dev.moe_bin_ids_dsl(idv, t, topk, e_cnt)?;
+                        let gy = dev.moe_grouped_pq2_0_dsl(
+                            &gr.resident(),
+                            xv,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            false,
+                        )?;
+                        let uy = dev.moe_grouped_pq2_0_dsl(
+                            &ur.resident(),
+                            xv,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            false,
+                        )?;
+                        let shape = |o| -> Result<Tensor> {
+                            crate::tensor::from_storage(
+                                Storage::Vulkan(o),
+                                (nrows, n),
+                                crate::op::BackpropOp::none(),
+                                false,
+                            )
+                            .reshape((t, topk, n))?
+                            .to_dtype(out_dtype)
+                        };
+                        return Ok((shape(gy)?, shape(uy)?));
                     }
                 }
             }
