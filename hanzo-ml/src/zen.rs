@@ -40,6 +40,8 @@ pub mod generation {
         /// Zen 7: Immutable foundation + EngramEdit/MoDE programmable memory +
         /// zero-materialization compressed behavioral/capability deltas + loop-in-middle recurrence.
         Zen7,
+        /// Zen 8: Test-time training (TTT-E2E) + persistent memory + null-space continual edits.
+        Zen8,
     }
 
     /// Orthogonal architectural capability matrix for a Zen generation or custom composition.
@@ -70,6 +72,7 @@ pub mod generation {
                 Self::Zen5 => "zen5",
                 Self::Zen6 => "zen6",
                 Self::Zen7 => "zen7",
+                Self::Zen8 => "zen8",
             }
         }
 
@@ -161,6 +164,20 @@ pub mod generation {
                     loop_in_middle_recurrence: false,
                 },
                 Self::Zen7 => ZenCapabilities {
+                    qk_norm: true,
+                    partial_rope: true,
+                    gated_attention: true,
+                    sparse_moe: true,
+                    shared_expert: true,
+                    gated_deltanet: true,
+                    hyper_connections: true,
+                    ple_ngram: true,
+                    qsa_sparse_attention: true,
+                    mode_programmable_memory: true,
+                    compressed_deltas: true,
+                    loop_in_middle_recurrence: true,
+                },
+                Self::Zen8 => ZenCapabilities {
                     qk_norm: true,
                     partial_rope: true,
                     gated_attention: true,

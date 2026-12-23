@@ -30,7 +30,10 @@ pub enum HwProfile {
     NvidiaGb10,
     NvidiaDatacenter,
     AmdRadeon8060S,
+    AmdRdna35Handheld,
+    AmdRdna2Console,
     AmdInstinct,
+    AmdXdna2Npu,
     VulkanWave32,
     VulkanWave64,
     Arm64Neon,
@@ -48,6 +51,8 @@ pub struct HwCaps {
     pub unified_memory: bool,
     pub supports_fp4: bool,
     pub supports_fp8: bool,
+    pub supports_int_dot8: bool,
+    pub supports_wmma: bool,
     pub supports_graph_capture: bool,
     pub max_splits_kv: usize,
 }
@@ -158,6 +163,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 32,
             },
@@ -170,6 +177,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 64,
             },
@@ -182,6 +191,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: true,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 64,
             },
@@ -194,6 +205,8 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: true,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 128,
             },
@@ -206,8 +219,38 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 64,
+            },
+            HwProfile::AmdRdna35Handheld => HwCaps {
+                name: "amd-rdna35-handheld-gfx1150",
+                subgroup_size: 32,
+                shared_mem_bytes: 64 * 1024,
+                bandwidth_gb_s: 128.0,
+                peak_bf16_tflops: 11.9,
+                unified_memory: true,
+                supports_fp4: false,
+                supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: true,
+                supports_graph_capture: true,
+                max_splits_kv: 32,
+            },
+            HwProfile::AmdRdna2Console => HwCaps {
+                name: "amd-rdna2-console-gfx1013",
+                subgroup_size: 64,
+                shared_mem_bytes: 64 * 1024,
+                bandwidth_gb_s: 437.0,
+                peak_bf16_tflops: 10.3,
+                unified_memory: true,
+                supports_fp4: false,
+                supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: false,
+                supports_graph_capture: true,
+                max_splits_kv: 32,
             },
             HwProfile::AmdInstinct => HwCaps {
                 name: "amd-instinct-mi300",
@@ -218,8 +261,24 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: true,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 128,
+            },
+            HwProfile::AmdXdna2Npu => HwCaps {
+                name: "amd-xdna2-npu",
+                subgroup_size: 1,
+                shared_mem_bytes: 64 * 1024,
+                bandwidth_gb_s: 256.0,
+                peak_bf16_tflops: 50.0,
+                unified_memory: true,
+                supports_fp4: false,
+                supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
+                supports_graph_capture: true,
+                max_splits_kv: 8,
             },
             HwProfile::VulkanWave32 => HwCaps {
                 name: "vulkan-wave32",
@@ -230,6 +289,8 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: false,
                 supports_graph_capture: true,
                 max_splits_kv: 32,
             },
@@ -242,6 +303,8 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: false,
                 supports_graph_capture: true,
                 max_splits_kv: 32,
             },
@@ -254,6 +317,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: false,
                 supports_graph_capture: false,
                 max_splits_kv: 8,
             },
@@ -266,6 +331,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: false,
                 supports_graph_capture: false,
                 max_splits_kv: 8,
             },
@@ -322,8 +389,9 @@ impl HwProfile {
             HwProfile::AppleM1Max | HwProfile::AppleM4Max => 12,
             HwProfile::NvidiaGb10 | HwProfile::AmdRadeon8060S => 16,
             HwProfile::NvidiaDatacenter | HwProfile::AmdInstinct => 16,
+            HwProfile::AmdRdna35Handheld | HwProfile::AmdRdna2Console => 12,
             HwProfile::VulkanWave32 | HwProfile::VulkanWave64 => 12,
-            HwProfile::Arm64Neon | HwProfile::X86Avx512 => 8,
+            HwProfile::AmdXdna2Npu | HwProfile::Arm64Neon | HwProfile::X86Avx512 => 8,
         };
         if tokens <= decode_crossover || num_experts == 1 {
             MoeSchedule::FusedDecodeWeighted
@@ -334,6 +402,37 @@ impl HwProfile {
             };
             MoeSchedule::CsrGroupedPrefill { bm }
         }
+    }
+
+    /// Format-aware MoE schedule selection.
+    ///
+    /// Packed `PQ2_0` expert banks on Vulkan / RDNA UMA targets switch to CSR-grouped
+    /// execution as soon as `tokens > 1` so expert weights are streamed once per active
+    /// expert across the batch instead of repeated per token.
+    pub fn select_moe_schedule_for_format(
+        self,
+        phase: ExecPhase,
+        format: QuantFormat,
+        num_experts: usize,
+        distinct_devices: usize,
+    ) -> MoeSchedule {
+        let tokens = phase.active_tokens();
+        if distinct_devices == 1
+            && num_experts > 1
+            && tokens > 1
+            && format == QuantFormat::Pq2_0
+            && matches!(
+                self,
+                HwProfile::AmdRadeon8060S
+                    | HwProfile::AmdRdna35Handheld
+                    | HwProfile::AmdRdna2Console
+                    | HwProfile::VulkanWave32
+                    | HwProfile::VulkanWave64
+            )
+        {
+            return MoeSchedule::CsrGroupedPrefill { bm: 4 };
+        }
+        self.select_moe_schedule(phase, num_experts, distinct_devices)
     }
 }
 
@@ -1391,7 +1490,25 @@ impl GraphCompiler {
             })
             .max()
             .unwrap_or(1);
-        let moe_sched = hw.select_moe_schedule(phase, max_experts, distinct_devices);
+        let moe_format = ir
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.op,
+                    OpKind::MoeGate { .. }
+                        | OpKind::MoeUp { .. }
+                        | OpKind::MoeDown { .. }
+                        | OpKind::FusedMoeGateUpSilu { .. }
+                        | OpKind::FusedMoeDownCombine { .. }
+                )
+            })
+            .flat_map(|n| n.inputs.iter())
+            .filter_map(|vid| ir.values.get(vid.0).map(|v| v.format))
+            .find(|f| *f == QuantFormat::Pq2_0)
+            .unwrap_or(QuantFormat::Q4K);
+        let moe_sched =
+            hw.select_moe_schedule_for_format(phase, moe_format, max_experts, distinct_devices);
         let fused_nodes = fuse_graph(&ir.nodes, &ir.values, moe_sched);
 
         // 4. Alias analysis + linear-scan buffer liveness planner.
@@ -1860,5 +1977,68 @@ mod tests {
         assert_eq!(st.misses, 5);
         assert_eq!(st.entries, 5);
         assert_eq!(st.hash_collisions, 0);
+    }
+
+    #[test]
+    fn compiler_lowers_all_hw_profiles_and_pq2_csr_schedule() {
+        let ir = build_qwen4_layer_ir(false, false, 1);
+        let compiler = GraphCompiler::new();
+        let decode = ExecPhase::Decode {
+            batch: 1,
+            ctx_len: 8192,
+        };
+        let spec = ExecPhase::SpecVerify {
+            batch: 1,
+            draft_len: 8,
+            ctx_len: 8192,
+        };
+
+        for hw in [
+            HwProfile::AppleM1Max,
+            HwProfile::AppleM4Max,
+            HwProfile::NvidiaGb10,
+            HwProfile::NvidiaDatacenter,
+            HwProfile::AmdRadeon8060S,
+            HwProfile::AmdRdna35Handheld,
+            HwProfile::AmdRdna2Console,
+            HwProfile::AmdInstinct,
+            HwProfile::AmdXdna2Npu,
+            HwProfile::VulkanWave32,
+            HwProfile::VulkanWave64,
+            HwProfile::Arm64Neon,
+            HwProfile::X86Avx512,
+        ] {
+            let (plan, _) = compiler.compile(&ir, hw, decode, None).unwrap();
+            assert_eq!(plan.hw, hw);
+            assert_eq!(plan.fused_op_count, 9);
+            assert!(!plan.steps.is_empty());
+        }
+
+        // RDNA 2 console (GFX1013) disables int_dot8 and WMMA; RDNA 3.5 handheld enables both.
+        assert!(!HwProfile::AmdRdna2Console.caps().supports_int_dot8);
+        assert!(!HwProfile::AmdRdna2Console.caps().supports_wmma);
+        assert!(HwProfile::AmdRdna35Handheld.caps().supports_int_dot8);
+        assert!(HwProfile::AmdRdna35Handheld.caps().supports_wmma);
+        assert!(HwProfile::AmdXdna2Npu.caps().supports_int_dot8);
+
+        // Packed PQ2_0 switches to CSR-grouped BM=4 on Vulkan/RDNA targets for M > 1.
+        assert_eq!(
+            HwProfile::AmdRdna2Console.select_moe_schedule_for_format(
+                spec,
+                QuantFormat::Pq2_0,
+                256,
+                1,
+            ),
+            MoeSchedule::CsrGroupedPrefill { bm: 4 }
+        );
+        assert_eq!(
+            HwProfile::AmdRdna35Handheld.select_moe_schedule_for_format(
+                decode,
+                QuantFormat::Pq2_0,
+                256,
+                1,
+            ),
+            MoeSchedule::FusedDecodeWeighted
+        );
     }
 }

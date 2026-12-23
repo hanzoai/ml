@@ -119,6 +119,7 @@ pub mod wgpu_backend;
 pub mod zen;
 pub mod zen6;
 pub mod zen7;
+pub mod zen8;
 
 #[cfg(feature = "cudnn")]
 pub use cuda_backend::cudnn;

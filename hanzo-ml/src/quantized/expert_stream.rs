@@ -39,7 +39,7 @@ pub enum LowMemoryProfile {
     Ultra = 1,
     /// 4–8 GB RAM (mobile / thin laptop): 1 GiB streamed expert LRU + page-cache bypass.
     Mobile = 2,
-    /// 8–16 GB RAM (laptops / unified-memory notebooks): 2 GiB streamed expert LRU.
+    /// 8–16 GB RAM (laptops / unified-memory notebooks): 2 GiB streamed expert LRU (~3.9 GiB peak RAM) + page-cache bypass.
     Laptop = 3,
     /// 12–16 GB UMA console / compact GPU: resident weights, Int8 KV, 1024-tok prefill chunk.
     Console = 4,
@@ -47,6 +47,8 @@ pub enum LowMemoryProfile {
     Handheld = 5,
     /// Unconstrained desktop / server GPU (resident weights, auto KV).
     Desktop = 6,
+    /// 16–24 GB RAM streaming workstation / default SSD-streamed profile: 8 GiB expert LRU (~9.9 GiB peak RAM) + page-cache bypass.
+    Workstation = 7,
 }
 
 impl LowMemoryProfile {
@@ -59,6 +61,7 @@ impl LowMemoryProfile {
             4 => Some(Self::Console),
             5 => Some(Self::Handheld),
             6 => Some(Self::Desktop),
+            7 => Some(Self::Workstation),
             _ => None,
         }
     }
@@ -66,20 +69,21 @@ impl LowMemoryProfile {
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "ultra" | "ios" | "edge" => Ok(Self::Ultra),
-            "mobile" | "phone" => Ok(Self::Mobile),
-            "laptop" | "macos" => Ok(Self::Laptop),
+            "ultra" | "ios" | "edge" | "256m" => Ok(Self::Ultra),
+            "mobile" | "phone" | "1g" | "1gb" => Ok(Self::Mobile),
+            "laptop" | "macos" | "2g" | "2gb" => Ok(Self::Laptop),
+            "workstation" | "8g" | "8gb" | "stream" => Ok(Self::Workstation),
             "console" => Ok(Self::Console),
             "handheld" | "apu" => Ok(Self::Handheld),
-            "desktop" | "workstation" | "off" => Ok(Self::Desktop),
+            "desktop" | "resident" | "off" => Ok(Self::Desktop),
             other => Err(format!(
-                "unknown low-memory profile `{other}` (expected auto|ultra|mobile|laptop|console|handheld|desktop)"
+                "unknown low-memory profile `{other}` (expected auto|ultra|mobile|laptop|workstation|console|handheld|desktop)"
             )),
         }
     }
 
     pub const fn streams_experts(self) -> bool {
-        matches!(self, Self::Ultra | Self::Mobile | Self::Laptop)
+        matches!(self, Self::Ultra | Self::Mobile | Self::Laptop | Self::Workstation)
     }
 
     pub const fn default_budget_bytes(self) -> Option<u64> {
@@ -89,18 +93,24 @@ impl LowMemoryProfile {
             Self::Ultra => Some(256 * MIB),
             Self::Mobile => Some(GIB),
             Self::Laptop => Some(2 * GIB),
+            Self::Workstation => Some(8 * GIB),
             Self::Auto | Self::Console | Self::Handheld | Self::Desktop => None,
         }
     }
 
     pub const fn default_no_page_cache(self) -> bool {
-        matches!(self, Self::Ultra | Self::Mobile)
+        matches!(self, Self::Ultra | Self::Mobile | Self::Laptop | Self::Workstation)
     }
 
     pub const fn prefers_compact_kv(self) -> bool {
         matches!(
             self,
-            Self::Ultra | Self::Mobile | Self::Laptop | Self::Console | Self::Handheld
+            Self::Ultra
+                | Self::Mobile
+                | Self::Laptop
+                | Self::Workstation
+                | Self::Console
+                | Self::Handheld
         )
     }
 
@@ -109,7 +119,7 @@ impl LowMemoryProfile {
             Self::Ultra => Some(256),
             Self::Mobile => Some(512),
             Self::Laptop | Self::Console => Some(1024),
-            Self::Handheld => Some(2048),
+            Self::Workstation | Self::Handheld => Some(2048),
             Self::Auto | Self::Desktop => None,
         }
     }
@@ -1388,12 +1398,24 @@ mod low_mem_tests {
         assert!(LowMemoryProfile::Mobile.streams_experts());
         assert_eq!(LowMemoryProfile::Mobile.default_budget_bytes(), Some(1024 * 1024 * 1024));
         assert!(LowMemoryProfile::Laptop.streams_experts());
-        assert!(!LowMemoryProfile::Laptop.default_no_page_cache());
+        assert!(LowMemoryProfile::Laptop.default_no_page_cache());
+        assert!(LowMemoryProfile::Workstation.default_no_page_cache());
         assert!(!LowMemoryProfile::Console.streams_experts());
         assert_eq!(LowMemoryProfile::Console.recommended_prefill_chunk(), Some(1024));
         assert!(!LowMemoryProfile::Handheld.streams_experts());
         assert_eq!(LowMemoryProfile::Handheld.recommended_prefill_chunk(), Some(2048));
         assert_eq!(LowMemoryProfile::parse("ultra").unwrap(), LowMemoryProfile::Ultra);
+        assert_eq!(LowMemoryProfile::parse("2g").unwrap(), LowMemoryProfile::Laptop);
+        assert_eq!(LowMemoryProfile::parse("8g").unwrap(), LowMemoryProfile::Workstation);
+        assert_eq!(LowMemoryProfile::parse("workstation").unwrap(), LowMemoryProfile::Workstation);
+        assert_eq!(LowMemoryProfile::Laptop.default_budget_bytes(), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(LowMemoryProfile::Workstation.default_budget_bytes(), Some(8 * 1024 * 1024 * 1024));
+        assert!(LowMemoryProfile::Laptop.default_no_page_cache());
+        assert!(LowMemoryProfile::Workstation.default_no_page_cache());
+        // Verify bank caps for a 40-layer MoE with 2.4 MiB experts scale linearly across 2 GB and 8 GB caches
+        let cap_2g = compute_explicit_bank_cap(2 * 1024 * 1024 * 1024, 40, 2_400_000, 256);
+        let cap_8g = compute_explicit_bank_cap(8 * 1024 * 1024 * 1024, 40, 2_400_000, 256);
+        assert!(cap_2g >= 16 && cap_2g < cap_8g && cap_8g <= 256);
         assert_eq!(LowMemoryProfile::parse("console").unwrap(), LowMemoryProfile::Console);
         assert_eq!(LowMemoryProfile::parse("handheld").unwrap(), LowMemoryProfile::Handheld);
         assert!(LowMemoryProfile::parse("invalid").is_err());
