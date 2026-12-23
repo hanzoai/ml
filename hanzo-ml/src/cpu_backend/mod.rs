@@ -1478,10 +1478,11 @@ impl Map2 for ConvTranspose2D<'_> {
 const ROWDOT_PAR_MIN: usize = 1 << 16;
 
 /// The row kernels need rows long enough to fill their vectors. Above a few thousand input
-/// rows the packed product has the better cache behavior.
+/// rows the packed product has the better cache behavior. An empty input has an empty
+/// output, which leaves no room for the per-block output offsets.
 #[cfg(target_arch = "x86_64")]
 fn rowdot_wanted(m: usize, k: usize) -> bool {
-    k >= 128 && m <= 2048
+    k >= 128 && (1..=2048).contains(&m)
 }
 
 struct MatMul((usize, usize, usize, usize));
