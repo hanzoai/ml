@@ -14422,11 +14422,12 @@ impl VulkanStorage {
             // takes the product, as it does when a grid does not fit.
             if d.len() == 2 {
                 let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
-                let scratch = (
-                    self.device.alloc_f32(k * mp),
-                    self.device.alloc_f32(n * mp),
-                );
-                if let (Ok(at), Ok(ct)) = scratch {
+                // The second buffer is asked for only once the first is held.
+                let scratch = self
+                    .device
+                    .alloc_f32(k * mp)
+                    .and_then(|at| Ok((at, self.device.alloc_f32(n * mp)?)));
+                if let Ok((at, ct)) = scratch {
                     self.device.dispatch(
                         "transpose_pad",
                         &[lc_buf, at.buffer],
