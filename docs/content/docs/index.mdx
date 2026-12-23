@@ -1,0 +1,18 @@
+---
+title: Hanzo ML
+description: Pure-Rust tensor runtime, orthogonal Zen 6/7/8 GPU DSL, packed quantization, and bounded-RAM expert streaming.
+---
+
+Hanzo ML (`hanzo-ml`, `hanzo-kernel`, `hanzo-nn`, `hanzo-quant`) is a single-binary pure-Rust deep learning stack spanning CUDA, ROCm, Metal, Vulkan, WebGPU/DX12, CPU SIMD, and AMD XDNA2 NPU profiles.
+
+## Orthogonal Architecture
+
+Every Zen architectural capability lives on an independent, composable axis under `hanzo_ml::zen` and `hanzo_kernel::{zen6, zen7, zen8}`:
+
+- **Generation (`generation`)**: `Zen1`..`Zen8` capability matrices and execution formats.
+- **Hyper-Connections (`hyper`)**: Multi-stream RMSNorm, stream mixing, and gated combine.
+- **Attention (`attention`)**: Partial NeoX RoPE, QK-Norm, gated output (`mul_sigmoid`), FlashAttention, QSA/LSA, DFlash2.
+- **Recurrence (`recurrence`)**: Gated DeltaNet scan, conv1d step, fused 128-dim decode mixer.
+- **Sparse MoE (`moe`)**: Router top-k, CSR binning, SwiGLU merged, weighted combine, CSR-grouped GEMMs.
+- **Programmable Memory (`memory`)**: PLE n-gram hashing, gating, and MVCC sparse overlays.
+- **Quantization (`quant`)**: `PQ2_0`, `PTQ1_0`, `MXFP4`, `Q4_K`, `Q6_K`, `AFQ`, FWHT rotations.

@@ -121,6 +121,7 @@ pub mod wgpu_backend;
 pub mod zen;
 pub mod zen6;
 pub mod zen7;
+pub mod zen8;
 
 #[cfg(feature = "cudnn")]
 pub use cuda_backend::cudnn;
@@ -182,7 +183,7 @@ pub use wgpu_backend as wgpu_be;
 #[cfg(not(feature = "wgpu"))]
 pub use dummy_wgpu_backend as wgpu_be;
 
-pub use wgpu_be::{WgpuDevice, WgpuStorage};
+pub use wgpu_be::{WgpuAdapterInfo, WgpuDevice, WgpuStorage};
 
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;

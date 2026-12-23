@@ -30,7 +30,10 @@ pub enum HwProfile {
     NvidiaGb10,
     NvidiaDatacenter,
     AmdRadeon8060S,
+    AmdRdna35Handheld,
+    AmdRdna2Console,
     AmdInstinct,
+    AmdXdna2Npu,
     VulkanWave32,
     VulkanWave64,
     Arm64Neon,
@@ -48,6 +51,8 @@ pub struct HwCaps {
     pub unified_memory: bool,
     pub supports_fp4: bool,
     pub supports_fp8: bool,
+    pub supports_int_dot8: bool,
+    pub supports_wmma: bool,
     pub supports_graph_capture: bool,
     pub max_splits_kv: usize,
 }
@@ -158,6 +163,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 32,
             },
@@ -170,6 +177,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 64,
             },
@@ -182,6 +191,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: true,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 64,
             },
@@ -194,6 +205,8 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: true,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 128,
             },
@@ -206,8 +219,38 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 64,
+            },
+            HwProfile::AmdRdna35Handheld => HwCaps {
+                name: "amd-rdna35-handheld-gfx1150",
+                subgroup_size: 32,
+                shared_mem_bytes: 64 * 1024,
+                bandwidth_gb_s: 128.0,
+                peak_bf16_tflops: 11.9,
+                unified_memory: true,
+                supports_fp4: false,
+                supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: true,
+                supports_graph_capture: true,
+                max_splits_kv: 32,
+            },
+            HwProfile::AmdRdna2Console => HwCaps {
+                name: "amd-rdna2-console-gfx1013",
+                subgroup_size: 64,
+                shared_mem_bytes: 64 * 1024,
+                bandwidth_gb_s: 437.0,
+                peak_bf16_tflops: 10.3,
+                unified_memory: true,
+                supports_fp4: false,
+                supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: false,
+                supports_graph_capture: true,
+                max_splits_kv: 32,
             },
             HwProfile::AmdInstinct => HwCaps {
                 name: "amd-instinct-mi300",
@@ -218,8 +261,24 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: true,
                 supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
                 supports_graph_capture: true,
                 max_splits_kv: 128,
+            },
+            HwProfile::AmdXdna2Npu => HwCaps {
+                name: "amd-xdna2-npu",
+                subgroup_size: 1,
+                shared_mem_bytes: 64 * 1024,
+                bandwidth_gb_s: 256.0,
+                peak_bf16_tflops: 50.0,
+                unified_memory: true,
+                supports_fp4: false,
+                supports_fp8: true,
+                supports_int_dot8: true,
+                supports_wmma: true,
+                supports_graph_capture: true,
+                max_splits_kv: 8,
             },
             HwProfile::VulkanWave32 => HwCaps {
                 name: "vulkan-wave32",
@@ -230,6 +289,8 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: false,
                 supports_graph_capture: true,
                 max_splits_kv: 32,
             },
@@ -242,6 +303,8 @@ impl HwProfile {
                 unified_memory: false,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: false,
+                supports_wmma: false,
                 supports_graph_capture: true,
                 max_splits_kv: 32,
             },
@@ -254,6 +317,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: false,
                 supports_graph_capture: false,
                 max_splits_kv: 8,
             },
@@ -266,6 +331,8 @@ impl HwProfile {
                 unified_memory: true,
                 supports_fp4: false,
                 supports_fp8: false,
+                supports_int_dot8: true,
+                supports_wmma: false,
                 supports_graph_capture: false,
                 max_splits_kv: 8,
             },
@@ -322,8 +389,9 @@ impl HwProfile {
             HwProfile::AppleM1Max | HwProfile::AppleM4Max => 12,
             HwProfile::NvidiaGb10 | HwProfile::AmdRadeon8060S => 16,
             HwProfile::NvidiaDatacenter | HwProfile::AmdInstinct => 16,
+            HwProfile::AmdRdna35Handheld | HwProfile::AmdRdna2Console => 12,
             HwProfile::VulkanWave32 | HwProfile::VulkanWave64 => 12,
-            HwProfile::Arm64Neon | HwProfile::X86Avx512 => 8,
+            HwProfile::AmdXdna2Npu | HwProfile::Arm64Neon | HwProfile::X86Avx512 => 8,
         };
         if tokens <= decode_crossover || num_experts == 1 {
             MoeSchedule::FusedDecodeWeighted
@@ -334,6 +402,37 @@ impl HwProfile {
             };
             MoeSchedule::CsrGroupedPrefill { bm }
         }
+    }
+
+    /// Format-aware MoE schedule selection.
+    ///
+    /// Packed `PQ2_0` expert banks on Vulkan / RDNA UMA targets switch to CSR-grouped
+    /// execution as soon as `tokens > 1` so expert weights are streamed once per active
+    /// expert across the batch instead of repeated per token.
+    pub fn select_moe_schedule_for_format(
+        self,
+        phase: ExecPhase,
+        format: QuantFormat,
+        num_experts: usize,
+        distinct_devices: usize,
+    ) -> MoeSchedule {
+        let tokens = phase.active_tokens();
+        if distinct_devices == 1
+            && num_experts > 1
+            && tokens > 1
+            && format == QuantFormat::Pq2_0
+            && matches!(
+                self,
+                HwProfile::AmdRadeon8060S
+                    | HwProfile::AmdRdna35Handheld
+                    | HwProfile::AmdRdna2Console
+                    | HwProfile::VulkanWave32
+                    | HwProfile::VulkanWave64
+            )
+        {
+            return MoeSchedule::CsrGroupedPrefill { bm: 4 };
+        }
+        self.select_moe_schedule(phase, num_experts, distinct_devices)
     }
 }
 
@@ -1391,7 +1490,25 @@ impl GraphCompiler {
             })
             .max()
             .unwrap_or(1);
-        let moe_sched = hw.select_moe_schedule(phase, max_experts, distinct_devices);
+        let moe_format = ir
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.op,
+                    OpKind::MoeGate { .. }
+                        | OpKind::MoeUp { .. }
+                        | OpKind::MoeDown { .. }
+                        | OpKind::FusedMoeGateUpSilu { .. }
+                        | OpKind::FusedMoeDownCombine { .. }
+                )
+            })
+            .flat_map(|n| n.inputs.iter())
+            .filter_map(|vid| ir.values.get(vid.0).map(|v| v.format))
+            .find(|f| *f == QuantFormat::Pq2_0)
+            .unwrap_or(QuantFormat::Q4K);
+        let moe_sched =
+            hw.select_moe_schedule_for_format(phase, moe_format, max_experts, distinct_devices);
         let fused_nodes = fuse_graph(&ir.nodes, &ir.values, moe_sched);
 
         // 4. Alias analysis + linear-scan buffer liveness planner.
@@ -1860,5 +1977,492 @@ mod tests {
         assert_eq!(st.misses, 5);
         assert_eq!(st.entries, 5);
         assert_eq!(st.hash_collisions, 0);
+    }
+
+    #[test]
+    fn compiler_lowers_all_hw_profiles_and_pq2_csr_schedule() {
+        let ir = build_qwen4_layer_ir(false, false, 1);
+        let compiler = GraphCompiler::new();
+        let decode = ExecPhase::Decode {
+            batch: 1,
+            ctx_len: 8192,
+        };
+        let spec = ExecPhase::SpecVerify {
+            batch: 1,
+            draft_len: 8,
+            ctx_len: 8192,
+        };
+
+        for hw in [
+            HwProfile::AppleM1Max,
+            HwProfile::AppleM4Max,
+            HwProfile::NvidiaGb10,
+            HwProfile::NvidiaDatacenter,
+            HwProfile::AmdRadeon8060S,
+            HwProfile::AmdRdna35Handheld,
+            HwProfile::AmdRdna2Console,
+            HwProfile::AmdInstinct,
+            HwProfile::AmdXdna2Npu,
+            HwProfile::VulkanWave32,
+            HwProfile::VulkanWave64,
+            HwProfile::Arm64Neon,
+            HwProfile::X86Avx512,
+        ] {
+            let (plan, _) = compiler.compile(&ir, hw, decode, None).unwrap();
+            assert_eq!(plan.hw, hw);
+            assert_eq!(plan.fused_op_count, 9);
+            assert!(!plan.steps.is_empty());
+        }
+
+        // RDNA 2 console (GFX1013) disables int_dot8 and WMMA; RDNA 3.5 handheld enables both.
+        assert!(!HwProfile::AmdRdna2Console.caps().supports_int_dot8);
+        assert!(!HwProfile::AmdRdna2Console.caps().supports_wmma);
+        assert!(HwProfile::AmdRdna35Handheld.caps().supports_int_dot8);
+        assert!(HwProfile::AmdRdna35Handheld.caps().supports_wmma);
+        assert!(HwProfile::AmdXdna2Npu.caps().supports_int_dot8);
+
+        // Packed PQ2_0 switches to CSR-grouped BM=4 on Vulkan/RDNA targets for M > 1.
+        assert_eq!(
+            HwProfile::AmdRdna2Console.select_moe_schedule_for_format(
+                spec,
+                QuantFormat::Pq2_0,
+                256,
+                1,
+            ),
+            MoeSchedule::CsrGroupedPrefill { bm: 4 }
+        );
+        assert_eq!(
+            HwProfile::AmdRdna35Handheld.select_moe_schedule_for_format(
+                decode,
+                QuantFormat::Pq2_0,
+                256,
+                1,
+            ),
+            MoeSchedule::FusedDecodeWeighted
+        );
+    }
+
+    /// Independently verify the strict buffer liveness non-overlap invariant on any compiled plan:
+    /// no two simultaneously live intermediate buffers (outside legal single-step in-place handoffs)
+    /// may ever share overlapping byte offsets in the scratch arena.
+    fn assert_strict_liveness_non_overlap(ir: &GraphIr, plan: &CompiledPlan) {
+        let mut def_step: HashMap<ValueId, usize> = HashMap::new();
+        let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+        for (step_idx, step) in plan.steps.iter().enumerate() {
+            for &inp in &step.inputs {
+                last_use.insert(inp, step_idx);
+            }
+            for &out in &step.outputs {
+                def_step.entry(out).or_insert(step_idx);
+                last_use.entry(out).or_insert(step_idx);
+            }
+        }
+
+        // Verify every scratch slot is 256B-aligned and lies strictly within planned_scratch_bytes.
+        for slot in &plan.memory.slots {
+            assert_eq!(slot.byte_offset % 256, 0, "slot {} unaligned", slot.slot_id);
+            let aligned_sz = align256(slot.size_bytes);
+            assert!(
+                slot.byte_offset + aligned_sz <= plan.memory.planned_scratch_bytes,
+                "slot {} overflows scratch arena",
+                slot.slot_id
+            );
+        }
+
+        // Verify every distinct pair of ScratchSlots is strictly disjoint in byte offsets.
+        for i in 0..plan.memory.slots.len() {
+            let a = plan.memory.slots[i];
+            let a_end = a.byte_offset + align256(a.size_bytes);
+            for j in (i + 1)..plan.memory.slots.len() {
+                let b = plan.memory.slots[j];
+                let b_end = b.byte_offset + align256(b.size_bytes);
+                assert!(
+                    a_end <= b.byte_offset || b_end <= a.byte_offset,
+                    "slots {} [{}, {}) and {} [{}, {}) overlap",
+                    a.slot_id,
+                    a.byte_offset,
+                    a_end,
+                    b.slot_id,
+                    b.byte_offset,
+                    b_end
+                );
+            }
+        }
+
+        // Verify every surviving non-external intermediate has a valid slot big enough for its data,
+        // and collect (vid, def, last_use, byte_start, byte_end).
+        let mut live_ranges: Vec<(ValueId, usize, usize, usize, usize)> = Vec::new();
+        for (&vid, &d) in &def_step {
+            let desc = &ir.values[vid.0];
+            if desc.external {
+                continue;
+            }
+            let &sid = plan
+                .memory
+                .value_to_slot
+                .get(&vid)
+                .expect("non-external intermediate missing scratch slot");
+            let slot = plan.memory.slots[sid];
+            let need = align256(desc.size_bytes());
+            assert!(
+                slot.size_bytes >= need,
+                "value {:?} needs {need}B but slot {sid} is only {}B",
+                vid,
+                slot.size_bytes
+            );
+            let u = *last_use.get(&vid).unwrap_or(&d);
+            live_ranges.push((vid, d, u, slot.byte_offset, slot.byte_offset + align256(slot.size_bytes)));
+        }
+
+        // Pairwise check: two distinct values with overlapping byte ranges can ONLY touch at a
+        // legal in-place alias handoff (u1 == d2 or u2 == d1 where one aliases the other's root),
+        // NEVER strictly overlap in lifetime, and NEVER share bytes if non-aliased with overlapping [d, u].
+        let alias_root = |v: ValueId| -> ValueId {
+            plan.memory.inplace_aliases.get(&v).copied().unwrap_or(v)
+        };
+        for i in 0..live_ranges.len() {
+            let (v1, d1, u1, s1, e1) = live_ranges[i];
+            for j in (i + 1)..live_ranges.len() {
+                let (v2, d2, u2, s2, e2) = live_ranges[j];
+                let bytes_overlap = s1 < e2 && s2 < e1;
+                if !bytes_overlap {
+                    continue;
+                }
+                let same_alias_chain = alias_root(v1) == alias_root(v2);
+                if same_alias_chain {
+                    // Legal in-place chain: lifetimes may touch at the handoff step (u1 == d2 or u2 == d1),
+                    // never strictly overlap (`d1 < u2 && d2 < u1` is forbidden unless strictly handoff).
+                    assert!(
+                        u1 <= d2 || u2 <= d1,
+                        "aliased values {v1:?} [{d1},{u1}] and {v2:?} [{d2},{u2}] overlap strictly"
+                    );
+                } else {
+                    // Non-aliased values reusing a slot must have completely disjoint closed intervals.
+                    assert!(
+                        u1 < d2 || u2 < d1,
+                        "simultaneously live buffers {v1:?} [{d1},{u1}] and {v2:?} [{d2},{u2}] share bytes [{s1},{e1}) vs [{s2},{e2})"
+                    );
+                }
+            }
+        }
+
+        assert!(plan.memory.planned_scratch_bytes <= plan.memory.post_fusion_intermediate_bytes);
+        assert!(plan.memory.post_fusion_intermediate_bytes <= plan.memory.naive_intermediate_bytes);
+    }
+
+    #[test]
+    fn buffer_liveness_non_overlap_invariant_across_complex_dags() {
+        let compiler = GraphCompiler::new();
+        let decode = ExecPhase::Decode {
+            batch: 1,
+            ctx_len: 8192,
+        };
+        let prefill = ExecPhase::Prefill {
+            tokens: 64,
+            ctx_len: 8192,
+        };
+
+        // 1. Full Qwen4/Zen7 layer IR under both decode and prefill fusion schedules.
+        let qwen_ir = build_qwen4_layer_ir(false, false, 1);
+        for phase in [decode, prefill] {
+            let (plan, _) = compiler
+                .compile(&qwen_ir, HwProfile::NvidiaGb10, phase, None)
+                .unwrap();
+            assert_strict_liveness_non_overlap(&qwen_ir, &plan);
+        }
+
+        // 2. Stress diamond + long-lived residual skip + chained in-place + fan-out guard DAG
+        //    with mixed QuantFormats and varying buffer sizes.
+        let mut ir = GraphIr::new().with_driver_caps("cpu-test");
+        let inp = ir.add_external("inp", 4096, QuantFormat::Bf16);
+        let w_pq2 = ir.add_external("w_pq2", 4096 * 4096, QuantFormat::Pq2_0);
+        let w_q4k = ir.add_external("w_q4k", 4096 * 4096, QuantFormat::Q4K);
+
+        let a = ir.add_temp("a", 4096, QuantFormat::Bf16); // long-lived residual skip
+        let b = ir.add_temp("b", 4096, QuantFormat::Bf16); // branch 1
+        let c = ir.add_temp("c", 8192, QuantFormat::Fp32); // branch 2 (larger)
+        let d = ir.add_temp("d", 4096, QuantFormat::Bf16); // in-place on b
+        let e = ir.add_temp("e", 8192, QuantFormat::Fp32); // in-place on c
+        let f = ir.add_temp("f", 4096, QuantFormat::Fp8E4M3); // narrow buffer
+        let g = ir.add_temp("g", 4096, QuantFormat::Bf16); // merge b/d + e
+        let h = ir.add_temp("h", 4096, QuantFormat::Bf16); // fan-out value (used twice -> must NOT alias)
+        let i_val = ir.add_temp("i", 4096, QuantFormat::Bf16);
+        let j_val = ir.add_temp("j", 4096, QuantFormat::Bf16);
+        let out = ir.add_external("out", 4096, QuantFormat::Bf16);
+
+        ir.push_op(OpKind::RmsNorm, vec![inp], vec![a], vec![], false);
+        ir.push_op(
+            OpKind::QuantLinear { weight_fmt: QuantFormat::Pq2_0 },
+            vec![a, w_pq2],
+            vec![b],
+            vec![],
+            false,
+        );
+        ir.push_op(
+            OpKind::QuantLinear { weight_fmt: QuantFormat::Q4K },
+            vec![a, w_q4k],
+            vec![c],
+            vec![],
+            false,
+        );
+        ir.push_op(OpKind::PointwiseMap { tag: "silu".into() }, vec![b], vec![d], vec![], true);
+        ir.push_op(OpKind::PointwiseMap { tag: "scale".into() }, vec![c], vec![e], vec![], true);
+        ir.push_op(OpKind::RmsNorm, vec![d], vec![f], vec![], false);
+        ir.push_op(OpKind::HyperWriteback, vec![d, e, f], vec![g], vec![], false);
+        ir.push_op(OpKind::RmsNorm, vec![g], vec![h], vec![], true);
+        // h is consumed by TWO later ops (i_val and j_val), so i_val must NOT alias h in-place!
+        ir.push_op(OpKind::PointwiseMap { tag: "neg".into() }, vec![h], vec![i_val], vec![], true);
+        ir.push_op(OpKind::HyperWriteback, vec![h, i_val, a], vec![j_val], vec![], false);
+        ir.push_op(OpKind::RmsNorm, vec![j_val], vec![out], vec![], false);
+        ir.mark_output(out);
+
+        let (plan, _) = compiler
+            .compile(&ir, HwProfile::AmdRdna35Handheld, decode, None)
+            .unwrap();
+        assert_strict_liveness_non_overlap(&ir, &plan);
+        // Fan-out guard: `i_val` must NOT in-place alias `h` because `h` is still live for `j_val`.
+        assert!(
+            !plan.memory.inplace_aliases.contains_key(&i_val),
+            "fan-out value h must not be overwritten in-place by i_val"
+        );
+    }
+
+    #[test]
+    fn quant_format_bytes_for_exact_bit_packing_math() {
+        // Exact bit-packing formulas (4-byte aligned ceil(elems * bits_per_elem / 8)):
+        // Pq2_0: 2.125 bpw (34 B / 128 elems -> 36 B aligned; 68 B / 256 elems exact)
+        assert_eq!(QuantFormat::Pq2_0.bytes_for(0), 0);
+        assert_eq!(QuantFormat::Pq2_0.bytes_for(128), 36);
+        assert_eq!(QuantFormat::Pq2_0.bytes_for(256), 68);
+        assert_eq!(QuantFormat::Pq2_0.bytes_for(512), 136);
+        assert_eq!(QuantFormat::Pq2_0.bytes_for(2048), 544);
+
+        // Ptq1_0: 1.75 bpw (28 B / 128 elems exact)
+        assert_eq!(QuantFormat::Ptq1_0.bytes_for(0), 0);
+        assert_eq!(QuantFormat::Ptq1_0.bytes_for(128), 28);
+        assert_eq!(QuantFormat::Ptq1_0.bytes_for(256), 56);
+        assert_eq!(QuantFormat::Ptq1_0.bytes_for(2048), 448);
+
+        // MxFp4: 4.25 bpw (17 B / 32 elems -> 20 B aligned; 68 B / 128 elems exact)
+        assert_eq!(QuantFormat::MxFp4.bytes_for(0), 0);
+        assert_eq!(QuantFormat::MxFp4.bytes_for(32), 20);
+        assert_eq!(QuantFormat::MxFp4.bytes_for(128), 68);
+        assert_eq!(QuantFormat::MxFp4.bytes_for(256), 136);
+
+        // Q4K: 4.5 bpw (144 B / 256 elems exact)
+        assert_eq!(QuantFormat::Q4K.bytes_for(0), 0);
+        assert_eq!(QuantFormat::Q4K.bytes_for(256), 144);
+        assert_eq!(QuantFormat::Q4K.bytes_for(512), 288);
+
+        // Q6K: 6.5625 bpw (210 B / 256 elems -> 212 B aligned; 420 B / 512 elems exact)
+        assert_eq!(QuantFormat::Q6K.bytes_for(0), 0);
+        assert_eq!(QuantFormat::Q6K.bytes_for(256), 212);
+        assert_eq!(QuantFormat::Q6K.bytes_for(512), 420);
+
+        // Fp8E4M3: 8.0 bpw
+        assert_eq!(QuantFormat::Fp8E4M3.bytes_for(0), 0);
+        assert_eq!(QuantFormat::Fp8E4M3.bytes_for(1), 4);
+        assert_eq!(QuantFormat::Fp8E4M3.bytes_for(4), 4);
+        assert_eq!(QuantFormat::Fp8E4M3.bytes_for(5), 8);
+        assert_eq!(QuantFormat::Fp8E4M3.bytes_for(256), 256);
+
+        // Bf16 / Fp16: 16.0 bpw
+        for fmt in [QuantFormat::Bf16, QuantFormat::Fp16] {
+            assert_eq!(fmt.bytes_for(0), 0);
+            assert_eq!(fmt.bytes_for(1), 4);
+            assert_eq!(fmt.bytes_for(2), 4);
+            assert_eq!(fmt.bytes_for(3), 8);
+            assert_eq!(fmt.bytes_for(256), 512);
+        }
+
+        // Fp32: 32.0 bpw
+        assert_eq!(QuantFormat::Fp32.bytes_for(0), 0);
+        assert_eq!(QuantFormat::Fp32.bytes_for(1), 4);
+        assert_eq!(QuantFormat::Fp32.bytes_for(256), 1024);
+
+        // Universal invariants across all formats: 4-byte alignment, monotonicity, bit-capacity bound.
+        let all_formats = [
+            QuantFormat::Pq2_0,
+            QuantFormat::Ptq1_0,
+            QuantFormat::MxFp4,
+            QuantFormat::Q4K,
+            QuantFormat::Q6K,
+            QuantFormat::Fp8E4M3,
+            QuantFormat::Bf16,
+            QuantFormat::Fp16,
+            QuantFormat::Fp32,
+            QuantFormat::Afq { bits: 4, group_size: 64 },
+        ];
+        let sizes = [0usize, 1, 3, 7, 32, 128, 256, 512, 2048];
+        for fmt in all_formats {
+            let mut prev = 0usize;
+            for &n in &sizes {
+                let b = fmt.bytes_for(n);
+                assert_eq!(b % 4, 0, "{fmt:?}.bytes_for({n}) = {b} not 4-byte aligned");
+                assert!(b >= prev, "{fmt:?} not monotonic at n={n}");
+                let min_bytes = ((n as f64) * (fmt.bits_per_elem() as f64) / 8.0).ceil() as usize;
+                assert!(b >= min_bytes, "{fmt:?}.bytes_for({n}) = {b} < {min_bytes}");
+                assert!(b < min_bytes + 4, "{fmt:?}.bytes_for({n}) = {b} over-padded past 4B");
+                prev = b;
+            }
+        }
+    }
+
+    #[test]
+    fn select_split_kv_power_of_two_and_bounds_across_all_13_profiles() {
+        let all_profiles = [
+            HwProfile::AppleM1Max,
+            HwProfile::AppleM4Max,
+            HwProfile::NvidiaGb10,
+            HwProfile::NvidiaDatacenter,
+            HwProfile::AmdRadeon8060S,
+            HwProfile::AmdRdna35Handheld,
+            HwProfile::AmdRdna2Console,
+            HwProfile::AmdInstinct,
+            HwProfile::AmdXdna2Npu,
+            HwProfile::VulkanWave32,
+            HwProfile::VulkanWave64,
+            HwProfile::Arm64Neon,
+            HwProfile::X86Avx512,
+        ];
+        assert_eq!(all_profiles.len(), 13);
+
+        let head_dims = [32usize, 64, 128, 256];
+        let ctx_lens = [0usize, 512, 1023, 1024, 2048, 4096, 8192, 16_384, 32_768, 131_072];
+        let gqa_ratios = [1usize, 2, 4, 8, 12, 16];
+        let batches = [0usize, 1, 2, 4, 8, 15, 16, 32];
+
+        for hw in all_profiles {
+            let caps = hw.caps();
+            assert!(
+                caps.max_splits_kv.is_power_of_two() && caps.max_splits_kv >= 4,
+                "{hw:?} max_splits_kv={} must be power of two >= 4",
+                caps.max_splits_kv
+            );
+            for &hd in &head_dims {
+                for &gqa in &gqa_ratios {
+                    let expected_cap = if gqa >= 8 {
+                        caps.max_splits_kv
+                    } else {
+                        (caps.max_splits_kv / 2).max(4)
+                    };
+                    for &batch in &batches {
+                        let mut prev_splits = 0usize;
+                        for &ctx in &ctx_lens {
+                            let s = hw.select_split_kv(hd, ctx, gqa, batch);
+                            assert!(s >= 1, "{hw:?} splits must be >= 1");
+                            assert!(
+                                s <= expected_cap && s <= caps.max_splits_kv,
+                                "{hw:?} splits={s} exceeded cap {expected_cap} (hd={hd} ctx={ctx} gqa={gqa} b={batch})"
+                            );
+                            assert!(
+                                s.is_power_of_two(),
+                                "{hw:?} splits={s} is not a power of 2 (hd={hd} ctx={ctx} gqa={gqa} b={batch})"
+                            );
+                            if ctx < 1024 || batch >= 16 {
+                                assert_eq!(s, 1, "{hw:?} short ctx or large batch must use 1 split");
+                            }
+                            assert!(
+                                s >= prev_splits,
+                                "{hw:?} splits not monotonic in ctx_len: {s} < {prev_splits}"
+                            );
+                            prev_splits = s;
+                        }
+                    }
+                    // Monotonically non-increasing in batch for fixed ctx_len.
+                    let mut prev_b = usize::MAX;
+                    for &batch in &[1usize, 2, 4, 8, 15, 16, 32] {
+                        let s = hw.select_split_kv(hd, 32_768, gqa, batch);
+                        assert!(s <= prev_b, "{hw:?} splits increased with larger batch");
+                        prev_b = s;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn speculative_rollback_fail_closed_all_state_kinds() {
+        let compiler = GraphCompiler::new();
+        let all_states = [
+            StateKind::KvPages,
+            StateKind::GdnRecurrent,
+            StateKind::GdnConv,
+            StateKind::QsaLsaIndex,
+            StateKind::PleHistory,
+            StateKind::MemoryOverlayRev,
+            StateKind::SamplingRng,
+            StateKind::HyperStreams,
+        ];
+        let spec = ExecPhase::SpecVerify {
+            batch: 1,
+            draft_len: 4,
+            ctx_len: 4096,
+        };
+        let decode = ExecPhase::Decode {
+            batch: 1,
+            ctx_len: 4096,
+        };
+
+        for (idx, &kind) in all_states.iter().enumerate() {
+            let other = all_states[(idx + 1) % all_states.len()];
+
+            let build_ir = |effect_groups: &[Vec<StateEffect>]| -> GraphIr {
+                let mut ir = GraphIr::new().with_driver_caps("spec-test");
+                let mut cur = ir.add_external("x", 1024, QuantFormat::Bf16);
+                for (i, effs) in effect_groups.iter().enumerate() {
+                    let nxt = if i + 1 == effect_groups.len() {
+                        ir.add_external("y", 1024, QuantFormat::Bf16)
+                    } else {
+                        ir.add_temp(format!("t{i}"), 1024, QuantFormat::Bf16)
+                    };
+                    ir.push_op(OpKind::RmsNorm, vec![cur], vec![nxt], effs.clone(), false);
+                    cur = nxt;
+                }
+                ir.mark_output(cur);
+                ir
+            };
+
+            // 1. Uncheckpointed write under SpecVerify MUST fail closed with exact StateKind.
+            let ir_unck = build_ir(&[vec![StateEffect::Write(kind)]]);
+            assert_eq!(
+                compiler.compile(&ir_unck, HwProfile::AppleM4Max, spec, None).unwrap_err(),
+                CompileError::UncheckpointedSpeculativeMutation(kind)
+            );
+            // Same IR succeeds in non-speculative Decode phase.
+            assert!(compiler.compile(&ir_unck, HwProfile::AppleM4Max, decode, None).is_ok());
+
+            // 2. Write BEFORE Checkpoint (wrong order) MUST fail closed.
+            let ir_wrong_order = build_ir(&[
+                vec![StateEffect::Write(kind)],
+                vec![StateEffect::Checkpoint(kind)],
+            ]);
+            assert_eq!(
+                compiler.compile(&ir_wrong_order, HwProfile::AppleM4Max, spec, None).unwrap_err(),
+                CompileError::UncheckpointedSpeculativeMutation(kind)
+            );
+
+            // 3. Checkpointing a DIFFERENT StateKind MUST still fail closed on `kind`.
+            let ir_wrong_kind = build_ir(&[
+                vec![StateEffect::Checkpoint(other)],
+                vec![StateEffect::Write(kind)],
+            ]);
+            assert_eq!(
+                compiler.compile(&ir_wrong_kind, HwProfile::AppleM4Max, spec, None).unwrap_err(),
+                CompileError::UncheckpointedSpeculativeMutation(kind)
+            );
+
+            // 4. Pure Read without checkpoint is allowed under SpecVerify.
+            let ir_read = build_ir(&[vec![StateEffect::Read(kind)]]);
+            assert!(compiler.compile(&ir_read, HwProfile::AppleM4Max, spec, None).is_ok());
+
+            // 5. Proper Checkpoint -> Write -> Rollback passes verification.
+            let ir_safe = build_ir(&[
+                vec![StateEffect::Checkpoint(kind)],
+                vec![StateEffect::Write(kind)],
+                vec![StateEffect::Rollback(kind)],
+            ]);
+            assert!(compiler.compile(&ir_safe, HwProfile::AppleM4Max, spec, None).is_ok());
+        }
     }
 }

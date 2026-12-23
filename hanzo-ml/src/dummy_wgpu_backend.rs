@@ -2,6 +2,21 @@
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 
+/// Probed hardware metadata and capability limits for a [`WgpuDevice`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WgpuAdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub is_integrated: bool,
+    pub shader_f16: bool,
+    pub max_buffer_size: u64,
+    pub max_storage_buffer_binding_size: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct WgpuDevice;
 
@@ -30,6 +45,27 @@ macro_rules! fail {
     () => {
         unimplemented!("wgpu support has not been enabled, add `wgpu` feature to enable.")
     };
+}
+
+impl WgpuDevice {
+    pub fn adapter_description(&self) -> &str {
+        ""
+    }
+    pub fn adapter_info(&self) -> &WgpuAdapterInfo {
+        fail!()
+    }
+    pub fn supports_shader_f16(&self) -> bool {
+        false
+    }
+    pub fn max_storage_buffer_binding_size(&self) -> u32 {
+        0
+    }
+    pub fn max_buffer_size(&self) -> u64 {
+        0
+    }
+    pub fn is_integrated(&self) -> bool {
+        false
+    }
 }
 
 impl crate::backend::BackendStorage for WgpuStorage {

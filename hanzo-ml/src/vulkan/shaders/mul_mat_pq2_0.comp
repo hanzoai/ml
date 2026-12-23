@@ -1,8 +1,11 @@
 #version 450
-// PQ2_0 matrix-matrix product (prefill): y[m, n] = sum_k x[m, k] * W[n, k] with W stored in native
-// GGML PQ2_0 34-byte blocks (zero padding). Decodes each 2-block / 17-word pair ONCE per output
-// column and reuses the unpacked ternary weights across up to MAX_M rows, eliminating the full-FP32
-// dequantize fallback on Vulkan prefill.
+// PQ2_0 quantized matrix-matrix product (small-batch verify & prefill):
+// y[m, n] = sum_k x[m, k] * W[n, k] over verbatim native GGML 34-byte PQ2_0 blocks (zero padding).
+//
+// 16-lane cooperative K-reduction (4 output columns per 64-thread WG) + 256-entry LDS ternary LUT:
+// decodes each 17-word weight pair ONCE via coalesced 16-lane loads and reuses it across up to
+// MAX_M (= 4) activation rows, cutting VGPR pressure in half and eliminating strided single-thread
+// K-loops across RDNA2 / RDNA3.5 / desktop Vulkan GPUs.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer W { uint  w[]; };
@@ -10,7 +13,10 @@ layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform Pc { uint m0; uint mcount; uint nout; uint k; uint woff; };
 
-const uint MAX_M = 8u;
+const uint MAX_M = 4u;
+
+shared vec4 q2tab[256];
+shared float ssum[64];
 
 uint rdbyte(uint bo) {
     return bitfieldExtract(w[bo >> 2u], int((bo & 3u) * 8u), 8);
@@ -22,105 +28,106 @@ float rdscale(uint bo) {
     return unpackHalf2x16(lo | (hi << 8u)).x;
 }
 
-float dot16(uint qw, uint xb) {
-    return float(int(qw & 3u) - 1) * x[xb]
-         + float(int((qw >> 2u) & 3u) - 1) * x[xb + 1u]
-         + float(int((qw >> 4u) & 3u) - 1) * x[xb + 2u]
-         + float(int((qw >> 6u) & 3u) - 1) * x[xb + 3u]
-         + float(int((qw >> 8u) & 3u) - 1) * x[xb + 4u]
-         + float(int((qw >> 10u) & 3u) - 1) * x[xb + 5u]
-         + float(int((qw >> 12u) & 3u) - 1) * x[xb + 6u]
-         + float(int((qw >> 14u) & 3u) - 1) * x[xb + 7u]
-         + float(int((qw >> 16u) & 3u) - 1) * x[xb + 8u]
-         + float(int((qw >> 18u) & 3u) - 1) * x[xb + 9u]
-         + float(int((qw >> 20u) & 3u) - 1) * x[xb + 10u]
-         + float(int((qw >> 22u) & 3u) - 1) * x[xb + 11u]
-         + float(int((qw >> 24u) & 3u) - 1) * x[xb + 12u]
-         + float(int((qw >> 26u) & 3u) - 1) * x[xb + 13u]
-         + float(int((qw >> 28u) & 3u) - 1) * x[xb + 14u]
-         + float(int((qw >> 30u) & 3u) - 1) * x[xb + 15u];
-}
-
 void main() {
-    uint n = gl_GlobalInvocationID.x;
-    if (n >= nout) {
-        return;
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 256u; i += 64u) {
+        q2tab[i] = vec4(
+            float(int(i & 3u) - 1),
+            float(int((i >> 2u) & 3u) - 1),
+            float(int((i >> 4u) & 3u) - 1),
+            float(int((i >> 6u) & 3u) - 1)
+        );
     }
+    barrier();
+
+    uint sub_row = tid >> 4u;
+    uint lane = tid & 15u;
+    uint n = gl_WorkGroupID.x * 4u + sub_row;
     uint nblocks = k / 128u;
+    bool even_blocks = (nblocks & 1u) == 0u;
+    uint npairs = nblocks >> 1u;
+
     float acc[MAX_M];
     for (uint r = 0u; r < MAX_M; r++) {
         acc[r] = 0.0;
     }
 
-    if ((nblocks & 1u) == 0u) {
-        uint npairs = nblocks >> 1u;
-        uint row_word = woff + n * npairs * 17u;
-        for (uint p = 0u; p < npairs; p++) {
-            uint pw = row_word + p * 17u;
-            uint prev = w[pw];
-            float d0 = unpackHalf2x16(prev).x;
-            uint xb0 = p * 256u;
-            float bsum0[MAX_M];
-            float bsum1[MAX_M];
-            for (uint r = 0u; r < MAX_M; r++) {
-                bsum0[r] = 0.0;
-                bsum1[r] = 0.0;
-            }
-            for (uint i = 0u; i < 8u; i++) {
-                uint cur = w[pw + 1u + i];
-                uint qw = (prev >> 16u) | (cur << 16u);
-                prev = cur;
-                uint col = xb0 + i * 16u;
-                for (uint r = 0u; r < mcount; r++) {
-                    bsum0[r] += dot16(qw, (m0 + r) * k + col);
+    if (n < nout) {
+        if (even_blocks) {
+            uint row_word = woff + n * npairs * 17u;
+            if (lane < 8u) {
+                uint kbase0 = lane * 16u;
+                for (uint p = 0u; p < npairs; p++) {
+                    uint pw = row_word + p * 17u;
+                    float d0 = unpackHalf2x16(w[pw]).x;
+                    uint qw = (w[pw + lane] >> 16u) | (w[pw + lane + 1u] << 16u);
+                    vec4 v0 = q2tab[qw & 0xFFu];
+                    vec4 v1 = q2tab[(qw >> 8u) & 0xFFu];
+                    vec4 v2 = q2tab[(qw >> 16u) & 0xFFu];
+                    vec4 v3 = q2tab[qw >> 24u];
+                    uint koff = p * 256u + kbase0;
+                    for (uint r = 0u; r < mcount; r++) {
+                        uint xb = (m0 + r) * k + koff;
+                        float s = dot(v0, vec4(x[xb],       x[xb + 1u],  x[xb + 2u],  x[xb + 3u]))
+                                + dot(v1, vec4(x[xb + 4u],  x[xb + 5u],  x[xb + 6u],  x[xb + 7u]))
+                                + dot(v2, vec4(x[xb + 8u],  x[xb + 9u],  x[xb + 10u], x[xb + 11u]))
+                                + dot(v3, vec4(x[xb + 12u], x[xb + 13u], x[xb + 14u], x[xb + 15u]));
+                        acc[r] += d0 * s;
+                    }
+                }
+            } else {
+                uint i = lane - 8u;
+                uint kbase1 = 128u + i * 16u;
+                for (uint p = 0u; p < npairs; p++) {
+                    uint pw = row_word + p * 17u;
+                    float d1 = unpackHalf2x16(w[pw + 8u]).y;
+                    uint qw = w[pw + 9u + i];
+                    vec4 v0 = q2tab[qw & 0xFFu];
+                    vec4 v1 = q2tab[(qw >> 8u) & 0xFFu];
+                    vec4 v2 = q2tab[(qw >> 16u) & 0xFFu];
+                    vec4 v3 = q2tab[qw >> 24u];
+                    uint koff = p * 256u + kbase1;
+                    for (uint r = 0u; r < mcount; r++) {
+                        uint xb = (m0 + r) * k + koff;
+                        float s = dot(v0, vec4(x[xb],       x[xb + 1u],  x[xb + 2u],  x[xb + 3u]))
+                                + dot(v1, vec4(x[xb + 4u],  x[xb + 5u],  x[xb + 6u],  x[xb + 7u]))
+                                + dot(v2, vec4(x[xb + 8u],  x[xb + 9u],  x[xb + 10u], x[xb + 11u]))
+                                + dot(v3, vec4(x[xb + 12u], x[xb + 13u], x[xb + 14u], x[xb + 15u]));
+                        acc[r] += d1 * s;
+                    }
                 }
             }
-            float d1 = unpackHalf2x16(prev).y;
-            uint xb1 = xb0 + 128u;
-            for (uint i = 0u; i < 8u; i++) {
-                uint qw = w[pw + 9u + i];
-                uint col = xb1 + i * 16u;
+        } else {
+            uint rowbase = woff * 4u + n * nblocks * 34u;
+            uint total_bytes = nblocks * 32u;
+            for (uint bi = lane; bi < total_bytes; bi += 16u) {
+                uint b = bi >> 5u;
+                uint j = bi & 31u;
+                uint bb = rowbase + b * 34u;
+                float d = rdscale(bb);
+                uint q = rdbyte(bb + 2u + j);
+                vec4 v = q2tab[q];
+                uint koff = b * 128u + j * 4u;
                 for (uint r = 0u; r < mcount; r++) {
-                    bsum1[r] += dot16(qw, (m0 + r) * k + col);
+                    uint xj = (m0 + r) * k + koff;
+                    acc[r] += d * dot(v, vec4(x[xj], x[xj + 1u], x[xj + 2u], x[xj + 3u]));
                 }
-            }
-            for (uint r = 0u; r < mcount; r++) {
-                acc[r] += d0 * bsum0[r] + d1 * bsum1[r];
-            }
-        }
-    } else {
-        uint rowbase = woff * 4u + n * nblocks * 34u;
-        for (uint b = 0u; b < nblocks; b++) {
-            uint bb = rowbase + b * 34u;
-            float d = rdscale(bb);
-            uint qbase = bb + 2u;
-            uint xb = b * 128u;
-            float bsum[MAX_M];
-            for (uint r = 0u; r < MAX_M; r++) {
-                bsum[r] = 0.0;
-            }
-            for (uint j = 0u; j < 32u; j++) {
-                uint q = rdbyte(qbase + j);
-                float w0 = float(int(q & 3u) - 1);
-                float w1 = float(int((q >> 2u) & 3u) - 1);
-                float w2 = float(int((q >> 4u) & 3u) - 1);
-                float w3 = float(int((q >> 6u) & 3u) - 1);
-                uint col = xb + j * 4u;
-                for (uint r = 0u; r < mcount; r++) {
-                    uint xrow = (m0 + r) * k + col;
-                    bsum[r] += w0 * x[xrow]
-                             + w1 * x[xrow + 1u]
-                             + w2 * x[xrow + 2u]
-                             + w3 * x[xrow + 3u];
-                }
-            }
-            for (uint r = 0u; r < mcount; r++) {
-                acc[r] += d * bsum[r];
             }
         }
     }
 
     for (uint r = 0u; r < mcount; r++) {
-        y[(m0 + r) * nout + n] = acc[r];
+        ssum[tid] = acc[r];
+        barrier();
+        if (lane < 8u) ssum[tid] += ssum[tid + 8u];
+        barrier();
+        if (lane < 4u) ssum[tid] += ssum[tid + 4u];
+        barrier();
+        if (lane < 2u) ssum[tid] += ssum[tid + 2u];
+        barrier();
+        if (lane == 0u && n < nout) {
+            y[(m0 + r) * nout + n] = ssum[tid] + ssum[tid + 1u];
+        }
+        barrier();
     }
 }
