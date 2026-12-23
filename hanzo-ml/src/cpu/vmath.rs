@@ -221,6 +221,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx512f")]
     unsafe fn pick_neg512(neg: __m512, pos: __m512, z: __m512) -> __m512 {
+        // The sign bit selects, as blendv does above. VPCMPD into a mask is AVX-512F.
         let negative = _mm512_cmplt_epi32_mask(_mm512_castps_si512(z), _mm512_setzero_si512());
         _mm512_mask_mov_ps(pos, negative, neg)
     }
