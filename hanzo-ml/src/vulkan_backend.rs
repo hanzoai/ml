@@ -13968,8 +13968,14 @@ mod dsl_dispatch_proof {
     // would otherwise drop out of a max fold).
     fn worst_abs(got: &[f32], want: &[f32], what: &str) -> f32 {
         assert_eq!(got.len(), want.len(), "{what}: length");
-        assert!(got.iter().all(|v| v.is_finite()), "{what}: non-finite output");
-        assert!(want.iter().all(|v| v.is_finite()), "{what}: non-finite reference");
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "{what}: non-finite output"
+        );
+        assert!(
+            want.iter().all(|v| v.is_finite()),
+            "{what}: non-finite reference"
+        );
         got.iter()
             .zip(want)
             .map(|(x, y)| (x - y).abs())
@@ -14634,7 +14640,11 @@ fn grid_fits(max: [u32; 3], (x, y, z): (usize, usize, usize)) -> bool {
 /// out A^T[k,mp] and C[m,n], one workgroup row per output row and 64 columns per workgroup,
 /// around C^T[n,m] = W * A^T; a batched product lays its rhs out as [b,k,n], 64 elements per
 /// workgroup, ahead of the non-NT GEMM.
-fn long_nt_grids_fit(max: [u32; 3], rank2: bool, (b, m, n, k): (usize, usize, usize, usize)) -> bool {
+fn long_nt_grids_fit(
+    max: [u32; 3],
+    rank2: bool,
+    (b, m, n, k): (usize, usize, usize, usize),
+) -> bool {
     let fits = |x: usize, y: usize, z: usize| grid_fits(max, (x, y, z));
     if rank2 {
         let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
