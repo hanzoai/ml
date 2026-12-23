@@ -742,6 +742,9 @@ pub fn try_qsa_index_score(q: &Tensor, kc: &Tensor) -> Result<Option<Tensor>> {
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
+            if !dev.vk_dsl_loadable("qsa_index_score_f32") {
+                return Ok(None);
+            }
             let q32 = if dtype == DType::F32 {
                 q.clone()
             } else {
@@ -1638,6 +1641,9 @@ pub fn try_qsa_sparse_prefill(
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
+            if !dev.vk_dsl_loadable("qsa_sparse_prefill_f32") {
+                return Ok(None);
+            }
             if dtype != DType::F32 {
                 return Ok(None);
             }

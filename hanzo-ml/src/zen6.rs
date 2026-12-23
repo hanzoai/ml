@@ -1393,6 +1393,9 @@ pub fn try_gdn_decode_mixer_128(
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
+            if !dev.vk_dsl_loadable("gdn_decode_mixer_128_f32") {
+                return Ok(None);
+            }
             if out_dtype != DType::F32 {
                 return Ok(None);
             }

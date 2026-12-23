@@ -4981,6 +4981,12 @@ impl VulkanDevice {
         vulkan_subgroup::vk_dsl_narrow_ok(artifact)
     }
 
+    /// Whether the canonical DSL artifact `w32` can load and run here. A `try_*` entry point
+    /// declines when it cannot, so that its caller takes the fallback.
+    pub(crate) fn vk_dsl_loadable(&self, w32: &str) -> bool {
+        dsl_loadable(self.inner.dsl_blk, self.inner.subgroup_size, w32)
+    }
+
     fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> Result<&'static str> {
         match self.inner.subgroup_size {
             64 => Ok(w64),
@@ -13993,6 +13999,18 @@ mod dsl_dispatch_proof {
     }
 
     #[test]
+    fn dsl_kernels_decline_without_the_block_module_features() {
+        let art = "qsa_index_score_f32";
+        for lanes in [8, 16, 32, 64] {
+            assert!(dsl_loadable(true, lanes, art));
+            assert!(!dsl_loadable(false, lanes, art));
+        }
+        assert!(!dsl_loadable(true, 16, "mul_sigmoid_f32"));
+        assert!(dsl_loadable(true, 32, "mul_sigmoid_f32"));
+        assert!(!dsl_loadable(true, 4, art));
+    }
+
+    #[test]
     fn dsl_blk_needs_all_three_features() {
         assert!(dsl_blk_supported(true, true, true));
         assert!(!dsl_blk_supported(false, true, true));
@@ -14532,6 +14550,17 @@ fn long_nt_grids_fit(max: [u32; 3], rank2: bool, (b, m, n, k): (usize, usize, us
 /// Vulkan memory model at device scope.
 fn dsl_blk_supported(wg_layout: bool, memory_model: bool, device_scope: bool) -> bool {
     wg_layout && memory_model && device_scope
+}
+
+/// The DSL modules need the features in [`dsl_blk_supported`] on every plane width; an 8- or
+/// 16-lane plane also takes only the allowlisted kernels.
+fn dsl_loadable(dsl_blk: bool, subgroup_size: u32, w32: &str) -> bool {
+    dsl_blk
+        && match subgroup_size {
+            32 | 64 => true,
+            8 | 16 => vulkan_subgroup::vk_dsl_narrow_ok(w32),
+            _ => false,
+        }
 }
 
 /// Row pitch, in floats, of the operands the barrier-free GEMM lays out itself. Measured on a
