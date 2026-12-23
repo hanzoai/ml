@@ -262,6 +262,14 @@ impl BarrierPool {
             f(0);
             return;
         }
+        // Already on a rayon pool (see `with_threadpool`): share the work there. Waking the
+        // barrier workers as well would put two sets of threads on the same cores, each
+        // spinning while the other one works.
+        if rayon::current_thread_index().is_some() {
+            use rayon::prelude::*;
+            (0..=n).into_par_iter().for_each(|tid| f(tid));
+            return;
+        }
 
         let mut guard = self.call_lock.lock().unwrap();
         let new_gen = guard.wrapping_add(1);
@@ -378,7 +386,14 @@ pub fn init_global_threadpool() {
         .build_global();
 }
 
+/// Detected once: counting physical cores reads /proc/cpuinfo on Linux, and this is asked
+/// for on every matmul.
 fn default_num_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(detect_num_threads)
+}
+
+fn detect_num_threads() -> usize {
     let physical = {
         #[cfg(target_os = "macos")]
         {
@@ -695,7 +710,10 @@ mod cpu_topology_tests {
             (10, 1024),
             (11, 1024),
         ];
-        assert_eq!(select_preferred_cpus(&sky1), Some(vec![4, 5, 6, 7, 8, 9, 10, 11]));
+        assert_eq!(
+            select_preferred_cpus(&sky1),
+            Some(vec![4, 5, 6, 7, 8, 9, 10, 11])
+        );
 
         // 2-cluster 4+4 big.LITTLE
         let two_cluster: Vec<(usize, usize)> = vec![
@@ -734,5 +752,32 @@ mod tests {
         assert_eq!(linux_parse_cpu_list(""), None);
         assert_eq!(linux_parse_cpu_list("9-5"), None);
         assert_eq!(linux_parse_cpu_list("5,a"), None);
+    }
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::BarrierPool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn run_counts(pool: &BarrierPool) -> Vec<usize> {
+        let counts: Vec<AtomicUsize> = (0..=pool.n_workers())
+            .map(|_| AtomicUsize::new(0))
+            .collect();
+        pool.execute(|tid| {
+            counts[tid].fetch_add(1, Ordering::Relaxed);
+        });
+        counts.into_iter().map(AtomicUsize::into_inner).collect()
+    }
+
+    #[test]
+    fn every_index_runs_once_on_and_off_a_rayon_pool() {
+        let pool = BarrierPool::new(3);
+        assert_eq!(run_counts(&pool), [1; 4]);
+        let rayon_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        assert_eq!(rayon_pool.install(|| run_counts(&pool)), [1; 4]);
     }
 }
