@@ -258,14 +258,26 @@ impl Drop for BarrierGuard<'_> {
 impl BarrierPool {
     /// Calls `f(tid)` exactly once for every `tid` in `0..=n_workers()`, each on its own
     /// thread (the caller and the pool's workers), and returns when all calls are done.
+    ///
+    /// A call made from inside a callback (on a worker or on the submitting thread) runs
+    /// all of its calls inline on that thread, one after the other.
     pub fn execute<F: Fn(usize) + Sync>(&self, f: F) {
         let n = self.threads.len();
         if n == 0 {
             f(0);
             return;
         }
+        if IN_BARRIER_POOL.with(|flag| flag.get()) {
+            (0..=n).for_each(f);
+            return;
+        }
 
-        let mut guard = self.call_lock.lock().unwrap();
+        // The lock only guards the generation counter, which stays valid when a callback
+        // panics, so a poisoned lock is taken as is.
+        let mut guard = self
+            .call_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let new_gen = guard.wrapping_add(1);
         *guard = new_gen;
 
@@ -288,8 +300,19 @@ impl BarrierPool {
             gen: new_gen,
         };
 
-        // Main thread participates as worker n (workers are 0..n-1).
+        // Main thread participates as worker n (workers are 0..n-1). Like the workers it
+        // is marked as inside the pool for the callback, so a nested call runs inline
+        // instead of waiting for `call_lock`. The marker is cleared on unwind too.
+        struct Inside;
+        impl Drop for Inside {
+            fn drop(&mut self) {
+                IN_BARRIER_POOL.with(|flag| flag.set(false));
+            }
+        }
+        IN_BARRIER_POOL.with(|flag| flag.set(true));
+        let inside = Inside;
         f(n);
+        drop(inside);
         // _guard drops here, waiting for root workers.
     }
 
@@ -346,7 +369,11 @@ impl Drop for BarrierPool {
             return;
         }
         self.inner.stop.store(true, Ordering::Relaxed);
-        let new_gen = self.call_lock.lock().unwrap().wrapping_add(1);
+        let new_gen = self
+            .call_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wrapping_add(1);
         let handles = self.inner.handles.get();
         // Signal ALL slots and unpark them so parked workers wake immediately.
         for (i, slot) in self.inner.slots.iter().enumerate() {
@@ -773,6 +800,81 @@ mod barrier_pool_tests {
             })
         });
         assert_eq!(calls.into_inner(), 4);
+    }
+
+    /// Runs `body` on its own thread and fails if it has not finished after ten seconds.
+    fn finishes<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'static) -> R {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(body()));
+        result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("nested barrier pool call did not finish")
+    }
+
+    #[test]
+    fn nested_calls_run_inline_on_every_thread() {
+        let pool = std::sync::Arc::new(BarrierPool::new(3));
+        // Every callback, the submitting thread's included, makes a nested call.
+        let chunked = {
+            let pool = pool.clone();
+            finishes(move || {
+                let items = AtomicUsize::new(0);
+                pool.execute(|_| {
+                    pool.execute_chunked(64, |range| {
+                        items.fetch_add(range.len(), Ordering::Relaxed);
+                    })
+                });
+                items.into_inner()
+            })
+        };
+        assert_eq!(chunked, 4 * 64);
+        let direct = {
+            let pool = pool.clone();
+            finishes(move || {
+                let calls = AtomicUsize::new(0);
+                pool.execute(|_| {
+                    pool.execute(|_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    })
+                });
+                calls.into_inner()
+            })
+        };
+        assert_eq!(direct, 4 * 4);
+        // The submitting thread is outside the pool again afterwards.
+        let again = finishes(move || {
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            pool.execute(|_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            });
+            threads.into_inner().unwrap().len()
+        });
+        assert_eq!(again, 4);
+    }
+
+    #[test]
+    fn the_submitting_thread_leaves_the_pool_after_a_panic() {
+        use super::IN_BARRIER_POOL;
+        let pool = std::sync::Arc::new(BarrierPool::new(1));
+        let still_inside = finishes(move || {
+            let caller = std::thread::current().id();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.execute(|_| {
+                    if std::thread::current().id() == caller {
+                        panic!("callback failed");
+                    }
+                })
+            }));
+            assert!(panicked.is_err());
+            // The pool still works, and still uses both of its threads.
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            pool.execute(|_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            });
+            assert_eq!(threads.into_inner().unwrap().len(), 2);
+            IN_BARRIER_POOL.with(|flag| flag.get())
+        });
+        assert!(!still_inside);
     }
 
     #[test]
