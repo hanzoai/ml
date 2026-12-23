@@ -4983,7 +4983,7 @@ impl VulkanDevice {
 
     /// Whether the canonical DSL artifact `w32` can load and run here. A `try_*` entry point
     /// declines when it cannot, so that its caller takes the fallback.
-    pub(crate) fn vk_dsl_loadable(&self, w32: &str) -> bool {
+    pub fn vk_dsl_loadable(&self, w32: &str) -> bool {
         dsl_loadable(self.inner.dsl_blk, self.inner.subgroup_size, w32)
     }
 
@@ -14967,8 +14967,12 @@ mod subgroup_size_control_tests {
             .unwrap();
         let q_vk = q_cpu.to_device(&dev).unwrap();
         let kc_vk = kc_cpu.to_device(&dev).unwrap();
-        let got = crate::dflash2_qsa::try_qsa_index_score(&q_vk, &kc_vk)
-            .unwrap()
+        let got = crate::dflash2_qsa::try_qsa_index_score(&q_vk, &kc_vk).unwrap();
+        if !vk.vk_dsl_loadable("qsa_index_score_f32") {
+            assert!(got.is_none(), "an unloadable DSL kernel must decline");
+            return;
+        }
+        let got = got
             .expect("Vulkan BF16 qsa_index_score must dispatch on GPU")
             .to_device(&crate::Device::Cpu)
             .unwrap();

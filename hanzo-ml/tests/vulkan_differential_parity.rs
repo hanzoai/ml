@@ -700,17 +700,18 @@ fn vulkan_differential_op_suite() -> Result<()> {
                 .contiguous()?;
             let want = (want / (dim as f64).sqrt())?;
             let got = hanzo_ml::dflash2_qsa::try_qsa_index_score(&q_v, &kc_v)?;
-            assert!(
-                got.is_some(),
-                "allowlisted qsa_index_score must run on an 8/16-lane plane"
-            );
-            let got_r: hanzo_ml::Result<Tensor> = match got {
-                Some(t) => Ok(t),
-                None => {
-                    hanzo_ml::bail!("qsa_index_score unexpectedly declined on narrow plane")
-                }
-            };
-            record("qsa_index_score_f32", Ok(want), got_r, 2e-3);
+            if vk.vk_dsl_loadable("qsa_index_score_f32") {
+                let got_r: hanzo_ml::Result<Tensor> = match got {
+                    Some(t) => Ok(t),
+                    None => {
+                        hanzo_ml::bail!("qsa_index_score unexpectedly declined on narrow plane")
+                    }
+                };
+                record("qsa_index_score_f32", Ok(want), got_r, 2e-3);
+            } else {
+                // Without the block-module features the entry point declines.
+                assert!(got.is_none(), "an unloadable DSL kernel must decline");
+            }
             assert!(
                 allow.contains(&"qsa_index_score_f32"),
                 "qsa_index_score_f32 is on the narrow-plane allowlist"
