@@ -1610,9 +1610,17 @@ impl Map2 for MatMul {
                     }
                 };
                 let weights = &rhs[..n * k];
-                // Like the column-block path below, tasks go to the current rayon pool.
                 if num_threads > 1 && m * n * k >= ROWDOT_PAR_MIN {
-                    weights.par_chunks(cols * k).enumerate().for_each(run);
+                    // The tensor storage locks are held here, so the caller must not pick
+                    // up other queued jobs while it waits. The barrier pool has its own
+                    // threads and no queue; a nested call runs inline.
+                    let (span, blocks) = (cols * k, n.div_ceil(cols));
+                    crate::utils::barrier_pool().execute_chunked(blocks, |range| {
+                        for block in range {
+                            let lo = block * span;
+                            run((block, &weights[lo..weights.len().min(lo + span)]));
+                        }
+                    });
                 } else {
                     weights.chunks(cols * k).enumerate().for_each(run);
                 }
