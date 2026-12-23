@@ -12,6 +12,7 @@ pub mod model;
 pub mod optimizer;
 pub mod trainer;
 pub mod utils;
+pub mod zen8;
 
 // Re-exports
 pub use config::{

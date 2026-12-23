@@ -57,6 +57,10 @@ path = "src/bin/train.rs"
 name = "hanzo-eval"
 path = "src/bin/eval.rs"
 
+[[bin]]
+name = "hanzo-zen8"
+path = "src/bin/zen8.rs"
+
 [[example]]
 name = "train_llama"
 path = "examples/train_llama.rs"
