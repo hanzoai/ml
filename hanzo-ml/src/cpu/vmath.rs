@@ -8,6 +8,9 @@
 //! not run the DSL at run time. Measured reason: in a BGE-M3 profile (f32, 8 cores), scalar
 //! `erf` took about 8% of samples and scalar `exp` about 5% on batches and long inputs.
 
+// Published polynomial coefficients are kept verbatim.
+#![allow(clippy::excessive_precision)]
+
 /// `xs[i] = exp(xs[i])`.
 pub fn exp_in_place(xs: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
