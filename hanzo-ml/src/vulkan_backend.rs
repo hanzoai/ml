@@ -53,6 +53,10 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "bmm" => spv!("bmm"),
         "bmm_reg" => spv!("bmm_reg"),
         "bmm_reg_nt" => spv!("bmm_reg_nt"),
+        "softmax_rows_direct" => spv!("softmax_rows_direct"),
+        "transpose_pad" => spv!("transpose_pad"),
+        "bmm_direct" => spv!("bmm_direct"),
+        "bmm_direct_nt" => spv!("bmm_direct_nt"),
         "bmm_coopmat" => spv!("bmm_coopmat"),
         "bmm_coopmat_rb" => spv!("bmm_coopmat_rb"),
         "bmm_coopmat_rb_nt" => spv!("bmm_coopmat_rb_nt"),
@@ -647,6 +651,17 @@ struct VkInner {
     // device advertises coopmat (measured 1.3-2.7x over fp32 bmm_reg on the real AMD driver, full
     // forward argmax matches CPU); VK_COOPMAT=0 forces the fp32 path.
     cm_use: bool,
+    // Whether the fp32 GEMM fallback uses the barrier-free kernel (`bmm_direct` / `bmm_direct_nt`)
+    // instead of the shared-memory staged one (`bmm_reg` / `bmm_reg_nt`). Default ON for Arm Mali,
+    // where the staged kernel holds 17-25 GFLOP/s at every shape (two barriers per k tile) and
+    // the barrier-free one 100-220 (G720 MC10); ML_VK_GEMM=direct|staged overrides the default
+    // on any device.
+    gemm_direct: bool,
+    // Whether the device takes modules that declare WorkgroupMemoryExplicitLayoutKHR
+    // (VK_KHR_workgroup_memory_explicit_layout), as the DSL block kernels do.
+    wg_layout: bool,
+    // The k range one dispatch of the barrier-free GEMM covers (`ML_VK_GEMM_KC`).
+    gemm_kc: usize,
     // CPU-side RNG seed (kernels are deterministic; randoms are generated on the CPU then uploaded).
     seed: Mutex<u64>,
     // Per-flush phase profiling, gated on VK_PROFILE=1 (read once at init). When set,
@@ -7026,6 +7041,37 @@ impl VulkanDevice {
         self.dispatch_outs(name, bufs, &[out_idx], push, groups)
     }
 
+    // The barrier-free fp32 GEMM (`bmm_direct` / `bmm_direct_nt`) over `bufs` = [A, B, C]: one
+    // dispatch per k range of `kc`, each past the first adding to C. The ranges run in order (a
+    // dispatch that reads a buffer written earlier in the batch gets a barrier), so the sum over
+    // k is taken in the same order as a single pass. `np` is the row pitch of B and C in the
+    // non-NT layout (n when their rows are packed).
+    fn gemm_direct(
+        &self,
+        nt: bool,
+        bufs: &[vk::Buffer; 3],
+        (b, m, n, k): (usize, usize, usize, usize),
+        kc: usize,
+        np: usize,
+    ) -> Result<()> {
+        let kernel = if nt { "bmm_direct_nt" } else { "bmm_direct" };
+        let groups = ((n as u32).div_ceil(64), (m as u32).div_ceil(64), b as u32);
+        let kc = kc.max(4);
+        let mut k0 = 0;
+        loop {
+            let k1 = (k0 + kc).min(k);
+            let mut words = vec![b as u32, m as u32, k as u32, n as u32, k0 as u32, k1 as u32];
+            if !nt {
+                words.push(np as u32);
+            }
+            self.dispatch(kernel, bufs, &push_u32(&words), groups)?;
+            if k1 >= k {
+                return Ok(());
+            }
+            k0 = k1;
+        }
+    }
+
     // Like `dispatch`, but `out_idx` names which binding the kernel writes (its output). Used for
     // selective hazard barriers: only a dispatch that reads a buffer produced earlier in this same
     // batch needs a barrier before it (see `written_since_barrier`).
@@ -8371,6 +8417,19 @@ impl BackendDevice for VulkanDevice {
                 .map(|v| if v == 0 { u64::MAX } else { v })
                 .unwrap_or(WORK_CAP);
 
+            let gemm_direct = gemm_direct_default(
+                pdev_vendor_id,
+                crate::utils::ml_env_var("ML_VK_GEMM", "HANZO_VK_GEMM")
+                    .ok()
+                    .as_deref(),
+            );
+
+            let gemm_kc = crate::utils::ml_env_var("ML_VK_GEMM_KC", "HANZO_VK_GEMM_KC")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(GEMM_DIRECT_KC);
+
             let inner = VkInner {
                 _entry: entry,
                 instance,
@@ -8405,6 +8464,9 @@ impl BackendDevice for VulkanDevice {
                 cm_mnk,
                 coopmat_i8_16x16x16,
                 cm_use,
+                gemm_direct,
+                wg_layout: use_wg_layout,
+                gemm_kc,
             };
             let dev = Self {
                 inner: Arc::new(inner),
@@ -8754,6 +8816,17 @@ impl VulkanStorage {
         // has no push-constants, so n rides a pooled SSBO -- lifetime-safe across the deferred batch
         // (BufPool reclaim is post-fence-only). out is binding 1, so dispatch_out (not the last-binding
         // default) tracks its RAW barrier.
+        if !self.device.inner.wg_layout {
+            // The block kernel needs explicit-layout workgroup memory; without it, one row per
+            // invocation (`softmax_rows_direct`).
+            self.device.dispatch(
+                "softmax_rows_direct",
+                &[xb, out.buffer],
+                &push_u32(&[nrows as u32, m as u32]),
+                ((nrows as u32).div_ceil(16), 1, 1),
+            )?;
+            return Ok(out);
+        }
         let ndb = self.device.upload_u32(&[m as u32])?;
         self.device.dispatch_out(
             "softmax_rows",
@@ -9891,6 +9964,37 @@ impl BackendStorage for VulkanStorage {
                     && st[0] == n * k
                     && st[1] == 1
                     && st[2] == k));
+        // The barrier-free NT kernel streams 64 W rows per subgroup, and rows a power of two
+        // apart in memory evict each other from the GPU's cache (14 GFLOP/s at k = 4096 on a
+        // Mali-G720), so it keeps only the short products. A longer one goes through the non-NT
+        // kernel, which reads one B row and four A rows per subgroup:
+        // - a Linear (one W[n,k]) as C^T[n,m] = W[n,k] * A^T[k,m], laying out A^T and C, the two
+        //   small operands, and never the weight. A^T and C^T take a row pitch of whole cache
+        //   lines (`GEMM_DIRECT_PITCH`);
+        // - a batched product with its rhs laid out as [b,k,n] first.
+        let direct = self.device.inner.gemm_direct;
+        let long_nt = direct && nt && k >= GEMM_DIRECT_NT_MAX_K;
+        if long_nt && b == 1 && d.len() == 2 {
+            let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
+            let at = self.device.alloc_f32(k * mp)?;
+            self.device.dispatch(
+                "transpose_pad",
+                &[lc_buf, at.buffer],
+                &push_u32(&[m as u32, k as u32, mp as u32]),
+                Self::groups_1d(k * mp),
+            )?;
+            let ct = self.device.alloc_f32(n * mp)?;
+            self.device.gemm_direct(
+                false,
+                &[rhs.buffer, at.buffer, ct.buffer],
+                (1, n, m, k),
+                self.device.inner.gemm_kc,
+                mp,
+            )?;
+            let _ = &lkeep; // a materialized lhs lives until its dispatch is recorded
+            return ct.contiguous(&Layout::contiguous((n, mp)).narrow(1, 0, m)?.transpose(0, 1)?);
+        }
+        let nt = nt && !long_nt;
         let mut rkeep = None;
         let rc_buf = if nt || (rhs_l.is_contiguous() && rhs_l.start_offset() == 0) {
             rhs.buffer
@@ -9909,7 +10013,9 @@ impl BackendStorage for VulkanStorage {
         // tile); the block-reduce `gemv` kernel runs it as n workgroups (~30x). rc_buf is W's natural
         // [n,k] buffer (nt), lc_buf is x[k]. meta/out drop here but park in the BufPool (reclaim is
         // post-fence-only), so they outlive the deferred dispatch.
-        if nt && b == 1 && m == 1 {
+        // The `gemv` module declares explicit-layout workgroup memory; a device without it takes
+        // the tiled GEMM.
+        if nt && b == 1 && m == 1 && self.device.inner.wg_layout {
             let meta = self.device.upload_u32(&[k as u32])?;
             self.device.dispatch_out(
                 "gemv",
@@ -10035,6 +10141,14 @@ impl BackendStorage for VulkanStorage {
         }
 
         // Register-blocked fp32 tiled GEMM (64x64 tile, 4x4 per thread); NT variant reads W[n,k].
+        // The staged and the barrier-free kernels share one dispatch grid.
+        if direct {
+            // The NT kernel is left with the short products, which it covers in one k range.
+            let kc = if nt { k } else { self.device.inner.gemm_kc };
+            self.device
+                .gemm_direct(nt, &[lc_buf, rc_buf, out.buffer], (b, m, n, k), kc, n)?;
+            return Ok(out);
+        }
         let groups = ((n as u32).div_ceil(64), (m as u32).div_ceil(64), b as u32);
         let kernel = if nt { "bmm_reg_nt" } else { "bmm_reg" };
         self.device
@@ -11134,6 +11248,10 @@ mod dsl_dispatch_proof {
             "production softmax (DSL kernel) diverged from CPU: {worst:.3e}"
         );
 
+        if !dev.inner.wg_layout {
+            eprintln!("[softmax-prod] no explicit-layout workgroup memory: the fallback ran above; block kernel timing skipped");
+            return;
+        }
         let iters = 50;
         let bytes = (2 * ROWS * M * 4) as f64; // read x + write out
         let out = dev.alloc_f32(ROWS * M).unwrap();
@@ -13626,6 +13744,390 @@ mod dsl_dispatch_proof {
                 "bmm ragged {tag} diverged from CPU: scale_rel={worst:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn gemm_direct_default_follows_vendor_and_override() {
+        assert!(gemm_direct_default(0x13b5, None));
+        assert!(!gemm_direct_default(0x1002, None));
+        assert!(!gemm_direct_default(0x10de, None));
+        assert!(!gemm_direct_default(0x13b5, Some("staged")));
+        assert!(gemm_direct_default(0x1002, Some("direct")));
+        assert!(gemm_direct_default(0x13b5, Some("other")));
+        assert!(!gemm_direct_default(0x8086, Some("")));
+    }
+
+    // One fp32 GEMM through a named kernel of the staged/direct family (one dispatch grid); the
+    // barrier-free kernels walk k in ranges of `kc`.
+    fn run_fp32_gemm(
+        dev: &VulkanDevice,
+        kernel: &'static str,
+        a: &VulkanStorage,
+        w: &VulkanStorage,
+        out: &VulkanStorage,
+        (b, m, n, k): (usize, usize, usize, usize),
+        kc: usize,
+    ) {
+        if let Some(layout) = kernel.strip_prefix("bmm_direct") {
+            dev.gemm_direct(
+                layout == "_nt",
+                &[a.buffer, w.buffer, out.buffer],
+                (b, m, n, k),
+                kc,
+                n,
+            )
+            .unwrap();
+            return;
+        }
+        let push = push_u32(&[b as u32, m as u32, k as u32, n as u32]);
+        let groups = ((n as u32).div_ceil(64), (m as u32).div_ceil(64), b as u32);
+        dev.dispatch(kernel, &[a.buffer, w.buffer, out.buffer], &push, groups)
+            .unwrap();
+    }
+
+    // The barrier-free GEMM kernels against a host reference and against the staged kernels they
+    // stand in for: ragged m/n/k (edge micro-tiles, the k % 4 tail), batch > 1, both layouts.
+    #[test]
+    fn bmm_direct_matches_cpu_and_staged() {
+        let dev = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[bmm-direct] no vulkan device ({e}); skipping");
+                return;
+            }
+        };
+        let gen = |seed: usize, i: usize| (((seed * 13 + i * 7) % 2000) as f32) / 1000.0 - 1.0;
+        // (b, m, n, k)
+        let cases = [
+            (1usize, 1usize, 1usize, 1usize),
+            (1, 3, 5, 7),
+            (2, 17, 19, 33),
+            (1, 64, 64, 64),
+            (3, 65, 130, 31),
+            (2, 31, 500, 128),
+            (1, 200, 70, 1024),
+        ];
+        for (b, m, n, k) in cases {
+            for nt in [false, true] {
+                let adata: Vec<f32> = (0..b * m * k).map(|i| gen(1, i)).collect();
+                let rdata: Vec<f32> = (0..b * k * n).map(|i| gen(2, i)).collect();
+                let rhs_at = |bi: usize, kk: usize, c: usize| -> f32 {
+                    if nt {
+                        rdata[(bi * n + c) * k + kk]
+                    } else {
+                        rdata[(bi * k + kk) * n + c]
+                    }
+                };
+                let mut refv = vec![0f32; b * m * n];
+                for bi in 0..b {
+                    for r in 0..m {
+                        for c in 0..n {
+                            let mut s = 0f64;
+                            for kk in 0..k {
+                                s += f64::from(adata[(bi * m + r) * k + kk])
+                                    * f64::from(rhs_at(bi, kk, c));
+                            }
+                            refv[(bi * m + r) * n + c] = s as f32;
+                        }
+                    }
+                }
+                let maxref = refv.iter().fold(0f32, |mx, &v| mx.max(v.abs())).max(1e-30);
+                let a = dev.upload_f32(&adata).unwrap();
+                let w = dev.upload_f32(&rdata).unwrap();
+                let (direct, staged) = if nt {
+                    ("bmm_direct_nt", "bmm_reg_nt")
+                } else {
+                    ("bmm_direct", "bmm_reg")
+                };
+                // The barrier-free kernel in one k range, then in ranges of 12 (several dispatches
+                // adding to C, each with a k % 4 tail); the worse of the two is reported.
+                let mut worst = [0f32; 2];
+                for (slot, kernel, kc) in [(0, direct, k), (0, direct, 12), (1, staged, 0)] {
+                    // Poison the output so a cell the kernel skips cannot pass by accident.
+                    let out = dev.upload_f32(&vec![f32::NAN; b * m * n]).unwrap();
+                    run_fp32_gemm(&dev, kernel, &a, &w, &out, (b, m, n, k), kc);
+                    dev.flush().unwrap();
+                    let got = out.to_vec_f32().unwrap();
+                    let scale_rel = got
+                        .iter()
+                        .zip(&refv)
+                        .map(|(x, y)| {
+                            if x.is_nan() {
+                                f32::INFINITY
+                            } else {
+                                (x - y).abs()
+                            }
+                        })
+                        .fold(0f32, f32::max)
+                        / maxref;
+                    worst[slot] = worst[slot].max(scale_rel);
+                }
+                eprintln!(
+                    "[bmm-direct] b{b} m{m} n{n} k{k} nt{nt}  direct={:.2e} staged={:.2e}",
+                    worst[0], worst[1]
+                );
+                assert!(
+                    worst[0] < 1e-4,
+                    "{direct} b{b} m{m} n{n} k{k} diverged from the host: scale_rel={:.3e}",
+                    worst[0]
+                );
+                assert!(
+                    worst[1] < 1e-4,
+                    "{staged} b{b} m{m} n{n} k{k} diverged from the host: scale_rel={:.3e}",
+                    worst[1]
+                );
+            }
+        }
+    }
+
+    // `matmul` on this device's default fp32 path against the CPU, over the rhs layouts it tells
+    // apart: a Linear's W.t() below and above the k where the barrier-free path leaves the NT
+    // kernel, one output row, a batched transposed rhs, and a packed rhs.
+    #[test]
+    fn matmul_rhs_layouts_match_cpu() {
+        use crate::{Device, Tensor};
+        let dev = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[matmul-layouts] no vulkan device ({e}); skipping");
+                return;
+            }
+        };
+        eprintln!("[matmul-layouts] gemm_direct={}", dev.inner.gemm_direct);
+        let vk = Device::Vulkan(dev);
+        // `t` names the two dims of `w` to swap for the rhs (on each device, so the rhs is the
+        // transposed view of a contiguous buffer); `None` passes `w` as it is.
+        let check = |name: &str, a: &Tensor, w: &Tensor, t: Option<(usize, usize)>| {
+            let rhs = |w: &Tensor| match t {
+                Some((d0, d1)) => w.transpose(d0, d1).unwrap(),
+                None => w.clone(),
+            };
+            let want = a.matmul(&rhs(w)).unwrap();
+            let a_vk = a.to_device(&vk).unwrap();
+            let w_vk = w.to_device(&vk).unwrap();
+            let got = a_vk.matmul(&rhs(&w_vk)).unwrap();
+            assert_eq!(got.dims(), want.dims(), "{name}");
+            let want = want.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(x, y)| {
+                    if x.is_nan() {
+                        f32::INFINITY
+                    } else {
+                        (x - y).abs()
+                    }
+                })
+                .fold(0f32, f32::max)
+                / scale;
+            eprintln!("[matmul-layouts] {name}: scale_rel={worst:.2e}");
+            assert!(worst < 1e-4, "{name} diverged from the CPU: {worst:.3e}");
+        };
+        let cpu = Device::Cpu;
+        let rand = |dims: &[usize]| Tensor::randn(0f32, 1f32, dims, &cpu).unwrap();
+        for (m, n, k) in [
+            (37usize, 70usize, 300usize),
+            (5, 130, 257),
+            (200, 33, 64),
+            (1, 70, 300),
+            (1, 70, 40),
+            (130, 70, 1030),
+        ] {
+            check(
+                &format!("linear m{m} n{n} k{k}"),
+                &rand(&[m, k]),
+                &rand(&[n, k]),
+                Some((0, 1)),
+            );
+        }
+        for (b, m, n, k) in [(2usize, 37usize, 70usize, 300usize), (3, 100, 40, 64)] {
+            check(
+                &format!("batched b{b} m{m} n{n} k{k}"),
+                &rand(&[b, m, k]),
+                &rand(&[b, n, k]),
+                Some((1, 2)),
+            );
+        }
+        check(
+            "packed m37 n70 k300",
+            &rand(&[37, 300]),
+            &rand(&[300, 70]),
+            None,
+        );
+        check(
+            "packed b2 m37 n70 k300",
+            &rand(&[2, 37, 300]),
+            &rand(&[2, 300, 70]),
+            None,
+        );
+    }
+
+    // A/B: barrier-free vs staged fp32 GEMM at encoder shapes, the median of the timed
+    // submissions with achieved GFLOP/s. Per case: the barrier-free kernel at each k range, the
+    // staged kernel, and for a Linear's layout `tr` (W laid out as [k,n], then the non-NT kernel)
+    // and `matmul` (the production path). A benchmark, not a gate: `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gemm_direct_vs_staged_ab() {
+        let dev = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[gemm-ab] no vulkan device ({e}); skipping");
+                return;
+            }
+        };
+        let gen = |seed: usize, i: usize| (((seed * 13 + i * 7) % 2000) as f32) / 1000.0 - 1.0;
+        // Bring the GPU to its top operating point first: a device that starts in a low-power
+        // state would otherwise bill its ramp to the first case.
+        {
+            let a = dev.upload_f32(&vec![0.5f32; 512 * 512]).unwrap();
+            let out = dev.alloc_f32(512 * 512).unwrap();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs_f64() < 2.0 {
+                run_fp32_gemm(&dev, "bmm_reg_nt", &a, &a, &out, (1, 512, 512, 512), 0);
+                dev.flush().unwrap();
+            }
+        }
+        // (b, m, n, k, nt): a k sweep at one output size (the operand rows each thread streams
+        // grow with k), Linear layers of a 1024-wide encoder at 32/128/512 tokens, then the
+        // attention products (16 heads, d = 64) at 128 and 512 tokens.
+        let cases = [
+            (1usize, 512usize, 1024usize, 64usize, true),
+            (1, 512, 1024, 128, true),
+            (1, 512, 1024, 256, true),
+            (1, 512, 1024, 512, true),
+            (1, 512, 1024, 2048, true),
+            (1, 512, 1024, 64, false),
+            (1, 512, 1024, 256, false),
+            (1, 512, 1024, 1024, false),
+            (1, 512, 1024, 4096, false),
+            (1, 512, 4096, 1024, false),
+            (1, 384, 1024, 1024, true),
+            (1, 373, 1024, 1024, true),
+            (1, 300, 1024, 1024, true),
+            (1, 373, 4096, 1024, true),
+            (1, 373, 1024, 4096, true),
+            (1, 14, 1024, 1024, true),
+            (1, 14, 4096, 1024, true),
+            (1, 14, 1024, 4096, true),
+            (1, 32, 1024, 4096, true),
+            (1, 64, 1024, 4096, true),
+            (1, 32, 4096, 1024, true),
+            (1, 32, 1024, 1024, true),
+            (1, 128, 1024, 1024, true),
+            (1, 512, 1024, 1024, true),
+            (1, 128, 4096, 1024, true),
+            (1, 512, 4096, 1024, true),
+            (1, 512, 1024, 4096, true),
+            (16, 128, 128, 64, true),
+            (16, 512, 512, 64, true),
+            (16, 128, 64, 128, false),
+            (16, 512, 64, 512, false),
+        ];
+        for (b, m, n, k, nt) in cases {
+            let adata: Vec<f32> = (0..b * m * k).map(|i| gen(1, i)).collect();
+            let rdata: Vec<f32> = (0..b * k * n).map(|i| gen(2, i)).collect();
+            let a = dev.upload_f32(&adata).unwrap();
+            let w = dev.upload_f32(&rdata).unwrap();
+            let out = dev.alloc_f32(b * m * n).unwrap();
+            let (direct, staged) = if nt {
+                ("bmm_direct_nt", "bmm_reg_nt")
+            } else {
+                ("bmm_direct", "bmm_reg")
+            };
+            let gflop = 2.0 * (b * m * n * k) as f64 / 1e9;
+            // The barrier-free kernel at each k range, then the staged kernel.
+            let runs: Vec<(&'static str, usize)> = [64usize, 128, 256, 512, 1024]
+                .into_iter()
+                .filter(|&kc| kc < k)
+                .chain([k])
+                .map(|kc| (direct, kc))
+                .chain([(staged, 0)])
+                .collect();
+            let mut line = format!("[gemm-ab] b{b} m{m} n{n} k{k} nt{nt}:");
+            for (kernel, kc) in runs {
+                let mut samples = Vec::new();
+                for it in 0..9 {
+                    let t0 = std::time::Instant::now();
+                    run_fp32_gemm(&dev, kernel, &a, &w, &out, (b, m, n, k), kc);
+                    dev.flush().unwrap();
+                    if it >= 2 {
+                        samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                samples.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let ms = samples[samples.len() / 2];
+                let name = if kc == 0 {
+                    "staged".to_string()
+                } else {
+                    format!("kc{kc}")
+                };
+                line += &format!("  {name} {ms:.2} ms ({:.0})", gflop / (ms / 1e3));
+            }
+            if nt && b == 1 {
+                // W[n,k] laid out as [k,n] first (one strided copy), then the non-NT kernel.
+                let tl = Layout::contiguous((n, k)).transpose(0, 1).unwrap();
+                let mut samples = Vec::new();
+                for it in 0..9 {
+                    let t0 = std::time::Instant::now();
+                    let wt = w.contiguous(&tl).unwrap();
+                    run_fp32_gemm(&dev, "bmm_direct", &a, &wt, &out, (b, m, n, k), 128);
+                    dev.flush().unwrap();
+                    if it >= 2 {
+                        samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                samples.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let ms = samples[samples.len() / 2];
+                line += &format!("  tr+kc128 {ms:.2} ms ({:.0})", gflop / (ms / 1e3));
+                // `matmul` on a Linear's layout: on the barrier-free path, C^T = W * A^T with
+                // A^T and C laid out around it; the staged NT kernel otherwise.
+                let (al, wl) = (Layout::contiguous((m, k)), tl.clone());
+                let mut samples = Vec::new();
+                for it in 0..9 {
+                    let t0 = std::time::Instant::now();
+                    let c = a.matmul(&w, (b, m, n, k), &al, &wl).unwrap();
+                    dev.flush().unwrap();
+                    drop(c);
+                    if it >= 2 {
+                        samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                samples.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let ms = samples[samples.len() / 2];
+                line += &format!("  matmul {ms:.2} ms ({:.0})", gflop / (ms / 1e3));
+            }
+            eprintln!("{line}  [ms (GFLOP/s)]");
+        }
+    }
+}
+
+/// The k range one dispatch of the barrier-free fp32 GEMM covers (non-NT layout). Measured on a
+/// Mali-G720 MC10, m 512 n 1024 k 1024: 176 GFLOP/s at 128, 151 at 256, 109 in one range.
+const GEMM_DIRECT_KC: usize = 128;
+
+/// Row pitch, in floats, of the operands the barrier-free GEMM lays out itself. Measured on a
+/// Mali-G720 MC10, n 1024 k 1024: 3.8 ms at 384 rows and 3.3 at 320 against 6.2 at 373 and 5.0
+/// at 300 with the pitch left at the row count.
+const GEMM_DIRECT_PITCH: usize = 64;
+
+/// The k from which the barrier-free GEMM leaves the NT kernel for the non-NT one. Measured on
+/// a Mali-G720 MC10, copies counted, m 512 n 1024: 3.0 ms NT against 2.6 at k 512, 10.8 against
+/// 5.3 at k 1024, 310 against 24 at k 4096 (staged: 22, 43 and 168); at k 64 the NT kernel
+/// holds 120-200 GFLOP/s.
+const GEMM_DIRECT_NT_MAX_K: usize = 256;
+
+/// Whether the fp32 GEMM fallback defaults to the barrier-free kernel on this device.
+/// `choice` is the `ML_VK_GEMM` override (`direct` or `staged`); anything else keeps the default,
+/// which is the barrier-free kernel on Arm Mali and the staged kernel elsewhere.
+fn gemm_direct_default(vendor_id: u32, choice: Option<&str>) -> bool {
+    const ARM_VENDOR_ID: u32 = 0x13b5;
+    match choice {
+        Some("direct") => true,
+        Some("staged") => false,
+        _ => vendor_id == ARM_VENDOR_ID,
     }
 }
 

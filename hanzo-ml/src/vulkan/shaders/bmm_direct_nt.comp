@@ -1,0 +1,80 @@
+#version 450
+// Barrier-free register-blocked GEMM, NT layout: C[bt](m x n) = A[bt](m x k) * W[bt](n x k)^T.
+// Same dispatch grid as `bmm_reg_nt` (64x64 output tile per workgroup, 256 threads, a 4x4
+// micro-tile per thread), but every thread reads its operands straight from the global buffers:
+// no `shared` staging and no `barrier()`. On Arm Mali the staged kernel spends its time in the
+// two barriers per k tile; here A and W rows are both contiguous along k, so each step is 8 vec4
+// loads feeding 16 dot products.
+//
+// One dispatch covers the k range [k0, k1) and, past the first range, adds to what C holds.
+// A subgroup streams 4 A rows and 64 W rows at once; rows a power of two apart in memory evict
+// each other from the cache, so the host keeps this kernel for short k (`GEMM_DIRECT_NT_MAX_K`)
+// and sends longer products through `bmm_direct`.
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly  buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+layout(push_constant) uniform Pc { uint batch; uint m; uint k; uint n; uint k0; uint k1; };
+
+const uint BN = 64u;
+const uint TM = 4u;
+const uint TN = 4u;
+
+void main() {
+    uint bt = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.y * 64u + (tid / (BN / TN)) * TM;
+    uint c0 = gl_WorkGroupID.x * BN + (tid % (BN / TN)) * TN;
+    if (bt >= batch || r0 >= m || c0 >= n) return;
+
+    uint ao = bt * m * k;
+    uint bo = bt * n * k;
+    uint co = bt * m * n;
+
+    // Rows and columns past the edge are clamped for the loads and skipped at the store.
+    uint ar[TM];
+    uint wr[TN];
+    [[unroll]] for (uint i = 0u; i < TM; i++) ar[i] = ao + min(r0 + i, m - 1u) * k;
+    [[unroll]] for (uint j = 0u; j < TN; j++) wr[j] = bo + min(c0 + j, n - 1u) * k;
+
+    float acc[TM][TN];
+    [[unroll]] for (uint i = 0u; i < TM; i++)
+        [[unroll]] for (uint j = 0u; j < TN; j++)
+            acc[i][j] = (k0 > 0u && r0 + i < m && c0 + j < n) ? c[co + (r0 + i) * n + c0 + j] : 0.0;
+
+    uint k4 = k0 + ((k1 - k0) & ~3u);
+    for (uint kk = k0; kk < k4; kk += 4u) {
+        vec4 av[TM];
+        vec4 wv[TN];
+        [[unroll]] for (uint i = 0u; i < TM; i++) {
+            uint o = ar[i] + kk;
+            av[i] = vec4(a[o], a[o + 1u], a[o + 2u], a[o + 3u]);
+        }
+        [[unroll]] for (uint j = 0u; j < TN; j++) {
+            uint o = wr[j] + kk;
+            wv[j] = vec4(b[o], b[o + 1u], b[o + 2u], b[o + 3u]);
+        }
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            [[unroll]] for (uint j = 0u; j < TN; j++)
+                acc[i][j] += dot(av[i], wv[j]);
+    }
+    for (uint kk = k4; kk < k1; kk++) {
+        [[unroll]] for (uint i = 0u; i < TM; i++) {
+            float x = a[ar[i] + kk];
+            [[unroll]] for (uint j = 0u; j < TN; j++)
+                acc[i][j] += x * b[wr[j] + kk];
+        }
+    }
+
+    [[unroll]] for (uint i = 0u; i < TM; i++) {
+        uint gr = r0 + i;
+        if (gr >= m) continue;
+        [[unroll]] for (uint j = 0u; j < TN; j++) {
+            uint gc = c0 + j;
+            if (gc < n)
+                c[co + gr * n + gc] = acc[i][j];
+        }
+    }
+}

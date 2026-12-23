@@ -72,6 +72,22 @@ forked operator logic. If the DSL or CubeCL cannot express or compile something,
   CPU does) and U32 binary ops take the CPU fallback; any other storage type in a reduction is
   an error, never an F32 answer. `cmp`, `affine`, `powf` and unary kernels are F32 only.
   `hanzo-ml/tests/vulkan_dtype_tests.rs` holds each against the CPU.
+- **Vulkan on Arm Mali.** The vendor driver (r53p0, Mali-G720) has 16-lane subgroups, no
+  16x16x16 fp16 cooperative matrix (it lists 16x32x32 and 4x8x8 fp16, 16x16x16 f32, 4x16x16
+  int8) and no `VK_KHR_workgroup_memory_explicit_layout`, so it refuses every DSL block module
+  at pipeline creation (`ERROR_INITIALIZATION_FAILED`). `softmax_last_dim` falls back to
+  `softmax_rows_direct` there and the `gemv` fast path steps aside; the other block kernels
+  (`rms_norm_blk`, `sdpa_blk`, the Q4_K/Q6_K matvecs) still have no fallback: emit them without
+  explicit-layout workgroup memory in the DSL. Every f32 matmul there is the fp32 GEMM
+  fallback, which on Mali is the barrier-free `bmm_direct` (`ML_VK_GEMM=direct|staged`): no
+  `shared` staging, no `barrier()`, k walked in ranges of `ML_VK_GEMM_KC` (128). The staged
+  kernel holds 17-25 GFLOP/s at every shape on a G720 MC10, this one 100-220
+  (`gemm_direct_vs_staged_ab`, `--ignored`). Its NT form streams 64 W rows per subgroup and
+  rows a power of two apart evict each other (14 GFLOP/s at k 4096), so it keeps k below 256;
+  a longer Linear runs as C^T = W * A^T through the non-NT kernel, with A^T and C^T at a row
+  pitch of 64 floats (a ragged pitch cost 1.5x), and never copies the weight. bge-m3 F32 on
+  that GPU, embeddings/s (single, batch of 32, 373 tokens): 0.4 / 0.6 / 0.07 staged,
+  3.1 / 4.9 / 0.49 barrier-free; the same board's eight A720 cores give 3.4 / 4.8 / 0.44.
 - **Masked softmax on Vulkan.** A row's running max starts at `-inf` (`softmax_rows_blk.spv`),
   so a row masked throughout is uniform, not NaN (`softmax_masked_row_is_uniform`). The same
   `-3.4e38` start is still in the DSL (`hanzo-kernel` `dag.rs` `Red::Max`, `attn.rs`,

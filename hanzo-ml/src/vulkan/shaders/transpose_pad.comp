@@ -1,0 +1,17 @@
+#version 450
+// out[k][np] = transpose of in[m][k], each output row padded with zeros from m to its pitch np.
+// The barrier-free GEMM reads the result as its B operand: with a row pitch that is a multiple
+// of a cache line every subgroup reads whole lines (a ragged pitch cost 1.5x on a Mali-G720).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly  buffer In  { float inp[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform Pc { uint m; uint k; uint np; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= k * np) return;
+    uint row = i / np;
+    uint col = i % np;
+    o[i] = col < m ? inp[col * k + row] : 0.0;
+}
