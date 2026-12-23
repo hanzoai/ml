@@ -256,6 +256,9 @@ impl Drop for BarrierGuard<'_> {
 }
 
 impl BarrierPool {
+    /// Calls `f(tid)` exactly once for every `tid` in `0..=n_workers()` and returns when all
+    /// calls are done. The calls may run concurrently. `tid` names a share of the work, not
+    /// a thread: when the caller is on a rayon pool the calls run on that pool's threads.
     pub fn execute<F: Fn(usize) + Sync>(&self, f: F) {
         let n = self.threads.len();
         if n == 0 {
@@ -710,10 +713,7 @@ mod cpu_topology_tests {
             (10, 1024),
             (11, 1024),
         ];
-        assert_eq!(
-            select_preferred_cpus(&sky1),
-            Some(vec![4, 5, 6, 7, 8, 9, 10, 11])
-        );
+        assert_eq!(select_preferred_cpus(&sky1), Some(vec![4, 5, 6, 7, 8, 9, 10, 11]));
 
         // 2-cluster 4+4 big.LITTLE
         let two_cluster: Vec<(usize, usize)> = vec![
