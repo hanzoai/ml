@@ -329,6 +329,8 @@ mod tests {
     /// Largest error against the f64 reference, in units of f32 epsilon relative to the
     /// reference (absolute for references below `floor`).
     fn worst(got: &[f32], want: &[f64], floor: f64) -> f64 {
+        // `f64::max` drops NaN, so a NaN lane would otherwise pass.
+        assert!(got.iter().all(|g| g.is_finite()), "non-finite output");
         got.iter()
             .zip(want)
             .map(|(&g, &w)| (f64::from(g) - w).abs() / w.abs().max(floor))
