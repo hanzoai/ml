@@ -256,21 +256,12 @@ impl Drop for BarrierGuard<'_> {
 }
 
 impl BarrierPool {
-    /// Calls `f(tid)` exactly once for every `tid` in `0..=n_workers()` and returns when all
-    /// calls are done. The calls may run concurrently. `tid` names a share of the work, not
-    /// a thread: when the caller is on a rayon pool the calls run on that pool's threads.
+    /// Calls `f(tid)` exactly once for every `tid` in `0..=n_workers()`, each on its own
+    /// thread (the caller and the pool's workers), and returns when all calls are done.
     pub fn execute<F: Fn(usize) + Sync>(&self, f: F) {
         let n = self.threads.len();
         if n == 0 {
             f(0);
-            return;
-        }
-        // Already on a rayon pool (see `with_threadpool`): share the work there. Waking the
-        // barrier workers as well would put two sets of threads on the same cores, each
-        // spinning while the other one works.
-        if rayon::current_thread_index().is_some() {
-            use rayon::prelude::*;
-            (0..=n).into_par_iter().for_each(|tid| f(tid));
             return;
         }
 
@@ -346,6 +337,32 @@ impl BarrierPool {
             }
             f(start..n_items.min(start + chunk));
         });
+    }
+}
+
+impl BarrierPool {
+    /// [`Self::execute_chunked`] for callbacks that are independent of each other and of
+    /// the calling thread's state.
+    ///
+    /// Called from a rayon worker (see [`with_threadpool`]) the ranges run on that rayon
+    /// pool: waking the barrier workers as well would put two sets of threads on the same
+    /// cores, each spinning while the other one works. While it waits, the calling thread
+    /// may run other jobs queued on the rayon pool, so the caller must not hold a
+    /// thread-local borrow or a lock that such a job could need, and `f` must not wait for
+    /// another range to start.
+    pub(crate) fn execute_chunked_shared<F: Fn(std::ops::Range<usize>) + Sync>(
+        &self,
+        n_items: usize,
+        f: F,
+    ) {
+        if n_items <= 1 || rayon::current_thread_index().is_none() {
+            return self.execute_chunked(n_items, f);
+        }
+        use rayon::prelude::*;
+        let chunk = n_items.div_ceil(rayon::current_num_threads() * 8).max(1);
+        (0..n_items.div_ceil(chunk))
+            .into_par_iter()
+            .for_each(|i| f(i * chunk..n_items.min((i + 1) * chunk)));
     }
 }
 
@@ -759,25 +776,75 @@ mod tests {
 mod barrier_pool_tests {
     use super::BarrierPool;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
 
-    fn run_counts(pool: &BarrierPool) -> Vec<usize> {
-        let counts: Vec<AtomicUsize> = (0..=pool.n_workers())
-            .map(|_| AtomicUsize::new(0))
-            .collect();
-        pool.execute(|tid| {
-            counts[tid].fetch_add(1, Ordering::Relaxed);
-        });
-        counts.into_iter().map(AtomicUsize::into_inner).collect()
+    fn small_rayon_pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
     }
 
     #[test]
-    fn every_index_runs_once_on_and_off_a_rayon_pool() {
+    fn execute_keeps_its_own_threads_on_a_rayon_pool() {
         let pool = BarrierPool::new(3);
-        assert_eq!(run_counts(&pool), [1; 4]);
-        let rayon_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
-        assert_eq!(rayon_pool.install(|| run_counts(&pool)), [1; 4]);
+        // Every call must be running before any may finish, which needs four threads. The
+        // rayon pool has one.
+        let all_started = Barrier::new(4);
+        let calls = AtomicUsize::new(0);
+        small_rayon_pool(1).install(|| {
+            pool.execute(|_| {
+                all_started.wait();
+                calls.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        assert_eq!(calls.into_inner(), 4);
+    }
+
+    #[test]
+    fn execute_does_not_run_other_rayon_jobs_on_the_caller() {
+        use std::cell::Cell;
+        thread_local! {
+            static BUSY: Cell<bool> = const { Cell::new(false) };
+        }
+        let pool = BarrierPool::new(2);
+        let reentered = AtomicUsize::new(0);
+        // One rayon thread and several queued jobs: a job that ran inside another job's
+        // `execute` would see the flag still set.
+        small_rayon_pool(1).install(|| {
+            rayon::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|_| {
+                        if BUSY.with(|busy| busy.replace(true)) {
+                            reentered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        pool.execute(|_| std::thread::yield_now());
+                        BUSY.with(|busy| busy.set(false));
+                    });
+                }
+            })
+        });
+        assert_eq!(reentered.into_inner(), 0);
+    }
+
+    #[test]
+    fn shared_chunks_cover_every_item_once() {
+        let pool = BarrierPool::new(3);
+        for n_items in [0, 1, 2, 7, 64, 1000] {
+            let run = || {
+                let counts: Vec<AtomicUsize> = (0..n_items).map(|_| AtomicUsize::new(0)).collect();
+                pool.execute_chunked_shared(n_items, |range| {
+                    for i in range {
+                        counts[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                counts.iter().all(|c| c.load(Ordering::Relaxed) == 1)
+            };
+            assert!(run(), "{n_items} items off a rayon pool");
+            assert!(
+                small_rayon_pool(2).install(run),
+                "{n_items} items on a rayon pool"
+            );
+        }
     }
 }

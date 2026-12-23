@@ -7,13 +7,22 @@
 /// `xs[i] = exp(xs[i])`.
 pub fn exp_in_place(xs: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
-    if x86::run(x86::Op::Exp, xs.as_ptr(), xs.as_mut_ptr(), xs.len()) {
-        return;
+    {
+        // One pointer for both the loads and the stores: a second borrow of `xs` would
+        // end the validity of the first.
+        let (len, ptr) = (xs.len(), xs.as_mut_ptr());
+        if x86::run(x86::Op::Exp, ptr, ptr, len) {
+            return;
+        }
     }
     xs.iter_mut().for_each(|x| *x = x.exp())
 }
 
 /// `ys[i] = 0.5 * xs[i] * (1 + erf(xs[i] / sqrt(2)))`. Panics if the lengths differ.
+///
+/// Evaluated as `0.5 * x * erfc(-x / sqrt(2))`, which keeps its digits in the negative
+/// tail. Where the exact result is below about 1e-44 in magnitude the vector forms
+/// return -0.0.
 pub fn gelu_erf(xs: &[f32], ys: &mut [f32]) {
     assert_eq!(xs.len(), ys.len());
     #[cfg(target_arch = "x86_64")]
@@ -27,7 +36,7 @@ pub fn gelu_erf(xs: &[f32], ys: &mut [f32]) {
 
 #[inline(always)]
 pub(crate) fn gelu_erf_scalar(v: f32) -> f32 {
-    (super::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+    0.5 * v * super::erf::erfc_f32(-v * std::f32::consts::FRAC_1_SQRT_2)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -414,6 +423,40 @@ mod tests {
         let mut ys = vec![0f32; xs.len()];
         gelu_erf(&xs, &mut ys);
         check("dispatch", &ys);
+        // The scalar form is the whole implementation off x86-64 and for strided inputs.
+        let scalar: Vec<f32> = xs.iter().map(|&x| gelu_erf_scalar(x)).collect();
+        check("scalar", &scalar);
+        #[cfg(target_arch = "x86_64")]
+        for (isa, ys) in x86::each_isa(x86::Op::GeluErf, &xs) {
+            check(isa, &ys);
+        }
+    }
+
+    #[test]
+    fn gelu_erf_far_negative_tail_stays_tiny() {
+        let xs = sweep(-16., -12., 4_001);
+        let want: Vec<f64> = xs
+            .iter()
+            .map(|&x| {
+                let x = f64::from(x);
+                0.5 * x * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
+            })
+            .collect();
+        let check = |name: &str, ys: &[f32]| {
+            for ((&x, &y), &w) in xs.iter().zip(ys).zip(&want) {
+                assert!(
+                    y <= 0.
+                        && (f64::from(y) - w).abs()
+                            <= 160. * f64::from(f32::EPSILON) * w.abs() + 1e-44,
+                    "{name} gelu({x}) = {y} want {w}"
+                );
+            }
+        };
+        let mut ys = vec![0f32; xs.len()];
+        gelu_erf(&xs, &mut ys);
+        check("dispatch", &ys);
+        let scalar: Vec<f32> = xs.iter().map(|&x| gelu_erf_scalar(x)).collect();
+        check("scalar", &scalar);
         #[cfg(target_arch = "x86_64")]
         for (isa, ys) in x86::each_isa(x86::Op::GeluErf, &xs) {
             check(isa, &ys);
@@ -444,5 +487,30 @@ mod tests {
         assert!((ys[6] - 5e-21).abs() < 1e-26);
         assert!((ys[7] + 5e-21).abs() < 1e-26);
         assert!((ys[8] - 2.995_950_2).abs() < 1e-6);
+        for (&x, &y) in xs.iter().zip(&ys) {
+            let scalar = gelu_erf_scalar(x);
+            assert!(
+                (scalar.is_nan() && y.is_nan())
+                    || scalar == y
+                    || (scalar - y).abs() <= 1e-6 * y.abs(),
+                "gelu({x}): scalar {scalar} vector {y}"
+            );
+        }
+        assert!(gelu_erf_scalar(f32::NEG_INFINITY).is_nan());
+    }
+
+    #[test]
+    fn exp_in_place_handles_every_tail_length() {
+        for len in 0..40 {
+            let xs: Vec<f32> = (0..len).map(|i| i as f32 * 0.25 - 4.).collect();
+            let mut ys = xs.clone();
+            exp_in_place(&mut ys);
+            for (&x, &y) in xs.iter().zip(&ys) {
+                assert!(
+                    (y - x.exp()).abs() <= 4. * f32::EPSILON * x.exp(),
+                    "len {len} x {x}"
+                );
+            }
+        }
     }
 }

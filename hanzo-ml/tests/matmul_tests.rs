@@ -356,3 +356,22 @@ fn row_major_projection_matches_reference() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn empty_projection_at_the_storage_entry_point() -> Result<()> {
+    use hanzo_ml::backend::BackendStorage;
+    use hanzo_ml::{CpuStorage, Layout};
+
+    // Tensor::matmul returns early for empty outputs; the storage method is public too.
+    let (m, n, k) = (0, 161, 128);
+    let lhs = CpuStorage::F32(vec![]);
+    let rhs = CpuStorage::F32(vec![1f32; n * k]);
+    let lhs_l = Layout::contiguous((m, k));
+    let rhs_l = Layout::contiguous((n, k)).transpose(0, 1)?;
+    let out = lhs.matmul(&rhs, (1, m, n, k), &lhs_l, &rhs_l)?;
+    let CpuStorage::F32(out) = out else {
+        panic!("f32 inputs give an f32 output")
+    };
+    assert!(out.is_empty());
+    Ok(())
+}
