@@ -3,6 +3,10 @@
 //! x86-64 picks AVX-512 or AVX2+FMA at run time; every other target, and CPUs without
 //! either, use the scalar functions. The tests bound the vector results against f64
 //! references.
+//!
+//! Named hand fallback (DSL-first rule): `kernel-gen` emits no CPU source and hanzo-ml does
+//! not run the DSL at run time. Measured reason: in a BGE-M3 profile (f32, 8 cores), scalar
+//! `erf` took about 8% of samples and scalar `exp` about 5% on batches and long inputs.
 
 /// `xs[i] = exp(xs[i])`.
 pub fn exp_in_place(xs: &mut [f32]) {

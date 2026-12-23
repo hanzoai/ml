@@ -5,6 +5,11 @@
 //! grid of running sums in registers and reads both operands in place, so neither side is
 //! packed or copied. That matters most for short inputs, where packing costs more than the
 //! product itself.
+//!
+//! Named hand fallback (DSL-first rule): `kernel-gen` emits no CPU source and hanzo-ml does
+//! not run the DSL at run time. Measured reason: the packed `gemm` path re-packs the input
+//! for every 32-column block and has only an AVX2 kernel; in a BGE-M3 profile (f32, 8 cores)
+//! about half the samples of a short input were packing.
 
 use std::arch::x86_64::*;
 
