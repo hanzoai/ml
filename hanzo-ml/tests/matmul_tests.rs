@@ -375,3 +375,44 @@ fn empty_projection_at_the_storage_entry_point() -> Result<()> {
     assert!(out.is_empty());
     Ok(())
 }
+
+#[test]
+fn row_major_projection_from_rayon_workers() -> Result<()> {
+    use rayon::prelude::*;
+
+    // Large enough to be split across threads. Several rayon workers call it at once, as
+    // concurrent requests inside a thread pool would.
+    let (m, n, k) = (33, 257, 512);
+    let x = (0..m * k)
+        .map(|i| ((i * 7 + 3) % 29) as f32 / 17. - 0.8)
+        .collect::<Vec<_>>();
+    let w = (0..n * k)
+        .map(|i| ((i * 5 + 11) % 31) as f32 / 19. - 0.7)
+        .collect::<Vec<_>>();
+    let want = (0..m * n)
+        .map(|ij| {
+            let (i, j) = (ij / n, ij % n);
+            (0..k)
+                .map(|l| f64::from(x[i * k + l]) * f64::from(w[j * k + l]))
+                .sum::<f64>() as f32
+        })
+        .collect::<Vec<_>>();
+    let x = Tensor::from_vec(x, (m, k), &Device::Cpu)?;
+    let w_t = Tensor::from_vec(w, (n, k), &Device::Cpu)?.t()?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        (0..24).into_par_iter().try_for_each(|_| -> Result<()> {
+            let got = x.matmul(&w_t)?.flatten_all()?.to_vec1::<f32>()?;
+            for (ij, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * w.abs().max(1.),
+                    "[{ij}] got {g} want {w}"
+                );
+            }
+            Ok(())
+        })
+    })
+}
