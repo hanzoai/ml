@@ -1,0 +1,23 @@
+---
+title: Hanzo Kernel DSL & Graph Compiler
+description: One numerical algorithm lowered across CUDA, ROCm, Metal, Vulkan, WGPU, and AMD XDNA2 NPU profiles.
+---
+
+`hanzo-kernel` compiles model-architecture IR (`GraphIr`) into hardware-specialized schedules (`CompiledPlan`) with content-addressed caching and zero steady-state decode allocations.
+
+## Hardware Profiles (`HwProfile`)
+
+| Profile | Subgroup | Shared Mem | Bandwidth | `int_dot8` | WMMA | Primary Target |
+|---|---|---|---|---|---|---|
+| `AppleM1Max` / `AppleM4Max` | 32 | 32 KB | 400–546 GB/s | No | Yes | Apple Silicon Metal |
+| `NvidiaGb10` / `NvidiaDatacenter` | 32 | 100–228 KB | 273–3350 GB/s | Yes | Yes | Blackwell / Hopper / Ada CUDA |
+| `AmdRadeon8060S` | 32 | 64 KB | 256 GB/s | Yes | Yes | Strix Halo (`gfx1151`) ROCm & Vulkan |
+| `AmdRdna35Handheld` | 32 | 64 KB | 128 GB/s | Yes | Yes | Compact RDNA 3.5 UMA (`gfx1150`) |
+| `AmdRdna2Console` | 64 | 64 KB | 437 GB/s | No | No | RDNA 2 console UMA (`gfx1013`) |
+| `AmdInstinct` | 64 | 64 KB | 5300 GB/s | Yes | Yes | MI300 datacenter ROCm |
+| `AmdXdna2Npu` | 1 | 64 KB | 256 GB/s | Yes | Yes | AMD XDNA2 NPU offload |
+| `VulkanWave32` / `VulkanWave64` | 32 / 64 | 32 KB | 256 GB/s | 32: Yes / 64: No | No | Generic Vulkan 1.2+ GPUs |
+
+## Format-Aware MoE Scheduling
+
+`HwProfile::select_moe_schedule_for_format` automatically routes packed `QuantFormat::Pq2_0` expert banks on Vulkan and RDNA UMA targets to `MoeSchedule::CsrGroupedPrefill { bm: 4 }` for `tokens > 1`, streaming each active expert once across the batch instead of once per token.

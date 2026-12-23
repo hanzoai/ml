@@ -1,0 +1,27 @@
+{
+  "name": "hanzo-ml-docs",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --port 3006",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "@hanzo/docs": "^17.0.4",
+    "@hanzo/docs-core": "^17.0.1",
+    "@hanzo/docs-mdx": "^15.0.10",
+    "@hanzo/docs-ui": "^17.0.5",
+    "next": "^16.1.6",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.18",
+    "@types/mdx": "^2.0.13",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.2.0",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.9.0"
+  }
+}
