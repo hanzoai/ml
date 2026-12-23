@@ -1609,6 +1609,7 @@ impl Map2 for MatMul {
                     }
                 };
                 let weights = &rhs[..n * k];
+                // Like the column-block path below, tasks go to the current rayon pool.
                 if num_threads > 1 && m * n * k >= ROWDOT_PAR_MIN {
                     weights.par_chunks(cols * k).enumerate().for_each(run);
                 } else {
