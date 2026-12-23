@@ -340,32 +340,6 @@ impl BarrierPool {
     }
 }
 
-impl BarrierPool {
-    /// [`Self::execute_chunked`] for callbacks that are independent of each other and of
-    /// the calling thread's state.
-    ///
-    /// Called from a rayon worker (see [`with_threadpool`]) the ranges run on that rayon
-    /// pool: waking the barrier workers as well would put two sets of threads on the same
-    /// cores, each spinning while the other one works. While it waits, the calling thread
-    /// may run other jobs queued on the rayon pool, so the caller must not hold a
-    /// thread-local borrow or a lock that such a job could need, and `f` must not wait for
-    /// another range to start.
-    pub(crate) fn execute_chunked_shared<F: Fn(std::ops::Range<usize>) + Sync>(
-        &self,
-        n_items: usize,
-        f: F,
-    ) {
-        if n_items <= 1 || rayon::current_thread_index().is_none() {
-            return self.execute_chunked(n_items, f);
-        }
-        use rayon::prelude::*;
-        let chunk = n_items.div_ceil(rayon::current_num_threads() * 8).max(1);
-        (0..n_items.div_ceil(chunk))
-            .into_par_iter()
-            .for_each(|i| f(i * chunk..n_items.min((i + 1) * chunk)));
-    }
-}
-
 impl Drop for BarrierPool {
     fn drop(&mut self) {
         if self.threads.is_empty() {
@@ -809,11 +783,11 @@ mod barrier_pool_tests {
         }
         let pool = BarrierPool::new(2);
         let reentered = AtomicUsize::new(0);
-        // One rayon thread and several queued jobs: a job that ran inside another job's
-        // `execute` would see the flag still set.
-        small_rayon_pool(1).install(|| {
+        // More queued jobs than rayon threads: a job that ran on a thread inside another
+        // job's `execute` would see that thread's flag still set.
+        small_rayon_pool(2).install(|| {
             rayon::scope(|scope| {
-                for _ in 0..8 {
+                for _ in 0..16 {
                     scope.spawn(|_| {
                         if BUSY.with(|busy| busy.replace(true)) {
                             reentered.fetch_add(1, Ordering::Relaxed);
@@ -825,26 +799,5 @@ mod barrier_pool_tests {
             })
         });
         assert_eq!(reentered.into_inner(), 0);
-    }
-
-    #[test]
-    fn shared_chunks_cover_every_item_once() {
-        let pool = BarrierPool::new(3);
-        for n_items in [0, 1, 2, 7, 64, 1000] {
-            let run = || {
-                let counts: Vec<AtomicUsize> = (0..n_items).map(|_| AtomicUsize::new(0)).collect();
-                pool.execute_chunked_shared(n_items, |range| {
-                    for i in range {
-                        counts[i].fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-                counts.iter().all(|c| c.load(Ordering::Relaxed) == 1)
-            };
-            assert!(run(), "{n_items} items off a rayon pool");
-            assert!(
-                small_rayon_pool(2).install(run),
-                "{n_items} items on a rayon pool"
-            );
-        }
     }
 }
