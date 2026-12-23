@@ -1,0 +1,126 @@
+#version 450
+// PQ2_0 matrix-matrix product (prefill): y[m, n] = sum_k x[m, k] * W[n, k] with W stored in native
+// GGML PQ2_0 34-byte blocks (zero padding). Decodes each 2-block / 17-word pair ONCE per output
+// column and reuses the unpacked ternary weights across up to MAX_M rows, eliminating the full-FP32
+// dequantize fallback on Vulkan prefill.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint  w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Pc { uint m0; uint mcount; uint nout; uint k; uint woff; };
+
+const uint MAX_M = 8u;
+
+uint rdbyte(uint bo) {
+    return bitfieldExtract(w[bo >> 2u], int((bo & 3u) * 8u), 8);
+}
+
+float rdscale(uint bo) {
+    uint lo = rdbyte(bo);
+    uint hi = rdbyte(bo + 1u);
+    return unpackHalf2x16(lo | (hi << 8u)).x;
+}
+
+float dot16(uint qw, uint xb) {
+    return float(int(qw & 3u) - 1) * x[xb]
+         + float(int((qw >> 2u) & 3u) - 1) * x[xb + 1u]
+         + float(int((qw >> 4u) & 3u) - 1) * x[xb + 2u]
+         + float(int((qw >> 6u) & 3u) - 1) * x[xb + 3u]
+         + float(int((qw >> 8u) & 3u) - 1) * x[xb + 4u]
+         + float(int((qw >> 10u) & 3u) - 1) * x[xb + 5u]
+         + float(int((qw >> 12u) & 3u) - 1) * x[xb + 6u]
+         + float(int((qw >> 14u) & 3u) - 1) * x[xb + 7u]
+         + float(int((qw >> 16u) & 3u) - 1) * x[xb + 8u]
+         + float(int((qw >> 18u) & 3u) - 1) * x[xb + 9u]
+         + float(int((qw >> 20u) & 3u) - 1) * x[xb + 10u]
+         + float(int((qw >> 22u) & 3u) - 1) * x[xb + 11u]
+         + float(int((qw >> 24u) & 3u) - 1) * x[xb + 12u]
+         + float(int((qw >> 26u) & 3u) - 1) * x[xb + 13u]
+         + float(int((qw >> 28u) & 3u) - 1) * x[xb + 14u]
+         + float(int((qw >> 30u) & 3u) - 1) * x[xb + 15u];
+}
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    if (n >= nout) {
+        return;
+    }
+    uint nblocks = k / 128u;
+    float acc[MAX_M];
+    for (uint r = 0u; r < MAX_M; r++) {
+        acc[r] = 0.0;
+    }
+
+    if ((nblocks & 1u) == 0u) {
+        uint npairs = nblocks >> 1u;
+        uint row_word = woff + n * npairs * 17u;
+        for (uint p = 0u; p < npairs; p++) {
+            uint pw = row_word + p * 17u;
+            uint prev = w[pw];
+            float d0 = unpackHalf2x16(prev).x;
+            uint xb0 = p * 256u;
+            float bsum0[MAX_M];
+            float bsum1[MAX_M];
+            for (uint r = 0u; r < MAX_M; r++) {
+                bsum0[r] = 0.0;
+                bsum1[r] = 0.0;
+            }
+            for (uint i = 0u; i < 8u; i++) {
+                uint cur = w[pw + 1u + i];
+                uint qw = (prev >> 16u) | (cur << 16u);
+                prev = cur;
+                uint col = xb0 + i * 16u;
+                for (uint r = 0u; r < mcount; r++) {
+                    bsum0[r] += dot16(qw, (m0 + r) * k + col);
+                }
+            }
+            float d1 = unpackHalf2x16(prev).y;
+            uint xb1 = xb0 + 128u;
+            for (uint i = 0u; i < 8u; i++) {
+                uint qw = w[pw + 9u + i];
+                uint col = xb1 + i * 16u;
+                for (uint r = 0u; r < mcount; r++) {
+                    bsum1[r] += dot16(qw, (m0 + r) * k + col);
+                }
+            }
+            for (uint r = 0u; r < mcount; r++) {
+                acc[r] += d0 * bsum0[r] + d1 * bsum1[r];
+            }
+        }
+    } else {
+        uint rowbase = woff * 4u + n * nblocks * 34u;
+        for (uint b = 0u; b < nblocks; b++) {
+            uint bb = rowbase + b * 34u;
+            float d = rdscale(bb);
+            uint qbase = bb + 2u;
+            uint xb = b * 128u;
+            float bsum[MAX_M];
+            for (uint r = 0u; r < MAX_M; r++) {
+                bsum[r] = 0.0;
+            }
+            for (uint j = 0u; j < 32u; j++) {
+                uint q = rdbyte(qbase + j);
+                float w0 = float(int(q & 3u) - 1);
+                float w1 = float(int((q >> 2u) & 3u) - 1);
+                float w2 = float(int((q >> 4u) & 3u) - 1);
+                float w3 = float(int((q >> 6u) & 3u) - 1);
+                uint col = xb + j * 4u;
+                for (uint r = 0u; r < mcount; r++) {
+                    uint xrow = (m0 + r) * k + col;
+                    bsum[r] += w0 * x[xrow]
+                             + w1 * x[xrow + 1u]
+                             + w2 * x[xrow + 2u]
+                             + w3 * x[xrow + 3u];
+                }
+            }
+            for (uint r = 0u; r < mcount; r++) {
+                acc[r] += d * bsum[r];
+            }
+        }
+    }
+
+    for (uint r = 0u; r < mcount; r++) {
+        y[(m0 + r) * nout + n] = acc[r];
+    }
+}

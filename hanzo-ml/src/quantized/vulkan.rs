@@ -10,8 +10,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::{GgmlDType, QuantizedType};
-use crate::backend::BackendStorage;
-use crate::{CpuStorage, Result, VulkanDevice, VulkanStorage};
+use crate::backend::{BackendDevice, BackendStorage};
+use crate::{CpuStorage, Layout as TensorLayout, Result, VulkanDevice, VulkanStorage};
 
 /// The bytes of `words`. The device reads the buffer little-endian, as every target host is.
 fn view(words: &[u32]) -> &[u8] {
@@ -113,6 +113,38 @@ impl Layout {
             }
         }
     }
+
+    /// Byte stride of one `[hidden]` row in the device buffer.
+    fn row_stride_bytes(self, dtype: GgmlDType, hidden: usize) -> usize {
+        let nblocks = hidden / dtype.block_size();
+        match self {
+            Self::Raw => nblocks * dtype.type_size(),
+            Self::Padded | Self::Q8 => nblocks * self.words(dtype) * 4,
+        }
+    }
+
+    /// Unpack `n_ids` rows gathered by `gather_qrows` (each packed into `out_words` u32s)
+    /// into contiguous raw GGML bytes ready for `dtype.from_data`.
+    fn unpack_gathered_rows(
+        self,
+        words: &[u32],
+        out_words: usize,
+        dtype: GgmlDType,
+        hidden: usize,
+        n_ids: usize,
+    ) -> Vec<u8> {
+        let row_ggml_bytes = (hidden / dtype.block_size()) * dtype.type_size();
+        match self {
+            Self::Raw => {
+                let mut bytes = Vec::with_capacity(n_ids * row_ggml_bytes);
+                for row in words.chunks_exact(out_words).take(n_ids) {
+                    bytes.extend_from_slice(&view(row)[..row_ggml_bytes]);
+                }
+                bytes
+            }
+            Self::Padded | Self::Q8 => self.unpack(words, dtype, n_ids * row_ggml_bytes),
+        }
+    }
 }
 
 pub struct QVulkanStorage {
@@ -183,6 +215,32 @@ impl QVulkanStorage {
     pub fn host(&self) -> Result<Box<dyn QuantizedType>> {
         Ok(self.dtype.from_data(Cow::Owned(self.bytes()?)))
     }
+
+    /// Quantized row lookup: gather ONLY the `ids` rows from the resident quantized table on GPU,
+    /// dequantize only those rows, and upload the `[n_ids, hidden]` result — avoiding the full-table
+    /// FP32 dequantization that otherwise expands a 248K-row vocab table by 1.63+ GiB.
+    pub fn embedding(
+        &self,
+        rows: usize,
+        hidden: usize,
+        ids: &VulkanStorage,
+        ids_l: &TensorLayout,
+    ) -> Result<VulkanStorage> {
+        let n_ids = ids_l.shape().elem_count();
+        if n_ids == 0 {
+            return self.device.upload_f32(&[]);
+        }
+        let layout = Layout::of(self.dtype);
+        let row_bytes = layout.row_stride_bytes(self.dtype, hidden);
+        let (gathered, out_words) =
+            self.device
+                .gather_qrows_gpu(&self.data, ids, ids_l, rows, row_bytes)?;
+        let raw_bytes =
+            layout.unpack_gathered_rows(&gathered, out_words, self.dtype, hidden, n_ids);
+        let host = self.dtype.from_data(Cow::Owned(raw_bytes));
+        let cpu = host.dequantize(n_ids * hidden)?;
+        self.device.storage_from_cpu_storage(&cpu)
+    }
 }
 
 #[cfg(test)]
@@ -238,5 +296,59 @@ mod tests {
         assert_eq!(words.len(), 56);
         let second = view(&words[28..]);
         assert_eq!(&second[..110], &src[110..]);
+    }
+
+    /// Reference implementation of the GPU `gather_qrows.comp` word gather, verifying that
+    /// `Layout::row_stride_bytes` + `Layout::unpack_gathered_rows` recover bit-exact GGML rows
+    /// for aligned (Padded/Q8/even Raw) and unaligned (odd-block Raw PQ2_0/Q4_0) embedding tables.
+    #[test]
+    fn gather_qrows_layout_round_trip() {
+        let cases = [
+            (GgmlDType::PQ2_0, 256usize), // even nblocks = 2 -> 68 B (17 u32, aligned)
+            (GgmlDType::PQ2_0, 128usize), // odd  nblocks = 1 -> 34 B (unaligned!)
+            (GgmlDType::Q4_0, 32usize),   // odd  nblocks = 1 -> 18 B (unaligned!)
+            (GgmlDType::Q4_0, 64usize),   // even nblocks = 2 -> 36 B (aligned)
+            (GgmlDType::Q8_0, 64usize),   // Layout::Q8 -> 72 B (18 u32)
+            (GgmlDType::Q4K, 256usize),   // Layout::Raw -> 144 B (36 u32)
+            (GgmlDType::Q6K, 256usize),   // Layout::Padded -> 212 B (53 u32)
+        ];
+        let rows = 13usize;
+        let pick = [0usize, 12, 5, 1, 5, 9];
+        for (dtype, hidden) in cases {
+            let layout = Layout::of(dtype);
+            let row_ggml = (hidden / dtype.block_size()) * dtype.type_size();
+            let raw = bytes(rows * row_ggml);
+            let packed_words = layout.pack(&raw, dtype);
+            let packed_bytes = view(&packed_words);
+            let row_stride = layout.row_stride_bytes(dtype, hidden);
+            let out_words = row_stride.div_ceil(4);
+            // Emulate gather_qrows.comp word-for-word.
+            let mut gathered = vec![0u32; pick.len() * out_words];
+            for (i, &id) in pick.iter().enumerate() {
+                if row_stride.is_multiple_of(4) {
+                    let src_base = id * out_words;
+                    gathered[i * out_words..(i + 1) * out_words]
+                        .copy_from_slice(&packed_words[src_base..src_base + out_words]);
+                } else {
+                    let row_start = id * row_stride;
+                    for w_idx in 0..out_words {
+                        let bo = w_idx * 4;
+                        let mut v = 0u32;
+                        for k in 0..4 {
+                            if bo + k < row_stride {
+                                v |= (packed_bytes[row_start + bo + k] as u32) << (k * 8);
+                            }
+                        }
+                        gathered[i * out_words + w_idx] = v;
+                    }
+                }
+            }
+            let unpacked = layout.unpack_gathered_rows(&gathered, out_words, dtype, hidden, pick.len());
+            let mut expected = Vec::with_capacity(pick.len() * row_ggml);
+            for &id in &pick {
+                expected.extend_from_slice(&raw[id * row_ggml..(id + 1) * row_ggml]);
+            }
+            assert_eq!(unpacked, expected, "dtype={dtype:?} hidden={hidden}");
+        }
     }
 }
