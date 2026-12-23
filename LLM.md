@@ -90,7 +90,8 @@ forked operator logic. If the DSL or CubeCL cannot express or compile something,
   a longer Linear runs as C^T = W * A^T through the non-NT kernel, with A^T and C^T at a row
   pitch of 64 floats (a ragged pitch cost 1.5x), and never copies the weight. GEMV and the
   matrix cores are chosen first, on the NT layout as it came, and the rewrite steps aside where
-  a copy it adds would pass 65,535 workgroups in a dimension. bge-m3 F32 on
+  a grid it adds would be over the device's workgroup counts (every dispatch is checked
+  against them and refused, never recorded, when over). bge-m3 F32 on
   that GPU, embeddings/s (single, batch of 32, 373 tokens): 0.4 / 0.6 / 0.07 staged,
   3.1 / 4.9 / 0.49 barrier-free; the same board's eight A720 cores give 3.4 / 4.8 / 0.44.
 - **Masked softmax on Vulkan.** A row's running max starts at `-inf` (`softmax_rows_blk.spv`),

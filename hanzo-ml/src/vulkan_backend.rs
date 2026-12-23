@@ -663,6 +663,8 @@ struct VkInner {
     dsl_blk: bool,
     // The k range one dispatch of the barrier-free GEMM covers (`ML_VK_GEMM_KC`).
     gemm_kc: usize,
+    // The device's `maxComputeWorkGroupCount`: no dispatch may ask for more in a dimension.
+    max_groups: [u32; 3],
     // CPU-side RNG seed (kernels are deterministic; randoms are generated on the CPU then uploaded).
     seed: Mutex<u64>,
     // Per-flush phase profiling, gated on VK_PROFILE=1 (read once at init). When set,
@@ -7105,6 +7107,14 @@ impl VulkanDevice {
         if self.inner.profile {
             eprintln!("[VK_OP] {name} grid={}", groups.0 * groups.1 * groups.2);
         }
+        // Every dispatch comes through here: one over the device's group counts is refused,
+        // never recorded.
+        if !grid_within(self.inner.max_groups, groups) {
+            crate::bail!(
+                "vulkan: kernel `{name}` grid {groups:?} is over the device's {:?} workgroups",
+                self.inner.max_groups
+            );
+        }
         let p = self.pipeline(name, bufs.len(), push.len())?;
         debug_assert_eq!(
             p.n_buffers,
@@ -8485,6 +8495,7 @@ impl BackendDevice for VulkanDevice {
                 gemm_direct,
                 dsl_blk,
                 gemm_kc,
+                max_groups: pdev_props.limits.max_compute_work_group_count,
             };
             let dev = Self {
                 inner: Arc::new(inner),
@@ -9959,6 +9970,7 @@ impl BackendStorage for VulkanStorage {
         let route = GemmRoute {
             direct: self.device.inner.gemm_direct,
             fast: true,
+            max_groups: self.device.inner.max_groups,
         };
         self.matmul_routed(rhs, dims, lhs_l, rhs_l, route)
     }
@@ -13778,9 +13790,11 @@ mod dsl_dispatch_proof {
         let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         // The matrix cores round both operands to fp16.
         let own_tol = if dev.inner.cm_use { 2e-3 } else { 1e-4 };
+        let max_groups = dev.inner.max_groups;
         let own = GemmRoute {
             direct: dev.inner.gemm_direct,
             fast: true,
+            max_groups,
         };
         let routes = [
             (
@@ -13788,6 +13802,7 @@ mod dsl_dispatch_proof {
                 GemmRoute {
                     direct: true,
                     fast: false,
+                    max_groups,
                 },
                 1e-4f32,
             ),
@@ -13796,6 +13811,7 @@ mod dsl_dispatch_proof {
                 GemmRoute {
                     direct: false,
                     fast: false,
+                    max_groups,
                 },
                 1e-4,
             ),
@@ -13816,19 +13832,7 @@ mod dsl_dispatch_proof {
                     .unwrap()
                     .to_vec_f32()
                     .unwrap();
-                assert_eq!(got.len(), want.len(), "{name} {route_name}");
-                let worst = got
-                    .iter()
-                    .zip(&want)
-                    .map(|(x, y)| {
-                        if x.is_nan() {
-                            f32::INFINITY
-                        } else {
-                            (x - y).abs()
-                        }
-                    })
-                    .fold(0f32, f32::max)
-                    / scale;
+                let worst = worst_abs(&got, &want, &format!("{name} {route_name}")) / scale;
                 eprintln!("[matmul-layouts] {name} {route_name}: scale_rel={worst:.2e}");
                 assert!(
                     worst < tol,
@@ -13838,25 +13842,72 @@ mod dsl_dispatch_proof {
         }
     }
 
-    // The long-NT rewrite adds copies; it steps aside where one would ask for more workgroups in
-    // a dimension than every device accepts.
-    #[test]
-    fn long_nt_copies_respect_the_dispatch_limit() {
-        assert!(long_nt_copies_fit(true, (1, 373, 1024, 4096)));
-        assert!(long_nt_copies_fit(true, (1, 65_535, 2, 256)));
-        assert!(!long_nt_copies_fit(true, (1, 65_536, 2, 256)));
-        assert!(!long_nt_copies_fit(true, (1, 2, 2, 65_536)));
-        assert!(long_nt_copies_fit(true, (1, 2_049, 2_049, 256)));
-        assert!(!long_nt_copies_fit(true, (1, 2, 65_535 * 64 + 1, 256)));
-        assert!(long_nt_copies_fit(false, (2, 37, 70, 300)));
-        assert!(long_nt_copies_fit(false, (1, 1, 65_535, 64)));
-        assert!(!long_nt_copies_fit(false, (1, 1, 65_536, 64)));
+    // Largest |got - want|, after holding the two to one length and every value finite (a NaN
+    // would otherwise drop out of a max fold).
+    fn worst_abs(got: &[f32], want: &[f32], what: &str) -> f32 {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        assert!(got.iter().all(|v| v.is_finite()), "{what}: non-finite output");
+        assert!(want.iter().all(|v| v.is_finite()), "{what}: non-finite reference");
+        got.iter()
+            .zip(want)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max)
     }
 
-    // Shapes whose copies pass 2^22 elements: the Linear's 2D copy grids hold, and the product
-    // matches the staged kernel.
+    // The long-NT rewrite adds grids; it steps aside where one would ask for more workgroups in
+    // a dimension than the limit it is given.
     #[test]
-    fn long_nt_large_copies_match_staged() {
+    fn long_nt_grids_respect_the_dispatch_limit() {
+        let fit = |rank2, dims| long_nt_grids_fit(MIN_MAX_GROUPS, rank2, dims);
+        assert!(fit(true, (1, 373, 1024, 4096)));
+        assert!(fit(true, (1, 65_535, 2, 256)));
+        assert!(!fit(true, (1, 65_536, 2, 256)));
+        assert!(!fit(true, (1, 2, 2, 65_536)));
+        assert!(fit(true, (1, 2_049, 2_049, 256)));
+        assert!(!fit(true, (1, 2, 65_535 * 64 + 1, 256)));
+        assert!(fit(false, (2, 37, 70, 300)));
+        assert!(fit(false, (1, 1, 65_535, 64)));
+        assert!(!fit(false, (1, 1, 65_536, 64)));
+        assert!(!fit(false, (2, 2, 8_192, 256)));
+        assert!(!fit(false, (65_536, 2, 2, 256)));
+        assert!(grid_within([4, 5, 6], (4, 5, 6)));
+        assert!(!grid_within([4, 5, 6], (5, 1, 1)));
+        assert!(!grid_within([4, 5, 6], (1, 6, 1)));
+        assert!(!grid_within([4, 5, 6], (1, 1, 7)));
+        assert!(!grid_fits([u32::MAX; 3], (u32::MAX as usize + 1, 1, 1)));
+    }
+
+    // A dispatch over the device's group counts is refused before it is recorded.
+    #[test]
+    fn oversized_dispatch_is_refused() {
+        let dev = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[oversized-dispatch] no vulkan device ({e}); skipping");
+                return;
+            }
+        };
+        let Some(over) = dev.inner.max_groups[2].checked_add(1) else {
+            return;
+        };
+        let x = dev.upload_f32(&[1.0; 64]).unwrap();
+        let y = dev.alloc_f32(64).unwrap();
+        let err = dev
+            .dispatch("sqr", &[x.buffer, y.buffer], &push_u32(&[64]), (1, 1, over))
+            .unwrap_err();
+        assert!(err.to_string().contains("workgroups"), "{err}");
+        // The device still takes work afterwards.
+        dev.dispatch("sqr", &[x.buffer, y.buffer], &push_u32(&[64]), (1, 1, 1))
+            .unwrap();
+        assert_eq!(y.to_vec_f32().unwrap(), vec![1.0; 64]);
+    }
+
+    // The barrier-free path against the staged kernel, chosen within the least group counts a
+    // device may report: Linears whose copies pass 2^22 elements (the 2D copy grids hold), and
+    // products whose rewrite would not fit, which the NT kernel takes: a Linear with more
+    // output rows than one grid dimension, and a batched rhs whose copy would need 65,536 groups.
+    #[test]
+    fn long_nt_large_and_rejected_copies_match_staged() {
         let dev = match VulkanDevice::new(0) {
             Ok(d) => d,
             Err(e) => {
@@ -13865,33 +13916,54 @@ mod dsl_dispatch_proof {
             }
         };
         let f = |x: usize| ((x * 2654435761usize) & 0xffff) as f32 / 65535.0 - 0.5;
-        for (m, n, k) in [(16_321usize, 2usize, 256usize), (2_049, 2_049, 256)] {
-            let a: Vec<f32> = (0..m * k).map(f).collect();
-            let w: Vec<f32> = (0..n * k).map(|i| f(i + 7)).collect();
-            let al = Layout::contiguous((m, k));
-            let wl = Layout::contiguous((n, k)).transpose(0, 1).unwrap();
+        // (b, m, n, k, whether the rewrite applies)
+        let cases = [
+            (1usize, 16_321usize, 2usize, 256usize, true),
+            (1, 2_049, 2_049, 256, true),
+            (1, 65_600, 2, 256, false),
+            (2, 2, 8_192, 256, false),
+        ];
+        for (b, m, n, k, rewritten) in cases {
+            let rank2 = b == 1;
+            assert_eq!(
+                long_nt_grids_fit(MIN_MAX_GROUPS, rank2, (b, m, n, k)),
+                rewritten,
+                "b{b} m{m} n{n} k{k}"
+            );
+            let a: Vec<f32> = (0..b * m * k).map(f).collect();
+            let w: Vec<f32> = (0..b * n * k).map(|i| f(i + 7)).collect();
+            let (al, wl) = if rank2 {
+                (
+                    Layout::contiguous((m, k)),
+                    Layout::contiguous((n, k)).transpose(0, 1).unwrap(),
+                )
+            } else {
+                (
+                    Layout::contiguous((b, m, k)),
+                    Layout::contiguous((b, n, k)).transpose(1, 2).unwrap(),
+                )
+            };
             let run = |direct: bool| {
                 let a_st = dev.upload_f32(&a).unwrap();
                 let w_st = dev.upload_f32(&w).unwrap();
                 let route = GemmRoute {
                     direct,
                     fast: false,
+                    max_groups: MIN_MAX_GROUPS,
                 };
-                a_st.matmul_routed(&w_st, (1, m, n, k), &al, &wl, route)
+                a_st.matmul_routed(&w_st, (b, m, n, k), &al, &wl, route)
                     .unwrap()
                     .to_vec_f32()
                     .unwrap()
             };
             let (direct, staged) = (run(true), run(false));
+            assert_eq!(direct.len(), b * m * n);
             let scale = staged.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
-            let worst = direct
-                .iter()
-                .zip(&staged)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0f32, f32::max)
-                / scale;
-            eprintln!("[long-nt-large] m{m} n{n} k{k}: scale_rel={worst:.2e}");
-            assert!(worst < 1e-4, "m{m} n{n} k{k}: {worst:.3e}");
+            let worst = worst_abs(&direct, &staged, &format!("b{b} m{m} n{n} k{k}")) / scale;
+            eprintln!("[long-nt-large] b{b} m{m} n{n} k{k}: scale_rel={worst:.2e}");
+            assert!(worst < 1e-4, "b{b} m{m} n{n} k{k}: {worst:.3e}");
+            // The reference is a real product, not zeros.
+            assert!(scale > 1e-3, "b{b} m{m} n{n} k{k}: scale {scale}");
         }
     }
 
@@ -14155,59 +14227,16 @@ impl VulkanStorage {
         //   lines (`GEMM_DIRECT_PITCH`);
         // - a batched product with its rhs laid out as [b,k,n] first.
         // Both apply only where the fp32 GEMM would run: the GEMV and cooperative-matrix paths
-        // below take the NT layout as it is and come first. Neither applies when a copy it adds
-        // would need more workgroups in a dimension than a device must accept
-        // (`MAX_GROUPS_PER_DIM`); the NT kernel takes those products.
+        // take the NT layout as it is and are decided first, each only when every grid it
+        // dispatches is within the device's group counts, and the matrix cores only with room
+        // for their fp16 scratch once the fp32 buffers are allocated. Neither rewrite applies
+        // when a grid it adds would be over those counts; the NT kernel takes those products.
         let direct = route.direct;
-        let gemv = route.fast && nt && b == 1 && m == 1 && self.device.inner.dsl_blk;
-        let (m16, n16, k16) = (
-            m.next_multiple_of(16),
-            n.next_multiple_of(16),
-            k.next_multiple_of(16),
-        );
-        let pad_scratch = ((b * m16 * k16 * 2) as u64).saturating_add((b * k16 * n16 * 2) as u64);
-        // With room for the padded fp16 scratch one of the two matrix-core branches takes the
-        // product (the aligned one needs no more scratch than the padded one).
-        let coopmat = route.fast
-            && self.device.inner.cm_use
-            && matches!(self.device.coopmat_info(), Some((16, 16, 16)))
-            && self.device.scratch_fits(pad_scratch);
-        let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
-        let long_nt = direct
-            && nt
-            && k >= GEMM_DIRECT_NT_MAX_K
-            && !gemv
-            && !coopmat
-            && long_nt_copies_fit(d.len() == 2, (b, m, n, k));
-        if long_nt && d.len() == 2 {
-            let at = self.device.alloc_f32(k * mp)?;
-            self.device.dispatch(
-                "transpose_pad",
-                &[lc_buf, at.buffer],
-                &push_u32(&[k as u32, m as u32, mp as u32, k as u32]),
-                ((mp as u32).div_ceil(64), k as u32, 1),
-            )?;
-            let ct = self.device.alloc_f32(n * mp)?;
-            self.device.gemm_direct(
-                false,
-                &[rhs.buffer, at.buffer, ct.buffer],
-                (1, n, m, k),
-                self.device.inner.gemm_kc,
-                mp,
-            )?;
-            let _ = &lkeep; // a materialized lhs lives until its dispatch is recorded
-            let out = self.device.alloc_f32(m * n)?;
-            self.device.dispatch(
-                "transpose_pad",
-                &[ct.buffer, out.buffer],
-                &push_u32(&[m as u32, n as u32, n as u32, mp as u32]),
-                ((n as u32).div_ceil(64), m as u32, 1),
-            )?;
-            return Ok(out);
-        }
-        let nt = nt && !long_nt;
+        let fits = |x: usize, y: usize, z: usize| grid_fits(route.max_groups, (x, y, z));
+        let fits_1d = |elems: usize| fits(elems.div_ceil(WG1D as usize), 1, 1);
+        let mut nt = nt;
         let mut rkeep = None;
-        let rc_buf = if nt || (rhs_l.is_contiguous() && rhs_l.start_offset() == 0) {
+        let mut rc_buf = if nt || (rhs_l.is_contiguous() && rhs_l.start_offset() == 0) {
             rhs.buffer
         } else {
             let s = rhs.contiguous(rhs_l)?;
@@ -14215,8 +14244,7 @@ impl VulkanStorage {
             rkeep = Some(s);
             bf
         };
-        let _ = (&lkeep, &rkeep); // keep any materialized copies alive until the dispatch is recorded
-                                  // C[b,m,n] = A[b,m,k] * B[b,k,n] (B = W[n,k]^T when nt), row-major. Push order {batch,m,k,n}.
+        // C[b,m,n] = A[b,m,k] * B[b,k,n] (B = W[n,k]^T when nt), row-major. Push order {batch,m,k,n}.
         let out = self.device.alloc_f32(b * m * n)?;
         // f32 GEMV fast path: a single-row (m==1) matmul against a transposed-contiguous weight W[n,k]
         // (the `nt` case) is out[n] = W[n,k] @ x[k] -- e.g. the MoE router gate [128,4096]@[4096]. The
@@ -14226,7 +14254,7 @@ impl VulkanStorage {
         // post-fence-only), so they outlive the deferred dispatch.
         // The `gemv` module is a DSL block module; a device that cannot load those takes the
         // tiled GEMM.
-        if gemv {
+        if route.fast && nt && b == 1 && m == 1 && self.device.inner.dsl_blk && fits(n, 1, 1) {
             let meta = self.device.upload_u32(&[k as u32])?;
             self.device.dispatch_out(
                 "gemv",
@@ -14248,15 +14276,19 @@ impl VulkanStorage {
         // it: if the two scratch buffers won't fit in the largest usable heap's *free* bytes (plus a
         // margin), fall through to the fp32 tiled GEMM, which needs no extra f16 buffers — correct
         // result, just slower, instead of an OOM abort.
+        let matrix_cores = route.fast
+            && self.device.inner.cm_use
+            && matches!(self.device.coopmat_info(), Some((16, 16, 16)));
         let scratch_bytes =
             ((b * m * k * 2).max(4) as u64).saturating_add((b * k * n * 2).max(4) as u64);
-        if route.fast
-            && self.device.inner.cm_use
-            && self.device.scratch_fits(scratch_bytes)
-            && matches!(self.device.coopmat_info(), Some((16, 16, 16)))
+        if matrix_cores
             && m % 16 == 0
             && n % 16 == 0
             && k % 16 == 0
+            && fits_1d(b * m * k)
+            && fits_1d(b * k * n)
+            && fits((n / 16).div_ceil(4), (m / 16).div_ceil(4), b)
+            && self.device.scratch_fits(scratch_bytes)
         {
             let (a16, a16_mem, a16_hv, a16_bytes) = self.device.alloc_f16(b * m * k)?;
             let (b16, b16_mem, b16_hv, b16_bytes) = self.device.alloc_f16(b * k * n)?;
@@ -14296,7 +14328,18 @@ impl VulkanStorage {
         // valid elements. No padded output buffer and no readback pass -- a readback over the O(seq²) QK
         // output costs more than the coopmat GEMM saves vs the fp32 bmm_reg fallback. cast_f2h_pad places
         // each ragged operand into its tile grid (a flat cast would misplace batch b·h > 1).
-        if coopmat {
+        let (m16, n16, k16) = (
+            m.next_multiple_of(16),
+            n.next_multiple_of(16),
+            k.next_multiple_of(16),
+        );
+        let pad_scratch = ((b * m16 * k16 * 2) as u64).saturating_add((b * k16 * n16 * 2) as u64);
+        if matrix_cores
+            && fits_1d(b * m16 * k16)
+            && fits_1d(b * k16 * n16)
+            && fits((n16 / 16).div_ceil(4), (m16 / 16).div_ceil(4), b)
+            && self.device.scratch_fits(pad_scratch)
+        {
             let (a16, a16_mem, a16_hv, a16_bytes) = self.device.alloc_f16(b * m16 * k16)?;
             let (b16, b16_mem, b16_hv, b16_bytes) = self.device.alloc_f16(b * k16 * n16)?;
             self.device.dispatch(
@@ -14343,6 +14386,46 @@ impl VulkanStorage {
             return Ok(out);
         }
 
+        // GEMV and the matrix cores declined: the fp32 GEMM. A long NT product on the
+        // barrier-free path is rewritten first (see above).
+        if direct
+            && nt
+            && k >= GEMM_DIRECT_NT_MAX_K
+            && long_nt_grids_fit(route.max_groups, d.len() == 2, (b, m, n, k))
+        {
+            if d.len() == 2 {
+                let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
+                let at = self.device.alloc_f32(k * mp)?;
+                self.device.dispatch(
+                    "transpose_pad",
+                    &[lc_buf, at.buffer],
+                    &push_u32(&[k as u32, m as u32, mp as u32, k as u32]),
+                    ((mp as u32).div_ceil(64), k as u32, 1),
+                )?;
+                let ct = self.device.alloc_f32(n * mp)?;
+                self.device.gemm_direct(
+                    false,
+                    &[rhs.buffer, at.buffer, ct.buffer],
+                    (1, n, m, k),
+                    self.device.inner.gemm_kc,
+                    mp,
+                )?;
+                self.device.dispatch(
+                    "transpose_pad",
+                    &[ct.buffer, out.buffer],
+                    &push_u32(&[m as u32, n as u32, n as u32, mp as u32]),
+                    ((n as u32).div_ceil(64), m as u32, 1),
+                )?;
+                let _ = &lkeep; // a materialized lhs lives until its dispatch is recorded
+                return Ok(out);
+            }
+            let s = rhs.contiguous(rhs_l)?;
+            rc_buf = s.buffer;
+            rkeep = Some(s);
+            nt = false;
+        }
+        let _ = (&lkeep, &rkeep); // materialized copies live until the dispatch is recorded
+
         // Register-blocked fp32 tiled GEMM (64x64 tile, 4x4 per thread); NT variant reads W[n,k].
         // The staged and the barrier-free kernels share one dispatch grid.
         if direct {
@@ -14361,27 +14444,44 @@ impl VulkanStorage {
 }
 
 /// Kernel choice for one `matmul`: `direct` picks the barrier-free fp32 GEMM over the staged one,
-/// `fast` allows the GEMV and cooperative-matrix paths ahead of either.
+/// `fast` allows the GEMV and cooperative-matrix paths ahead of either, and `max_groups` is the
+/// group-count limit paths are chosen within (the device's own, outside tests).
 #[derive(Clone, Copy)]
 struct GemmRoute {
     direct: bool,
     fast: bool,
+    max_groups: [u32; 3],
 }
 
 /// Workgroups a dispatch may ask for in one dimension on every device (the least
 /// `maxComputeWorkGroupCount` a Vulkan implementation may report).
-const MAX_GROUPS_PER_DIM: usize = 65_535;
+#[cfg(test)]
+const MIN_MAX_GROUPS: [u32; 3] = [65_535; 3];
 
-/// Whether the copies the long-NT rewrite adds stay within `MAX_GROUPS_PER_DIM`. A Linear
-/// (`rank2`) lays out A^T[k,mp] and C[m,n], one workgroup row per output row and 64 columns per
-/// workgroup; a batched product lays its rhs out as [b,k,n], 64 elements per workgroup.
-fn long_nt_copies_fit(rank2: bool, (b, m, n, k): (usize, usize, usize, usize)) -> bool {
-    let fits = |groups: usize| groups <= MAX_GROUPS_PER_DIM;
+/// Whether a dispatch grid is within a device's `maxComputeWorkGroupCount`.
+fn grid_within(max: [u32; 3], (x, y, z): (u32, u32, u32)) -> bool {
+    x <= max[0] && y <= max[1] && z <= max[2]
+}
+
+/// `grid_within` for group counts still in `usize` (a count past `u32` never fits).
+fn grid_fits(max: [u32; 3], (x, y, z): (usize, usize, usize)) -> bool {
+    x <= max[0] as usize && y <= max[1] as usize && z <= max[2] as usize
+}
+
+/// Whether every grid the long-NT rewrite dispatches is within `max`. A Linear (`rank2`) lays
+/// out A^T[k,mp] and C[m,n], one workgroup row per output row and 64 columns per workgroup,
+/// around C^T[n,m] = W * A^T; a batched product lays its rhs out as [b,k,n], 64 elements per
+/// workgroup, ahead of the non-NT GEMM.
+fn long_nt_grids_fit(max: [u32; 3], rank2: bool, (b, m, n, k): (usize, usize, usize, usize)) -> bool {
+    let fits = |x: usize, y: usize, z: usize| grid_fits(max, (x, y, z));
     if rank2 {
         let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
-        b == 1 && fits(k) && fits(m) && fits(mp.div_ceil(64)) && fits(n.div_ceil(64))
+        b == 1
+            && fits(mp.div_ceil(64), k, 1)
+            && fits(m.div_ceil(64), n.div_ceil(64), 1)
+            && fits(n.div_ceil(64), m, 1)
     } else {
-        fits((b * k * n).div_ceil(WG1D as usize))
+        fits((b * k * n).div_ceil(WG1D as usize), 1, 1) && fits(n.div_ceil(64), m.div_ceil(64), b)
     }
 }
 
