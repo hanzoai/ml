@@ -1,0 +1,50 @@
+#version 450
+// Gather selected raw quantized rows by u32 row index without dequantizing the full table.
+// Works bit-for-bit on raw u32 words (no float bit-cast / signaling-NaN hazard) for both
+// 4-byte-aligned rows (Layout::Padded, Layout::Q8, even-block Layout::Raw) and arbitrary
+// byte-strided rows (odd-block Q4_0 / PQ2_0).
+// Output layout:
+//   outp[0 .. n_ids * out_words)          : gathered rows, each packed into out_words u32s
+//   outp[n_ids * out_words + i]           : 0u if ids[i] < rows else 1u (OOB marker)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer Ids { uint ids[];  };
+layout(set = 0, binding = 1) readonly  buffer In  { uint inp[];  };
+layout(set = 0, binding = 2) writeonly buffer Out { uint outp[]; };
+layout(push_constant) uniform Pc { uint rows; uint row_bytes; uint n_ids; uint out_words; };
+
+uint rdbyte(uint bo) {
+    return bitfieldExtract(inp[bo >> 2u], int((bo & 3u) * 8u), 8);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = n_ids * out_words;
+    if (gid >= total) {
+        return;
+    }
+    uint i = gid / out_words;
+    uint w_idx = gid - i * out_words;
+    uint id = ids[i];
+    bool ok = id < rows;
+    if (w_idx == 0u) {
+        outp[total + i] = ok ? 0u : 1u;
+    }
+    if (!ok) {
+        outp[gid] = 0u;
+        return;
+    }
+    if ((row_bytes & 3u) == 0u) {
+        outp[gid] = inp[id * out_words + w_idx];
+    } else {
+        uint row_start = id * row_bytes;
+        uint bo = w_idx * 4u;
+        uint v = 0u;
+        for (uint k = 0u; k < 4u; k++) {
+            if (bo + k < row_bytes) {
+                v |= rdbyte(row_start + bo + k) << (k * 8u);
+            }
+        }
+        outp[gid] = v;
+    }
+}

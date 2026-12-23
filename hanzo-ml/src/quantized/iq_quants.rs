@@ -847,6 +847,77 @@ fn optimal_ternary_scale_f16(xb: &[f32]) -> (f16, f32) {
     (best, id)
 }
 
+/// Importance-weighted Lloyd-Max symmetric ternary scale `d >= 0` for a 128-element block `xb`
+/// with per-channel positive importance weights `wb` (from an activation imatrix).
+/// Minimizes `sum_j wb[j] * (xb[j] - q_j * d)^2` over `q_j in {-1, 0, +1}`, preserving
+/// high-importance channels/experts without changing the on-disk PQ2_0 / PTQ1_0 block layout.
+#[inline]
+fn optimal_ternary_scale_f16_imatrix(xb: &[f32], wb: &[f32]) -> (f16, f32) {
+    let mut amax = 0.0f32;
+    let mut w_asum = 0.0f32;
+    let mut w_sum = 0.0f32;
+    for (&v, &w_raw) in xb.iter().zip(wb.iter()) {
+        let w = if w_raw.is_finite() && w_raw > 0.0 { w_raw } else { 1e-6 };
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+        w_asum += w * a;
+        w_sum += w;
+    }
+    if amax == 0.0 || !amax.is_finite() || w_sum <= 0.0 {
+        return (f16::from_f32(0.0), 0.0);
+    }
+    let mut d = if w_asum > 0.0 { w_asum / w_sum } else { amax };
+    for _ in 0..4 {
+        if d <= 0.0 || !d.is_finite() {
+            d = amax;
+            break;
+        }
+        let inv = 1.0 / d;
+        let mut num = 0.0f32;
+        let mut den = 0.0f32;
+        for (&v, &w_raw) in xb.iter().zip(wb.iter()) {
+            let w = if w_raw.is_finite() && w_raw > 0.0 { w_raw } else { 1e-6 };
+            let q = (v * inv).round().clamp(-1.0, 1.0);
+            if q != 0.0 {
+                num += w * v * q;
+                den += w * q * q;
+            }
+        }
+        if den <= 0.0 {
+            d = amax;
+            break;
+        }
+        d = num / den;
+    }
+    let wmse_for = |cand: f16| -> f32 {
+        let df = cand.to_f32();
+        if df <= 0.0 || !df.is_finite() {
+            return f32::INFINITY;
+        }
+        let inv = 1.0 / df;
+        let mut err = 0.0f32;
+        for (&v, &w_raw) in xb.iter().zip(wb.iter()) {
+            let w = if w_raw.is_finite() && w_raw > 0.0 { w_raw } else { 1e-6 };
+            let q = (v * inv).round().clamp(-1.0, 1.0);
+            let diff = v - q * df;
+            err += w * diff * diff;
+        }
+        err
+    };
+    let d_lloyd = f16::from_f32(d);
+    let d_amax = f16::from_f32(amax);
+    let best = if wmse_for(d_lloyd) <= wmse_for(d_amax) {
+        d_lloyd
+    } else {
+        d_amax
+    };
+    let df = best.to_f32();
+    let id = if df > 0.0 { 1.0 / df } else { 0.0 };
+    (best, id)
+}
+
 quant_format! {
     name: BlockPQ2_0,
     dtype: PQ2_0,
@@ -882,6 +953,25 @@ quant_format! {
             ys[i].qs = [0u8; QK_PQ2_0 / 4];
             for (j, &v) in xb.iter().enumerate() {
                 // Clamp strictly to ternary codes {0, 1, 2} (-d, 0, +d) for Bitcos parity.
+                let q = ((v * id).round() as i32 + 1).clamp(0, PTQ1_0_MAX_CODE) as u8;
+                ys[i].qs[j / 4] |= q << ((j % 4) * 2);
+            }
+        }
+    },
+    encode_imatrix: |xs, ys, imatrix_weights, n_per_row| {
+        let k = xs.len();
+        debug_assert!(k.is_multiple_of(QK_PQ2_0), "quantize_row_pq2_0_imatrix: {k} % {QK_PQ2_0} != 0");
+        debug_assert!(n_per_row.is_multiple_of(QK_PQ2_0) && imatrix_weights.len() == n_per_row);
+        let blocks_per_row = n_per_row / QK_PQ2_0;
+        let nb = k / QK_PQ2_0;
+        for i in 0..nb {
+            let xb = &xs[i * QK_PQ2_0..(i + 1) * QK_PQ2_0];
+            let col_blk = i % blocks_per_row;
+            let wb = &imatrix_weights[col_blk * QK_PQ2_0..(col_blk + 1) * QK_PQ2_0];
+            let (d, id) = optimal_ternary_scale_f16_imatrix(xb, wb);
+            ys[i].d = d;
+            ys[i].qs = [0u8; QK_PQ2_0 / 4];
+            for (j, &v) in xb.iter().enumerate() {
                 let q = ((v * id).round() as i32 + 1).clamp(0, PTQ1_0_MAX_CODE) as u8;
                 ys[i].qs[j / 4] |= q << ((j % 4) * 2);
             }

@@ -108,6 +108,9 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "mul_mat_vec_q1_0" => spv!("mul_mat_vec_q1_0"),
         "mul_mat_vec_q2_0" => spv!("mul_mat_vec_q2_0"),
         "mul_mat_vec_pq2_0" => spv!("mul_mat_vec_pq2_0"),
+        "mul_mat_pq2_0" => spv!("mul_mat_pq2_0"),
+        "moe_matvec_pq2_0" => spv!("moe_matvec_pq2_0"),
+        "gather_qrows" => spv!("gather_qrows"),
         "mul_mat_vec_ptq1_0" => spv!("mul_mat_vec_ptq1_0"),
         "hadamard_fwht" => spv!("hadamard_fwht"),
         "mul_mat_vec_iq4nl" => spv!("mul_mat_vec_iq4nl"),
@@ -1873,6 +1876,104 @@ impl VulkanDevice {
             m0 += mcount;
         }
         Ok(out)
+    }
+
+    /// PQ2_0 matrix-matrix (prefill): `y[m, nout] = x[m, k] * Wq^T`, weights stay quantized in
+    /// VRAM (verbatim native GGML PQ2_0 34-byte blocks with zero padding; 17-word 2-block aligned
+    /// loads for even `k/128` and byte fallback for odd `k/128`). Reuses each decoded block across
+    /// up to [`MATMUL_Q_MAX_M`] rows instead of dequantizing the weight matrix to FP32.
+    pub fn matmul_pq2_0_gpu(
+        &self,
+        wq: &VulkanStorage,
+        x: &VulkanStorage,
+        m: usize,
+        nout: usize,
+        k: usize,
+    ) -> Result<VulkanStorage> {
+        if !k.is_multiple_of(128) {
+            crate::bail!("matmul_pq2_0_gpu: k must be a multiple of 128, got {k}");
+        }
+        if x.count < m * k {
+            crate::bail!("matmul_pq2_0_gpu: x count {} < m*k {}", x.count, m * k);
+        }
+        let out = self.alloc_f32(m * nout)?;
+        if nout == 0 || m == 0 {
+            return Ok(out);
+        }
+        let cols = (nout as u32).div_ceil(WG1D);
+        let mut m0 = 0usize;
+        while m0 < m {
+            let mcount = (m - m0).min(MATMUL_Q_MAX_M);
+            let push = push_u32(&[m0 as u32, mcount as u32, nout as u32, k as u32, 0u32]);
+            self.dispatch(
+                "mul_mat_pq2_0",
+                &[wq.buffer, x.buffer, out.buffer],
+                &push,
+                (cols, 1, 1),
+            )?;
+            m0 += mcount;
+        }
+        Ok(out)
+    }
+
+    /// Gather selected raw quantized rows (`ids` u32 indices) out of a resident quantized buffer
+    /// without dequantizing the full table. Returns `(gathered_words, out_words_per_row)` and
+    /// fails closed if any requested row index is `>= rows`.
+    pub(crate) fn gather_qrows_gpu(
+        &self,
+        wq: &VulkanStorage,
+        ids: &VulkanStorage,
+        ids_l: &Layout,
+        rows: usize,
+        row_bytes: usize,
+    ) -> Result<(Vec<u32>, usize)> {
+        if ids.dtype != DType::U32 {
+            crate::bail!("vulkan: gather_qrows requires u32 ids, got {:?}", ids.dtype);
+        }
+        let n_ids = ids_l.shape().elem_count();
+        let out_words = row_bytes.div_ceil(4);
+        if n_ids == 0 || out_words == 0 {
+            return Ok((Vec::new(), out_words));
+        }
+        let mut idk = None;
+        let ids_buf = if ids_l.is_contiguous() && ids_l.start_offset() == 0 {
+            ids.buffer
+        } else {
+            let s = ids.contiguous_u32(ids_l)?;
+            let b = s.buffer;
+            idk = Some(s);
+            b
+        };
+        let _ = &idk;
+        let total = n_ids
+            .checked_mul(out_words)
+            .ok_or_else(|| crate::Error::Msg("vulkan: gather_qrows output overflows usize".into()))?;
+        let out = self.alloc_u32(total + n_ids)?;
+        let push = push_u32(&[
+            rows as u32,
+            row_bytes as u32,
+            n_ids as u32,
+            out_words as u32,
+        ]);
+        self.dispatch(
+            "gather_qrows",
+            &[ids_buf, wq.buffer, out.buffer],
+            &push,
+            ((total as u32).div_ceil(WG1D), 1, 1),
+        )?;
+        match out.to_cpu_storage()? {
+            CpuStorage::U32(mut words) => {
+                if words[total..total + n_ids].iter().any(|&flag| flag != 0) {
+                    crate::bail!("quantized embedding index out of bounds for {rows} rows");
+                }
+                words.truncate(total);
+                Ok((words, out_words))
+            }
+            other => crate::bail!(
+                "vulkan: gather_qrows expected u32 storage, got {:?}",
+                other.dtype()
+            ),
+        }
     }
 
     /// Q8_0 matrix-matrix (prefill): `y[m, nout] = x[m, k] * Wq^T`, weights stay quantized in VRAM
