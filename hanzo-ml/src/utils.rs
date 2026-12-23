@@ -3,11 +3,14 @@ use std::any::Any;
 use std::cell::UnsafeCell;
 use std::hint::spin_loop;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::Thread;
 
 const DEFAULT_BARRIER_POOL_SPIN_LIMIT: u32 = 25_000;
+/// Spin limit after a call made from a rayon worker. That caller usually goes on to rayon
+/// work (a matmul) that needs the cores the idle workers would spin on.
+const RAYON_CALLER_SPIN_LIMIT: u32 = 500;
 
 /// Per-worker control on its own 64-byte cache line to prevent false sharing.
 #[repr(C, align(64))]
@@ -30,6 +33,8 @@ struct BarrierPoolInner {
     handles: OnceLock<Box<[Thread]>>,
     work: UnsafeCell<WorkDesc>,
     stop: AtomicBool,
+    /// How long idle workers spin before parking. Set by each `execute` before it signals.
+    spin_limit: AtomicU32,
     panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
@@ -44,6 +49,8 @@ unsafe impl Send for BarrierPoolInner {}
 /// Main drains only n_cluster slots instead of n_worker slots on completion.
 pub struct BarrierPool {
     inner: Box<BarrierPoolInner>,
+    /// Configured spin limit (`BARRIER_POOL_SPIN_LIMIT`).
+    spin_limit: u32,
     threads: Vec<std::thread::JoinHandle<()>>,
     /// Workers that main signals directly
     root_workers: Vec<usize>,
@@ -127,14 +134,13 @@ impl BarrierPool {
                 data: std::ptr::null(),
             }),
             stop: AtomicBool::new(false),
+            spin_limit: AtomicU32::new(0),
             panic_payload: Mutex::new(None),
         });
 
         let inner_ptr = &*inner as *const BarrierPoolInner as usize;
         let cluster_size = get_cluster_size();
         let (children, root_workers) = compute_tree(n_workers, cluster_size);
-        let spin_limit = barrier_pool_spin_limit();
-
         let threads: Vec<_> = (0..n_workers)
             .map(|tid| {
                 let children = children[tid].clone();
@@ -160,7 +166,7 @@ impl BarrierPool {
                                     return;
                                 }
                                 spins += 1;
-                                if spins < spin_limit {
+                                if spins < inner.spin_limit.load(Ordering::Relaxed) {
                                     spin_loop();
                                 } else {
                                     // Park deposits a token; unpark() before park() returns immediately — no race.
@@ -222,6 +228,7 @@ impl BarrierPool {
             threads,
             root_workers,
             call_lock: Mutex::new(0),
+            spin_limit: barrier_pool_spin_limit(),
         }
     }
 
@@ -274,6 +281,13 @@ impl BarrierPool {
             work.trampoline = call_trampoline::<F>;
             work.data = &f as *const F as *const ();
         }
+
+        let spin_limit = if rayon::current_thread_index().is_some() {
+            self.spin_limit.min(RAYON_CALLER_SPIN_LIMIT)
+        } else {
+            self.spin_limit
+        };
+        self.inner.spin_limit.store(spin_limit, Ordering::Relaxed);
 
         let handles = self.inner.handles.get().unwrap();
         for &root in &self.root_workers {
@@ -773,6 +787,19 @@ mod barrier_pool_tests {
             })
         });
         assert_eq!(calls.into_inner(), 4);
+    }
+
+    #[test]
+    fn idle_spin_is_short_after_a_call_from_a_rayon_worker() {
+        use super::RAYON_CALLER_SPIN_LIMIT;
+        let pool = BarrierPool::new(2);
+        let idle_spin = || pool.inner.spin_limit.load(Ordering::Relaxed);
+        pool.execute(|_| {});
+        assert_eq!(idle_spin(), pool.spin_limit);
+        small_rayon_pool(1).install(|| pool.execute(|_| {}));
+        assert_eq!(idle_spin(), pool.spin_limit.min(RAYON_CALLER_SPIN_LIMIT));
+        pool.execute(|_| {});
+        assert_eq!(idle_spin(), pool.spin_limit);
     }
 
     #[test]
