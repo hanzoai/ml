@@ -14,8 +14,18 @@ void main() {
     uint base = row * m;
     float mx = uintBitsToFloat(0xff800000u);
     for (uint i = 0u; i < m; i++) { mx = max(mx, x[base + i]); }
-    float s = 0.0;
-    for (uint i = 0u; i < m; i++) { float e = exp(x[base + i] - mx); y[base + i] = e; s += e; }
+    // Compensated sum: on a wide row the terms far below the running sum's last place would
+    // otherwise be dropped one by one (131,072 terms of exp(-17) next to a 1 are 0.5% of it).
+    precise float s = 0.0;
+    precise float comp = 0.0;
+    for (uint i = 0u; i < m; i++) {
+        float e = exp(x[base + i] - mx);
+        y[base + i] = e;
+        precise float t = e - comp;
+        precise float u = s + t;
+        comp = (u - s) - t;
+        s = u;
+    }
     float inv = 1.0 / s;
     for (uint i = 0u; i < m; i++) { y[base + i] *= inv; }
 }

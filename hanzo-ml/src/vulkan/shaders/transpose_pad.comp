@@ -1,17 +1,18 @@
 #version 450
-// out[k][np] = transpose of in[m][k], each output row padded with zeros from m to its pitch np.
-// The barrier-free GEMM reads the result as its B operand: with a row pitch that is a multiple
-// of a cache line every subgroup reads whole lines (a ragged pitch cost 1.5x on a Mali-G720).
+// out[r][c] = in[c][r] for c < cols, zero from cols up to the output row pitch `po`; `pi` is the
+// input row pitch. The barrier-free GEMM's long Linear uses it both ways: A[m,k] to A^T[k,mp]
+// with rows padded to whole cache lines (a ragged pitch cost 1.5x on a Mali-G720), and the padded
+// C^T[n,mp] back to the packed C[m,n]. One workgroup row per output row, so neither grid
+// dimension grows with the element count.
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) readonly  buffer In  { float inp[]; };
 layout(set = 0, binding = 1) writeonly buffer Out { float o[]; };
-layout(push_constant) uniform Pc { uint m; uint k; uint np; };
+layout(push_constant) uniform Pc { uint rows; uint cols; uint po; uint pi; };
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= k * np) return;
-    uint row = i / np;
-    uint col = i % np;
-    o[i] = col < m ? inp[col * k + row] : 0.0;
+    uint r = gl_GlobalInvocationID.y;
+    uint c = gl_GlobalInvocationID.x;
+    if (r >= rows || c >= po) return;
+    o[r * po + c] = c < cols ? inp[c * pi + r] : 0.0;
 }
