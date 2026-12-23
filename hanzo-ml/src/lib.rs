@@ -180,7 +180,7 @@ pub use wgpu_backend as wgpu_be;
 #[cfg(not(feature = "wgpu"))]
 pub use dummy_wgpu_backend as wgpu_be;
 
-pub use wgpu_be::{WgpuDevice, WgpuStorage};
+pub use wgpu_be::{WgpuAdapterInfo, WgpuDevice, WgpuStorage};
 
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;

@@ -1210,7 +1210,9 @@ impl QTensor {
             QStorage::Wgpu(storage, device) => {
                 let ids_cpu = ids.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
                 let cpu = storage.embedding(&ids_cpu, rows, hidden)?;
-                Storage::Wgpu(device.storage_from_cpu_storage(&cpu)?)
+                Storage::Wgpu(crate::backend::BackendDevice::storage_from_cpu_storage(
+                    device, &cpu,
+                )?)
             }
             QStorage::Stream(_) => {
                 crate::bail!("streaming expert bank is not resident; it has no embedding rows")
