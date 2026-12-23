@@ -6477,10 +6477,23 @@ impl VulkanDevice {
     // the heap's total `size` as a conservative upper bound. Budget is re-queried each call because
     // it shifts as buffers are allocated/freed (this is the point of the scratch guard below).
     fn free_heap_bytes(&self, h: u32) -> u64 {
+        let (total, budget, _usage) = self.heap_budget(h);
+        // heap_budget is 0 for heaps the driver doesn't report; treat that as "unknown" and use
+        // the static size so we never under-report and wrongly refuse a valid allocation.
+        if budget == 0 {
+            total
+        } else {
+            budget
+        }
+    }
+
+    // Heap `h`'s size, and its VK_EXT_memory_budget `heapBudget` (what this process may hold in
+    // the heap in all) and `heapUsage` (what it holds now); both 0 without the extension.
+    fn heap_budget(&self, h: u32) -> (u64, u64, u64) {
         let mp = &self.inner.mem_props;
         let total = mp.memory_heaps[h as usize].size;
         if !self.inner.has_mem_budget {
-            return total;
+            return (total, 0, 0);
         }
         unsafe {
             let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -6493,14 +6506,11 @@ impl VulkanDevice {
                     .instance
                     .get_physical_device_memory_properties2(self.inner.pdev, &mut props2);
             }
-            // heap_budget is 0 for heaps the driver doesn't report; treat that as "unknown" and use
-            // the static size so we never under-report and wrongly refuse a valid allocation.
-            let b = budget.heap_budget[h as usize];
-            if b == 0 {
-                total
-            } else {
-                b
-            }
+            (
+                total,
+                budget.heap_budget[h as usize],
+                budget.heap_usage[h as usize],
+            )
         }
     }
 
@@ -6531,8 +6541,13 @@ impl VulkanDevice {
         let margin = (bytes / 16).max(64 * 1024 * 1024);
         let need = bytes.saturating_add(margin);
         let mp = &self.inner.mem_props;
+        // Headroom, not budget: the budget counts what the process already holds, and the fp32
+        // operands and output are allocated by the time this is asked.
         (0..mp.memory_heap_count)
-            .map(|h| self.free_heap_bytes(h))
+            .map(|h| {
+                let (total, budget, usage) = self.heap_budget(h);
+                heap_headroom(total, budget, usage)
+            })
             .max()
             .map(|free| free >= need)
             .unwrap_or(false)
@@ -13967,6 +13982,16 @@ mod dsl_dispatch_proof {
         }
     }
 
+    // The matrix cores' scratch is held to what a heap has left, not to its budget.
+    #[test]
+    fn heap_headroom_is_budget_less_usage() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(heap_headroom(8192 * MIB, 4096 * MIB, 4088 * MIB), 8 * MIB);
+        assert_eq!(heap_headroom(8192 * MIB, 4096 * MIB, 0), 4096 * MIB);
+        assert_eq!(heap_headroom(8192 * MIB, 4096 * MIB, 5000 * MIB), 0);
+        assert_eq!(heap_headroom(8192 * MIB, 0, 0), 8192 * MIB);
+    }
+
     #[test]
     fn dsl_blk_needs_all_three_features() {
         assert!(dsl_blk_supported(true, true, true));
@@ -14393,36 +14418,43 @@ impl VulkanStorage {
             && k >= GEMM_DIRECT_NT_MAX_K
             && long_nt_grids_fit(route.max_groups, d.len() == 2, (b, m, n, k))
         {
+            // The rewrite's buffers are optional: when one cannot be allocated the NT kernel
+            // takes the product, as it does when a grid does not fit.
             if d.len() == 2 {
                 let mp = m.next_multiple_of(GEMM_DIRECT_PITCH);
-                let at = self.device.alloc_f32(k * mp)?;
-                self.device.dispatch(
-                    "transpose_pad",
-                    &[lc_buf, at.buffer],
-                    &push_u32(&[k as u32, m as u32, mp as u32, k as u32]),
-                    ((mp as u32).div_ceil(64), k as u32, 1),
-                )?;
-                let ct = self.device.alloc_f32(n * mp)?;
-                self.device.gemm_direct(
-                    false,
-                    &[rhs.buffer, at.buffer, ct.buffer],
-                    (1, n, m, k),
-                    self.device.inner.gemm_kc,
-                    mp,
-                )?;
-                self.device.dispatch(
-                    "transpose_pad",
-                    &[ct.buffer, out.buffer],
-                    &push_u32(&[m as u32, n as u32, n as u32, mp as u32]),
-                    ((n as u32).div_ceil(64), m as u32, 1),
-                )?;
-                let _ = &lkeep; // a materialized lhs lives until its dispatch is recorded
-                return Ok(out);
+                let scratch = (
+                    self.device.alloc_f32(k * mp),
+                    self.device.alloc_f32(n * mp),
+                );
+                if let (Ok(at), Ok(ct)) = scratch {
+                    self.device.dispatch(
+                        "transpose_pad",
+                        &[lc_buf, at.buffer],
+                        &push_u32(&[k as u32, m as u32, mp as u32, k as u32]),
+                        ((mp as u32).div_ceil(64), k as u32, 1),
+                    )?;
+                    self.device.gemm_direct(
+                        false,
+                        &[rhs.buffer, at.buffer, ct.buffer],
+                        (1, n, m, k),
+                        self.device.inner.gemm_kc,
+                        mp,
+                    )?;
+                    self.device.dispatch(
+                        "transpose_pad",
+                        &[ct.buffer, out.buffer],
+                        &push_u32(&[m as u32, n as u32, n as u32, mp as u32]),
+                        ((n as u32).div_ceil(64), m as u32, 1),
+                    )?;
+                    let _ = &lkeep; // a materialized lhs lives until its dispatch is recorded
+                    return Ok(out);
+                }
+            } else if let Ok(mut s) = self.device.alloc_f32(b * k * n) {
+                rhs.copy_strided_src(&mut s, 0, rhs_l)?;
+                rc_buf = s.buffer;
+                rkeep = Some(s);
+                nt = false;
             }
-            let s = rhs.contiguous(rhs_l)?;
-            rc_buf = s.buffer;
-            rkeep = Some(s);
-            nt = false;
         }
         let _ = (&lkeep, &rkeep); // materialized copies live until the dispatch is recorded
 
@@ -14457,6 +14489,16 @@ struct GemmRoute {
 /// `maxComputeWorkGroupCount` a Vulkan implementation may report).
 #[cfg(test)]
 const MIN_MAX_GROUPS: [u32; 3] = [65_535; 3];
+
+/// What a heap still has room for: its `heapBudget` less its `heapUsage`, or its whole size when
+/// the driver reports no budget (0).
+fn heap_headroom(total: u64, budget: u64, usage: u64) -> u64 {
+    if budget == 0 {
+        total
+    } else {
+        budget.saturating_sub(usage)
+    }
+}
 
 /// Whether a dispatch grid is within a device's `maxComputeWorkGroupCount`.
 fn grid_within(max: [u32; 3], (x, y, z): (u32, u32, u32)) -> bool {
