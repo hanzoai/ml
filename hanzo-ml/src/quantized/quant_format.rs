@@ -109,7 +109,8 @@ macro_rules! quant_format {
         $(vec_dot_fn: $vecdot_fn:path,)?
         fields: { $( $(#[$fmeta:meta])* $fname:ident : $fty:ty ),+ $(,)? },
         decode: |$xs:ident, $ys:ident| $decode:block
-        $(, encode: |$exs:ident, $eys:ident| $encode:block)? $(,)?
+        $(, encode: |$exs:ident, $eys:ident| $encode:block)?
+        $(, encode_imatrix: |$ixs:ident, $iys:ident, $iw:ident, $inpr:ident| $encode_imatrix:block)? $(,)?
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,6 +134,15 @@ macro_rules! quant_format {
             fn from_float(xs: &[f32], ys: &mut [Self]) {
                 quant_format!(@from_float_body $dtype, xs, ys $(, |$exs, $eys| $encode)?)
             }
+
+            $(
+                fn from_float_imatrix(
+                    $ixs: &[f32],
+                    $iys: &mut [Self],
+                    $iw: &[f32],
+                    $inpr: usize,
+                ) $encode_imatrix
+            )?
 
             #[inline]
             fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
