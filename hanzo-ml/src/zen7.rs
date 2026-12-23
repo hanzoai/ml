@@ -83,4 +83,49 @@ mod tests {
         assert!(ZEN7_CAPABILITIES.compressed_deltas);
         assert!(ZEN7_CAPABILITIES.loop_in_middle_recurrence);
     }
+
+    #[test]
+    fn zen7_orthogonal_axes_vary_independently() {
+        use generation::{ZenExecutionFormat, ZenGeneration, ZenProfile};
+        assert_eq!(ZEN7_CAPABILITIES, ZenGeneration::Zen7.capabilities());
+
+        let base = Zen7Composition::default();
+        assert!(base.default_recurrence_passes >= 1);
+        assert!(base.default_recurrence_passes <= base.max_recurrence_passes);
+
+        // Profile axis and execution format axis are strictly orthogonal.
+        let profiles = [
+            ZenProfile::General,
+            ZenProfile::Coder,
+            ZenProfile::Cyber,
+            ZenProfile::Mini,
+            ZenProfile::Science,
+            ZenProfile::Custom("legal".into()),
+        ];
+        let formats = [
+            ZenExecutionFormat::Auto,
+            ZenExecutionFormat::Bf16,
+            ZenExecutionFormat::Fp8,
+            ZenExecutionFormat::Nvfp4,
+            ZenExecutionFormat::Gguf,
+            ZenExecutionFormat::Pq2,
+            ZenExecutionFormat::Ptq1,
+            ZenExecutionFormat::MixedPrecision,
+            ZenExecutionFormat::Mlx,
+        ];
+        for prof in &profiles {
+            for &fmt in &formats {
+                let comp = Zen7Composition {
+                    profile: prof.clone(),
+                    format: fmt,
+                    ..base.clone()
+                };
+                assert_eq!(&comp.profile, prof);
+                assert_eq!(comp.format, fmt);
+                assert_eq!(comp.num_streams, base.num_streams);
+                assert_eq!(comp.has_ple_memory, base.has_ple_memory);
+                assert_eq!(comp.has_qsa_indexer, base.has_qsa_indexer);
+            }
+        }
+    }
 }

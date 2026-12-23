@@ -62,7 +62,7 @@ pub mod generation {
     }
 
     impl ZenGeneration {
-        /// Canonical lowercase generation slug (`"zen1"` .. `"zen7"`).
+        /// Canonical lowercase generation slug (`"zen1"` .. `"zen8"`).
         pub const fn as_str(self) -> &'static str {
             match self {
                 Self::Zen1 => "zen1",
@@ -200,7 +200,9 @@ pub mod generation {
             let norm = lower
                 .rsplit_once('/')
                 .map_or(lower.as_str(), |(_, tail)| tail);
-            if norm.starts_with("zen7") || norm.starts_with("zen-7") {
+            if norm.starts_with("zen8") || norm.starts_with("zen-8") {
+                Some(Self::Zen8)
+            } else if norm.starts_with("zen7") || norm.starts_with("zen-7") {
                 Some(Self::Zen7)
             } else if norm.starts_with("zen6") || norm.starts_with("zen-6") {
                 Some(Self::Zen6)
@@ -587,5 +589,85 @@ mod tests {
             .to_scalar::<f32>()?;
         assert!(err_batch < 1e-6, "batch parity diff {err_batch}");
         Ok(())
+    }
+
+    #[test]
+    fn zen_capability_monotonicity_and_slug_roundtrip() {
+        let all = [
+            ZenGeneration::Zen1,
+            ZenGeneration::Zen2,
+            ZenGeneration::Zen3,
+            ZenGeneration::Zen4,
+            ZenGeneration::Zen5,
+            ZenGeneration::Zen6,
+            ZenGeneration::Zen7,
+            ZenGeneration::Zen8,
+        ];
+        // Strict total ordering and unique canonical slug round-trips.
+        for w in all.windows(2) {
+            assert!(w[0] < w[1], "{:?} must order before {:?}", w[0], w[1]);
+        }
+        for (i, &g) in all.iter().enumerate() {
+            let slug = g.as_str();
+            assert_eq!(slug, format!("zen{}", i + 1));
+            assert_eq!(ZenGeneration::from_model_id(slug), Some(g));
+            assert_eq!(
+                ZenGeneration::from_model_id(&format!("zenlm/zen-{}-pro-pq2", i + 1)),
+                Some(g)
+            );
+        }
+        assert_eq!(ZenGeneration::from_model_id("zenlm/zen8-coder-pq2"), Some(ZenGeneration::Zen8));
+        assert_eq!(ZenGeneration::from_model_id("llama-3-8b"), None);
+
+        // Helper: capability bit-inclusion `a <= b` (every feature enabled in `a` is enabled in `b`).
+        let is_superset = |hi: ZenCapabilities, lo: ZenCapabilities| -> bool {
+            (!lo.qk_norm || hi.qk_norm)
+                && (!lo.partial_rope || hi.partial_rope)
+                && (!lo.gated_attention || hi.gated_attention)
+                && (!lo.sparse_moe || hi.sparse_moe)
+                && (!lo.shared_expert || hi.shared_expert)
+                && (!lo.gated_deltanet || hi.gated_deltanet)
+                && (!lo.hyper_connections || hi.hyper_connections)
+                && (!lo.ple_ngram || hi.ple_ngram)
+                && (!lo.qsa_sparse_attention || hi.qsa_sparse_attention)
+                && (!lo.mode_programmable_memory || hi.mode_programmable_memory)
+                && (!lo.compressed_deltas || hi.compressed_deltas)
+                && (!lo.loop_in_middle_recurrence || hi.loop_in_middle_recurrence)
+        };
+
+        // Monotonic capability chain: Zen1 <= Zen2/3 <= Zen4 <= Zen6 <= Zen7 <= Zen8,
+        // and Zen5 <= Zen7 <= Zen8 (Zen7 unifies Zen5 MoDE + Zen6 hybrid GDN/QSA/PLE/Hyper).
+        let c1 = ZenGeneration::Zen1.capabilities();
+        let c2 = ZenGeneration::Zen2.capabilities();
+        let c3 = ZenGeneration::Zen3.capabilities();
+        let c4 = ZenGeneration::Zen4.capabilities();
+        let c5 = ZenGeneration::Zen5.capabilities();
+        let c6 = ZenGeneration::Zen6.capabilities();
+        let c7 = ZenGeneration::Zen7.capabilities();
+        let c8 = ZenGeneration::Zen8.capabilities();
+        assert!(is_superset(c2, c1));
+        assert!(is_superset(c3, c1));
+        assert!(is_superset(c4, c2));
+        assert!(is_superset(c4, c3));
+        assert!(is_superset(c6, c4));
+        assert!(is_superset(c7, c5));
+        assert!(is_superset(c7, c6));
+        assert!(is_superset(c8, c7));
+        // Zen7 & Zen8 carry all 12 core architectural capability flags.
+        assert_eq!(c7, c8);
+        assert!(
+            c7.qk_norm
+                && c7.partial_rope
+                && c7.gated_attention
+                && c7.sparse_moe
+                && c7.shared_expert
+                && c7.gated_deltanet
+                && c7.hyper_connections
+                && c7.ple_ngram
+                && c7.qsa_sparse_attention
+                && c7.mode_programmable_memory
+                && c7.compressed_deltas
+                && c7.loop_in_middle_recurrence
+        );
     }
 }

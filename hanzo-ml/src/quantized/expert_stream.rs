@@ -69,15 +69,15 @@ impl LowMemoryProfile {
     pub fn parse(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "ultra" | "ios" | "edge" | "256m" => Ok(Self::Ultra),
+            "ultra" | "nano" | "ios" | "edge" | "256m" => Ok(Self::Ultra),
             "mobile" | "phone" | "1g" | "1gb" => Ok(Self::Mobile),
-            "laptop" | "macos" | "2g" | "2gb" => Ok(Self::Laptop),
-            "workstation" | "8g" | "8gb" | "stream" => Ok(Self::Workstation),
+            "laptop" | "mini" | "macos" | "2g" | "2gb" => Ok(Self::Laptop),
+            "workstation" | "pro" | "8g" | "8gb" | "stream" => Ok(Self::Workstation),
             "console" => Ok(Self::Console),
             "handheld" | "apu" => Ok(Self::Handheld),
             "desktop" | "resident" | "off" => Ok(Self::Desktop),
             other => Err(format!(
-                "unknown low-memory profile `{other}` (expected auto|ultra|mobile|laptop|workstation|console|handheld|desktop)"
+                "unknown low-memory profile `{other}` (expected auto|nano|mini|pro|ultra|mobile|laptop|workstation|console|handheld|desktop)"
             )),
         }
     }
@@ -151,7 +151,11 @@ pub fn enabled() -> bool {
 /// Set an explicit total expert-cache budget in bytes (e.g. `256 * 1024 * 1024` for 256 MiB).
 /// Passing `None` or `Some(0)` reverts to auto-sizing from live OS available memory.
 pub fn set_budget_bytes(bytes: Option<u64>) {
-    BUDGET_BYTES.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    let val = bytes.unwrap_or(0);
+    BUDGET_BYTES.store(val, Ordering::Relaxed);
+    if val > 0 {
+        ADAPTIVE_CURRENT_BUDGET.store(val, Ordering::Relaxed);
+    }
 }
 
 pub fn budget_bytes() -> Option<u64> {
@@ -177,6 +181,220 @@ pub fn set_evict_page_cache(on: bool) {
 
 pub fn evict_page_cache() -> bool {
     EVICT_PAGE_CACHE.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Dynamic Memory Pressure Governor (consumer 16-24 GB unified APUs)
+// ---------------------------------------------------------------------------
+
+/// Runtime gate for dynamic memory-pressure adaptation (default OFF until opted in).
+static ADAPTIVE_MEMORY_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Monotonic millisecond timestamp of the last adaptive memory pressure probe.
+static ADAPTIVE_LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+/// Current effective expert-cache byte budget tracked by the adaptive governor.
+static ADAPTIVE_CURRENT_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Policy controlling dynamic LRU shrinking under OS memory pressure and hysteresis-guarded
+/// recovery when system RAM becomes available again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveMemoryPolicy {
+    /// Available system RAM below this watermark triggers cache shrinking.
+    pub low_avail_bytes: u64,
+    /// Available system RAM above this watermark allows cache re-growth (deadband in between).
+    pub high_avail_bytes: u64,
+    /// Hard floor for the total expert-cache budget (e.g. 256 MiB).
+    pub min_budget_bytes: u64,
+    /// Hard ceiling for the total expert-cache budget (e.g. 8 GiB).
+    pub max_budget_bytes: u64,
+    /// Minimum milliseconds between live OS memory probes on the fetch path.
+    pub check_interval_ms: u64,
+}
+
+impl Default for AdaptiveMemoryPolicy {
+    fn default() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        Self {
+            low_avail_bytes: 2 * GIB,
+            high_avail_bytes: 6 * GIB,
+            min_budget_bytes: 256 * MIB,
+            max_budget_bytes: 8 * GIB,
+            check_interval_ms: 2_000,
+        }
+    }
+}
+
+fn adaptive_policy_lock() -> &'static Mutex<AdaptiveMemoryPolicy> {
+    static POLICY: OnceLock<Mutex<AdaptiveMemoryPolicy>> = OnceLock::new();
+    POLICY.get_or_init(|| Mutex::new(AdaptiveMemoryPolicy::default()))
+}
+
+/// Enable or disable live dynamic memory-pressure adaptation across streamed expert banks.
+pub fn set_adaptive_memory(on: bool) {
+    ADAPTIVE_MEMORY_ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Whether live dynamic memory-pressure adaptation is currently enabled.
+pub fn adaptive_memory_enabled() -> bool {
+    ADAPTIVE_MEMORY_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Configure the global [`AdaptiveMemoryPolicy`] used by the live memory-pressure hook.
+pub fn set_adaptive_memory_policy(policy: AdaptiveMemoryPolicy) {
+    *adaptive_policy_lock()
+        .lock()
+        .expect("adaptive memory policy lock poisoned") = policy;
+}
+
+/// Read the active global [`AdaptiveMemoryPolicy`].
+pub fn adaptive_memory_policy() -> AdaptiveMemoryPolicy {
+    *adaptive_policy_lock()
+        .lock()
+        .expect("adaptive memory policy lock poisoned")
+}
+
+/// Probe live available OS system memory in bytes.
+pub fn available_system_memory_bytes() -> u64 {
+    mem_available_bytes()
+}
+
+/// Deterministic, side-effect-free state machine that computes target expert-cache byte budgets
+/// from live available system memory with hysteresis deadband and monotonic `[min, max]` clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveMemoryGovernor {
+    policy: AdaptiveMemoryPolicy,
+}
+
+impl AdaptiveMemoryGovernor {
+    pub const fn new(policy: AdaptiveMemoryPolicy) -> Self {
+        Self { policy }
+    }
+
+    pub const fn policy(&self) -> AdaptiveMemoryPolicy {
+        self.policy
+    }
+
+    /// Evaluate the next expert-cache budget given live `avail_bytes` and `current_budget`.
+    ///
+    /// Returns:
+    /// - `Some(clamped)` if `current_budget` is outside `[min_budget_bytes, max_budget_bytes]`.
+    /// - `Some(smaller)` under pressure (`avail_bytes < low_avail_bytes`), halving under
+    ///   moderate pressure or dropping straight to `min_budget_bytes` under severe pressure
+    ///   (`avail_bytes <= low_avail_bytes / 4`).
+    /// - `None` inside the hysteresis deadband (`low_avail_bytes <= avail_bytes <= high_avail_bytes`)
+    ///   or when already at the floor/ceiling.
+    /// - `Some(larger)` during recovery (`avail_bytes > high_avail_bytes`), growing by +50%
+    ///   per interval up to `max_budget_bytes`.
+    pub fn evaluate(&self, avail_bytes: u64, current_budget: u64) -> Option<u64> {
+        let min_b = self.policy.min_budget_bytes.max(1);
+        let max_b = self.policy.max_budget_bytes.max(min_b);
+        let low = self.policy.low_avail_bytes;
+        let high = self.policy.high_avail_bytes.max(low);
+
+        // Enforce monotonic clamping to [min_b, max_b] first.
+        if current_budget < min_b {
+            return Some(min_b);
+        }
+        if current_budget > max_b {
+            return Some(max_b);
+        }
+        if min_b == max_b {
+            return None;
+        }
+
+        if avail_bytes < low {
+            if current_budget <= min_b {
+                return None;
+            }
+            let severe_threshold = low / 4;
+            let next = if avail_bytes <= severe_threshold {
+                min_b
+            } else {
+                (current_budget / 2).max(min_b)
+            };
+            (next < current_budget).then_some(next)
+        } else if avail_bytes > high {
+            if current_budget >= max_b {
+                return None;
+            }
+            let step = (current_budget / 2).max(1);
+            let next = current_budget.saturating_add(step).min(max_b);
+            (next > current_budget).then_some(next)
+        } else {
+            // Hysteresis deadband: no resize between [low_avail_bytes, high_avail_bytes].
+            None
+        }
+    }
+}
+
+fn monotonic_millis() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = *EPOCH.get_or_init(std::time::Instant::now);
+    // Offset by +1 so 0 uniquely means "never checked yet".
+    start.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64 + 1
+}
+
+/// Apply a target total byte budget across all live streamed banks, shrinking/growing caps and
+/// immediately evicting coldest LRU entries when shrinking. Returns total evicted expert slots.
+pub fn apply_adaptive_budget_to_live_banks(new_budget_bytes: u64) -> usize {
+    let banks = registry().lock().expect("registry lock").live();
+    if banks.is_empty() {
+        return 0;
+    }
+    let expert_bytes = banks
+        .iter()
+        .map(|b| b.expert_bytes)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_experts = banks.iter().map(|b| b.n_experts).max().unwrap_or(1);
+    let new_cap =
+        compute_explicit_bank_cap(new_budget_bytes, banks.len() as u64, expert_bytes, max_experts);
+    let mut total_evicted = 0usize;
+    for b in &banks {
+        total_evicted += b.shrink_to_cap(new_cap);
+    }
+    total_evicted
+}
+
+/// Low-overhead throttled live memory-pressure hook invoked from `fetch` / `get` / `fetch_batch`.
+/// Must NEVER be called while holding a bank `inner` lock (acquires `registry()` then bank locks).
+#[inline]
+fn maybe_adapt_memory_pressure() {
+    if !ADAPTIVE_MEMORY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    maybe_adapt_memory_pressure_slow();
+}
+
+#[cold]
+fn maybe_adapt_memory_pressure_slow() {
+    let policy = adaptive_memory_policy();
+    let now_ms = monotonic_millis();
+    let last_ms = ADAPTIVE_LAST_CHECK_MS.load(Ordering::Relaxed);
+    if last_ms != 0 && now_ms.saturating_sub(last_ms) < policy.check_interval_ms {
+        return;
+    }
+    if ADAPTIVE_LAST_CHECK_MS
+        .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let cur = {
+        let v = ADAPTIVE_CURRENT_BUDGET.load(Ordering::Relaxed);
+        if v > 0 {
+            v
+        } else {
+            budget_bytes().unwrap_or(policy.max_budget_bytes)
+        }
+    };
+    let avail = mem_available_bytes();
+    let gov = AdaptiveMemoryGovernor::new(policy);
+    if let Some(next_budget) = gov.evaluate(avail, cur) {
+        ADAPTIVE_CURRENT_BUDGET.store(next_budget, Ordering::Relaxed);
+        let _ = apply_adaptive_budget_to_live_banks(next_budget);
+    }
 }
 
 /// Evict a single model file from the OS page cache without root privileges:
@@ -239,6 +457,8 @@ pub struct StreamStats {
     pub resident_bytes: u64,
     pub total_cap_slots: usize,
     pub pinned_slots: usize,
+    pub adaptive_resizes: u64,
+    pub adaptive_evictions: u64,
 }
 
 /// Snapshot aggregate cache statistics across all live streamed expert banks.
@@ -257,6 +477,8 @@ pub fn stats() -> StreamStats {
             .saturating_mul(b.expert_bytes as u64);
         out.total_cap_slots += st.cap;
         out.pinned_slots += st.pinned.len();
+        out.adaptive_resizes += st.adaptive_resizes;
+        out.adaptive_evictions += st.adaptive_evictions;
     }
     out
 }
@@ -278,6 +500,9 @@ const PIN_FRACTION: f64 = 0.25;
 const REPIN_MAX_SWAPS: usize = 4;
 
 /// One stacked `[n_experts, n, k]` GGUF expert bank kept on disk.
+/// Ergonomic alias for [`ExpertStreamBank`].
+pub type ExpertBank = ExpertStreamBank;
+
 pub struct ExpertStreamBank {
     /// Tensor name; the sidecar key for learned pinning.
     name: String,
@@ -308,6 +533,8 @@ struct BankState {
     heat: Vec<u32>,
     hits: u64,
     misses: u64,
+    adaptive_resizes: u64,
+    adaptive_evictions: u64,
 }
 
 struct LruEntry {
@@ -348,6 +575,8 @@ impl ExpertStreamBank {
                 heat: vec![0; n_experts],
                 hits: 0,
                 misses: 0,
+                adaptive_resizes: 0,
+                adaptive_evictions: 0,
             }),
         });
         registry().lock().expect("registry lock").register(&bank);
@@ -375,8 +604,15 @@ impl ExpertStreamBank {
         self.expert_bytes * self.n_experts
     }
 
+    /// Convenience alias for [`Self::fetch`].
+    #[inline]
+    pub fn get(&self, eid: u32) -> Result<Arc<[u8]>> {
+        self.fetch(eid)
+    }
+
     /// pinned -> LRU -> disk (drops bank lock during disk I/O so concurrent readers do not stall).
     pub fn fetch(&self, eid: u32) -> Result<Arc<[u8]>> {
+        maybe_adapt_memory_pressure();
         {
             let mut guard = self.inner.lock().expect("expert bank lock poisoned");
             let st = &mut *guard;
@@ -416,6 +652,7 @@ impl ExpertStreamBank {
     /// `pread`/`seek_read`, and admits misses while protecting active batch members from evicting
     /// one another.
     pub fn fetch_batch(&self, eids: &[u32]) -> Result<HashMap<u32, Arc<[u8]>>> {
+        maybe_adapt_memory_pressure();
         let mut unique: Vec<u32> = Vec::with_capacity(eids.len());
         for &eid in eids {
             if !unique.contains(&eid) {
@@ -624,6 +861,37 @@ impl ExpertStreamBank {
     pub fn set_cap(&self, cap: usize) {
         let mut st = self.inner.lock().expect("expert bank lock poisoned");
         st.cap = cap.max(1);
+    }
+
+    /// Dynamically adjust this bank's LRU cap to `new_cap` (clamped to `>= 1`) and immediately
+    /// evict the coldest LRU entries until `lru.len() <= new_cap`. Returns the number of evicted
+    /// entries. Pinned entries and underlying disk bytes are never mutated; evicted experts are
+    /// transparently re-fetched from SSD on future misses with bit-exact invariance.
+    pub fn shrink_to_cap(&self, new_cap: usize) -> usize {
+        let mut st = self.inner.lock().expect("expert bank lock poisoned");
+        let target_cap = new_cap.max(1);
+        if st.cap != target_cap {
+            st.cap = target_cap;
+            st.adaptive_resizes = st.adaptive_resizes.saturating_add(1);
+        }
+        let mut evicted = 0usize;
+        while st.lru.len() > st.cap {
+            let Some((&victim, _)) = st.lru.iter().min_by_key(|(_, e)| e.used) else {
+                break;
+            };
+            st.lru.remove(&victim);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            st.adaptive_evictions = st.adaptive_evictions.saturating_add(evicted as u64);
+        }
+        evicted
+    }
+
+    /// `(adaptive_resizes, adaptive_evictions)` recorded on this bank.
+    pub fn adaptive_stats(&self) -> (u64, u64) {
+        let st = self.inner.lock().expect("expert bank lock poisoned");
+        (st.adaptive_resizes, st.adaptive_evictions)
     }
 
     /// `(pinned, cached, cap, hits, misses)`.
@@ -853,6 +1121,14 @@ pub fn finalize() {
     };
     for b in &banks {
         b.set_cap(cap);
+    }
+    let initial_cache_bytes = explicit_budget.unwrap_or_else(|| {
+        (cap as u64)
+            .saturating_mul(n_banks)
+            .saturating_mul(expert_bytes as u64)
+    });
+    if initial_cache_bytes > 0 {
+        ADAPTIVE_CURRENT_BUDGET.store(initial_cache_bytes, Ordering::Relaxed);
     }
 
     // Under tight explicit budgets (< 4 GiB) or `--no-page-cache`, pure LRU outperforms static
@@ -1130,6 +1406,28 @@ fn mem_available_bytes() -> u64 {
     }
     #[cfg(target_os = "macos")]
     {
+        unsafe {
+            let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+            let mut count = libc::HOST_VM_INFO64_COUNT;
+            let rc = libc::host_statistics64(
+                libc::mach_host_self(),
+                libc::HOST_VM_INFO64,
+                &mut stats as *mut libc::vm_statistics64 as libc::host_info64_t,
+                &mut count,
+            );
+            let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+            if rc == libc::KERN_SUCCESS && page_size > 0 {
+                // Available = free + inactive + purgeable pages (reclaimable without swap).
+                let avail_pages = (stats.free_count as u64)
+                    .saturating_add(stats.inactive_count as u64)
+                    .saturating_add(stats.purgeable_count as u64);
+                let avail = avail_pages.saturating_mul(page_size as u64);
+                if avail > 0 {
+                    return avail;
+                }
+            }
+        }
+        // Fallback to sysctl HW_MEMSIZE * 0.60 if Mach host_statistics64 fails.
         let mut mem: u64 = 0;
         let mut len = std::mem::size_of::<u64>();
         let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
@@ -1145,6 +1443,38 @@ fn mem_available_bytes() -> u64 {
         };
         if rc == 0 && mem > 0 {
             return (mem as f64 * 0.60) as u64;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ull_avail_phys > 0 {
+            return status.ull_avail_phys;
         }
     }
     static WARNED: AtomicU64 = AtomicU64::new(0);
@@ -1405,8 +1735,14 @@ mod low_mem_tests {
         assert!(!LowMemoryProfile::Handheld.streams_experts());
         assert_eq!(LowMemoryProfile::Handheld.recommended_prefill_chunk(), Some(2048));
         assert_eq!(LowMemoryProfile::parse("ultra").unwrap(), LowMemoryProfile::Ultra);
+        assert_eq!(LowMemoryProfile::parse("nano").unwrap(), LowMemoryProfile::Ultra);
+        assert_eq!(LowMemoryProfile::parse("NANO").unwrap(), LowMemoryProfile::Ultra);
         assert_eq!(LowMemoryProfile::parse("2g").unwrap(), LowMemoryProfile::Laptop);
+        assert_eq!(LowMemoryProfile::parse("mini").unwrap(), LowMemoryProfile::Laptop);
+        assert_eq!(LowMemoryProfile::parse("MINI").unwrap(), LowMemoryProfile::Laptop);
         assert_eq!(LowMemoryProfile::parse("8g").unwrap(), LowMemoryProfile::Workstation);
+        assert_eq!(LowMemoryProfile::parse("pro").unwrap(), LowMemoryProfile::Workstation);
+        assert_eq!(LowMemoryProfile::parse("PRO").unwrap(), LowMemoryProfile::Workstation);
         assert_eq!(LowMemoryProfile::parse("workstation").unwrap(), LowMemoryProfile::Workstation);
         assert_eq!(LowMemoryProfile::Laptop.default_budget_bytes(), Some(2 * 1024 * 1024 * 1024));
         assert_eq!(LowMemoryProfile::Workstation.default_budget_bytes(), Some(8 * 1024 * 1024 * 1024));
@@ -1462,5 +1798,285 @@ mod low_mem_tests {
         drop(st);
         let _ = std::fs::remove_file(&path);
         Ok(())
+    }
+
+    #[test]
+    fn adaptive_memory_governor_pressure_shrink_progression() {
+        use super::{AdaptiveMemoryGovernor, AdaptiveMemoryPolicy};
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let policy = AdaptiveMemoryPolicy {
+            low_avail_bytes: 2 * GIB,
+            high_avail_bytes: 6 * GIB,
+            min_budget_bytes: 256 * MIB,
+            max_budget_bytes: 8 * GIB,
+            check_interval_ms: 1_000,
+        };
+        let gov = AdaptiveMemoryGovernor::new(policy);
+
+        // Moderate pressure halves 8G -> 4G -> 2G; severe pressure drops directly to 256M floor.
+        let b1 = gov.evaluate(1536 * MIB, 8 * GIB).expect("8G -> 4G under pressure");
+        assert_eq!(b1, 4 * GIB);
+        let b2 = gov.evaluate(1024 * MIB, b1).expect("4G -> 2G under pressure");
+        assert_eq!(b2, 2 * GIB);
+        let b3 = gov.evaluate(256 * MIB, b2).expect("2G -> 256M under severe pressure");
+        assert_eq!(b3, 256 * MIB);
+        // Already at floor: further pressure returns None (no redundant resize).
+        assert_eq!(gov.evaluate(128 * MIB, b3), None);
+        assert_eq!(gov.evaluate(0, b3), None);
+
+        // Pure moderate pressure also converges monotonically down to the exact floor.
+        let mut cur = 8 * GIB;
+        let mut steps = Vec::new();
+        while let Some(next) = gov.evaluate(GIB, cur) {
+            assert!(next < cur, "pressure step must strictly decrease: {next} < {cur}");
+            assert!(next >= policy.min_budget_bytes);
+            steps.push(next);
+            cur = next;
+        }
+        assert_eq!(steps, vec![4 * GIB, 2 * GIB, GIB, 512 * MIB, 256 * MIB]);
+        assert_eq!(cur, 256 * MIB);
+    }
+
+    #[test]
+    fn adaptive_memory_governor_hysteresis_deadband_prevents_oscillation() {
+        use super::{AdaptiveMemoryGovernor, AdaptiveMemoryPolicy};
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let policy = AdaptiveMemoryPolicy {
+            low_avail_bytes: 2 * GIB,
+            high_avail_bytes: 6 * GIB,
+            min_budget_bytes: 256 * MIB,
+            max_budget_bytes: 8 * GIB,
+            check_interval_ms: 1_000,
+        };
+        let gov = AdaptiveMemoryGovernor::new(policy);
+
+        // Oscillate available memory across the entire inclusive deadband [low, high]:
+        // no budget resize may occur at any legal current budget.
+        for cur in [256 * MIB, GIB, 2 * GIB, 4 * GIB, 8 * GIB] {
+            for avail in [
+                2 * GIB,
+                2 * GIB + 1,
+                3 * GIB,
+                4 * GIB,
+                5 * GIB,
+                6 * GIB - 1,
+                6 * GIB,
+            ] {
+                assert_eq!(
+                    gov.evaluate(avail, cur),
+                    None,
+                    "deadband violated for avail={avail}, cur={cur}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_memory_governor_recovery_growth_back_to_max() {
+        use super::{AdaptiveMemoryGovernor, AdaptiveMemoryPolicy};
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let policy = AdaptiveMemoryPolicy {
+            low_avail_bytes: 2 * GIB,
+            high_avail_bytes: 6 * GIB,
+            min_budget_bytes: 256 * MIB,
+            max_budget_bytes: 8 * GIB,
+            check_interval_ms: 1_000,
+        };
+        let gov = AdaptiveMemoryGovernor::new(policy);
+
+        let mut cur = 256 * MIB;
+        let mut iters = 0usize;
+        while let Some(next) = gov.evaluate(10 * GIB, cur) {
+            assert!(next > cur, "recovery must strictly increase: {next} > {cur}");
+            assert!(next <= policy.max_budget_bytes, "must never exceed max_budget");
+            cur = next;
+            iters += 1;
+            assert!(iters < 64, "recovery must converge in bounded steps");
+        }
+        assert_eq!(cur, 8 * GIB, "recovery must reach exact max_budget_bytes");
+        // At ceiling, further high-avail probes return None.
+        assert_eq!(gov.evaluate(16 * GIB, cur), None);
+    }
+
+    #[test]
+    fn adaptive_memory_governor_monotonic_clamping_and_edge_cases() {
+        use super::{AdaptiveMemoryGovernor, AdaptiveMemoryPolicy};
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let policy = AdaptiveMemoryPolicy {
+            low_avail_bytes: 2 * GIB,
+            high_avail_bytes: 6 * GIB,
+            min_budget_bytes: 256 * MIB,
+            max_budget_bytes: 8 * GIB,
+            check_interval_ms: 500,
+        };
+        let gov = AdaptiveMemoryGovernor::new(policy);
+
+        // Out-of-bounds budgets are clamped immediately regardless of avail_bytes.
+        for avail in [0, GIB, 4 * GIB, 12 * GIB, u64::MAX] {
+            assert_eq!(gov.evaluate(avail, 0), Some(256 * MIB));
+            assert_eq!(gov.evaluate(avail, 64 * MIB), Some(256 * MIB));
+            assert_eq!(gov.evaluate(avail, 16 * GIB), Some(8 * GIB));
+            assert_eq!(gov.evaluate(avail, u64::MAX), Some(8 * GIB));
+        }
+
+        // Degenerate fixed-budget policy (min == max) stays pinned and never panics.
+        let fixed = AdaptiveMemoryGovernor::new(AdaptiveMemoryPolicy {
+            low_avail_bytes: 2 * GIB,
+            high_avail_bytes: 2 * GIB,
+            min_budget_bytes: GIB,
+            max_budget_bytes: GIB,
+            check_interval_ms: 0,
+        });
+        assert_eq!(fixed.evaluate(0, GIB), None);
+        assert_eq!(fixed.evaluate(16 * GIB, GIB), None);
+        assert_eq!(fixed.evaluate(0, 512 * MIB), Some(GIB));
+        assert_eq!(fixed.evaluate(16 * GIB, 4 * GIB), Some(GIB));
+    }
+
+    #[test]
+    fn expert_bank_shrink_to_cap_evicts_coldest_and_preserves_exact_invariance() -> crate::Result<()> {
+        use super::super::{QStorage, QTensor};
+        use crate::{Device, Tensor};
+
+        let (n_experts, n_out, k_in) = (8usize, 16usize, 256usize);
+        let dtype = GgmlDType::PQ2_0;
+        let mut all_bytes = Vec::new();
+        let mut per_expert_bytes: Vec<Vec<u8>> = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            let vals: Vec<f32> = (0..n_out * k_in)
+                .map(|i| (((i * 31 + e * 47 + 11) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let t = Tensor::from_vec(vals, (n_out, k_in), &Device::Cpu)?;
+            let qt = QTensor::quantize(&t, dtype)?;
+            let raw = qt.data()?;
+            per_expert_bytes.push(raw.to_vec());
+            all_bytes.extend_from_slice(&raw);
+        }
+        let expert_bytes = per_expert_bytes[0].len();
+        let path = std::env::temp_dir().join(format!(
+            "hanzo_adaptive_shrink_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &all_bytes)?;
+
+        let bank = ExpertStreamBank::open(
+            "blk.0.ffn_up_exps.weight".into(),
+            &path,
+            0,
+            expert_bytes,
+            n_experts,
+            dtype,
+            n_out,
+            k_in,
+        )?;
+        bank.set_cap(8);
+
+        // Warm all 8 experts and verify byte-exact initial load.
+        let batch_before = bank.fetch_batch(&[0, 1, 2, 3, 4, 5, 6, 7])?;
+        for eid in 0..n_experts {
+            assert_eq!(batch_before[&(eid as u32)].as_ref(), per_expert_bytes[eid].as_slice());
+        }
+        assert_eq!(bank.stats().1, 8, "all 8 experts must be resident before shrink");
+
+        // Build QTensor over the streaming bank and compute baseline MoE output before shrinking.
+        let stream_qt = QTensor::new(QStorage::Stream(bank.clone()), vec![n_experts, n_out, k_in])?;
+        let x_vals: Vec<f32> = (0..3 * k_in)
+            .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.0625)
+            .collect();
+        let x = Tensor::from_vec(x_vals, (3, 1, k_in), &Device::Cpu)?;
+        let ids = Tensor::from_vec(vec![0u32, 3, 7, 1, 5, 6], (3, 2), &Device::Cpu)?;
+        let y_before = stream_qt.indexed_moe_forward(&x, &ids)?.flatten_all()?.to_vec1::<f32>()?;
+
+        // Re-touch experts 6 and 7 right before shrinking so 0..6 are strictly colder.
+        let _ = bank.get(6)?;
+        let _ = bank.get(7)?;
+
+        // Shrink cap 8 -> 2 under memory pressure: exactly 6 coldest experts evicted.
+        let evicted = bank.shrink_to_cap(2);
+        assert_eq!(evicted, 6);
+        let (_, cached, cap, _, _) = bank.stats();
+        assert_eq!(cap, 2);
+        assert_eq!(cached, 2);
+        let (resizes, evictions) = bank.adaptive_stats();
+        assert_eq!(resizes, 1);
+        assert_eq!(evictions, 6);
+        {
+            let st = bank.inner.lock().unwrap();
+            assert!(st.lru.contains_key(&6), "hot expert 6 must remain resident");
+            assert!(st.lru.contains_key(&7), "hot expert 7 must remain resident");
+            for cold in 0u32..6 {
+                assert!(!st.lru.contains_key(&cold), "cold expert {cold} must be evicted");
+            }
+        }
+
+        // StreamStats reflects the bank's adaptive counters.
+        let snap = super::stats();
+        assert!(snap.adaptive_resizes >= 1);
+        assert!(snap.adaptive_evictions >= 6);
+
+        // Compute MoE forward while tightly shrunk (cap=2 -> forces SSD re-fetches of evicted experts).
+        let y_shrunk = stream_qt.indexed_moe_forward(&x, &ids)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(
+            y_before, y_shrunk,
+            "indexed_moe_forward must be bit-identical during dynamic LRU shrink & SSD re-fetch"
+        );
+
+        // Verify byte-exact re-fetch of every evicted expert via `get`.
+        for eid in 0..n_experts {
+            let fetched = bank.get(eid as u32)?;
+            assert_eq!(
+                fetched.as_ref(),
+                per_expert_bytes[eid].as_slice(),
+                "re-fetched expert {eid} diverged from original SSD bytes"
+            );
+        }
+
+        // Regrow cap 2 -> 6 during recovery: zero evictions, cap updates, output stays bit-identical.
+        let evicted_on_grow = bank.shrink_to_cap(6);
+        assert_eq!(evicted_on_grow, 0);
+        assert_eq!(bank.stats().2, 6);
+        assert_eq!(bank.adaptive_stats(), (2, 6));
+        let y_regrown = stream_qt.indexed_moe_forward(&x, &ids)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(
+            y_before, y_regrown,
+            "indexed_moe_forward must remain bit-identical after cap recovery growth"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_memory_toggle_and_live_system_probe_sanity() {
+        use super::{
+            adaptive_memory_enabled, adaptive_memory_policy, available_system_memory_bytes,
+            set_adaptive_memory, set_adaptive_memory_policy, AdaptiveMemoryPolicy,
+        };
+        let avail = available_system_memory_bytes();
+        assert!(avail > 0, "live available system RAM probe must be positive");
+
+        let orig_enabled = adaptive_memory_enabled();
+        let orig_policy = adaptive_memory_policy();
+        let custom = AdaptiveMemoryPolicy {
+            low_avail_bytes: 1024 * 1024 * 1024,
+            high_avail_bytes: 4 * 1024 * 1024 * 1024,
+            min_budget_bytes: 256 * 1024 * 1024,
+            max_budget_bytes: 4 * 1024 * 1024 * 1024,
+            check_interval_ms: 5_000,
+        };
+        set_adaptive_memory_policy(custom);
+        assert_eq!(adaptive_memory_policy(), custom);
+        set_adaptive_memory(true);
+        assert!(adaptive_memory_enabled());
+        set_adaptive_memory(false);
+        assert!(!adaptive_memory_enabled());
+
+        // Restore defaults cleanly so sibling tests see clean global state.
+        set_adaptive_memory_policy(orig_policy);
+        set_adaptive_memory(orig_enabled);
     }
 }

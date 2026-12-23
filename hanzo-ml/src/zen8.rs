@@ -47,4 +47,25 @@ mod tests {
         assert!(ZEN8_CAPABILITIES.mode_programmable_memory);
         assert!(ZEN8_CAPABILITIES.hyper_connections);
     }
+
+    #[test]
+    fn zen8_monotonic_superset_of_zen7_and_orthogonal_axes() {
+        use crate::zen7::ZEN7_CAPABILITIES;
+        use generation::{ZenExecutionFormat, ZenGeneration, ZenProfile};
+
+        assert_eq!(ZEN8_CAPABILITIES, ZenGeneration::Zen8.capabilities());
+        assert_eq!(ZEN8_CAPABILITIES, ZEN7_CAPABILITIES);
+        assert!(ZenGeneration::Zen8 > ZenGeneration::Zen7);
+
+        // Changing Zen8-specific continual-adaptation axes preserves the Zen7 foundation orthogonally.
+        let mut comp = Zen8Composition::default();
+        comp.base.profile = ZenProfile::Coder;
+        comp.base.format = ZenExecutionFormat::Pq2;
+        comp.ttt_e2e_enabled = false;
+        assert_eq!(comp.base.profile, ZenProfile::Coder);
+        assert_eq!(comp.base.format, ZenExecutionFormat::Pq2);
+        assert!(!comp.ttt_e2e_enabled);
+        assert!(comp.nullspace_edit_enabled);
+        assert!(comp.base.has_ple_memory && comp.base.has_qsa_indexer);
+    }
 }
