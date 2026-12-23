@@ -164,6 +164,7 @@ macro_rules! kernels {
 
 #[target_feature(enable = "avx512f")]
 unsafe fn tail512(p: *const f32, len: usize) -> __m512 {
+    debug_assert!(len < 16);
     _mm512_maskz_loadu_ps((1u16 << len) - 1, p)
 }
 
@@ -175,6 +176,7 @@ unsafe fn sum512(v: __m512) -> f32 {
 #[target_feature(enable = "avx2")]
 unsafe fn tail256(p: *const f32, len: usize) -> __m256 {
     const MASK: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
+    debug_assert!(len < 8);
     let mask = _mm256_loadu_si256(MASK.as_ptr().add(8 - len).cast());
     _mm256_maskload_ps(p, mask)
 }
