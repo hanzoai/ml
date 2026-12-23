@@ -1060,7 +1060,11 @@ impl UnaryOpT for GeluErf {
     }
     #[inline(always)]
     fn f32(v: f32) -> f32 {
-        (crate::cpu::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+        crate::cpu::vmath::gelu_erf_scalar(v)
+    }
+    #[inline(always)]
+    fn f32_vec(xs: &[f32], ys: &mut [f32]) {
+        crate::cpu::vmath::gelu_erf(xs, ys)
     }
     #[inline(always)]
     fn f64(v: f64) -> f64 {

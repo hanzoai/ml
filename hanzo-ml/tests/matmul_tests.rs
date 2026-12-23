@@ -327,3 +327,32 @@ fn short_projection_with_offset_broadcast_and_column_tail() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn row_major_projection_matches_reference() -> Result<()> {
+    // Linear-layer shaped products: single rows, vector tails in the reduction axis, tile
+    // remainders in both directions, and an input taller than one cache block.
+    for (m, n, k) in [(1, 9, 128), (5, 7, 131), (70, 33, 1000), (300, 6, 1024)] {
+        let x = (0..m * k)
+            .map(|i| ((i * 7 + 3) % 29) as f32 / 17. - 0.8)
+            .collect::<Vec<_>>();
+        let w = (0..n * k)
+            .map(|i| ((i * 5 + 11) % 31) as f32 / 19. - 0.7)
+            .collect::<Vec<_>>();
+        let y = Tensor::from_vec(x.clone(), (m, k), &Device::Cpu)?
+            .matmul(&Tensor::from_vec(w.clone(), (n, k), &Device::Cpu)?.t()?)?
+            .to_vec2::<f32>()?;
+        for (i, row) in y.iter().enumerate() {
+            for (j, &got) in row.iter().enumerate() {
+                let want = (0..k)
+                    .map(|l| f64::from(x[i * k + l]) * f64::from(w[j * k + l]))
+                    .sum::<f64>() as f32;
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.),
+                    "m={m} n={n} k={k} [{i}][{j}] got {got} want {want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
