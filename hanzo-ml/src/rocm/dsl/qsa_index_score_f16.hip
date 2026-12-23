@@ -29,7 +29,7 @@ const uint32* dynamic_meta = reinterpret_cast<const uint32*>(
 
 // Shared array size: 256, 1024 bytes
 float *shared_memory_8 = reinterpret_cast<float*>(&dynamic_shared_mem[0]);
-// Shared array size: 4, 16 bytes
+// Shared array size: 32, 128 bytes
 float *shared_memory_9 = reinterpret_cast<float*>(&dynamic_shared_mem[1024]);
 uint32 l_mut_11;
 float l_mut_18;
@@ -45,7 +45,7 @@ const bool l_6 = l_4 || l_5;
 if (l_6) {
 return;}
 const uint32 l_7 = blockDimGlobal / warpSize;
-const bool l_10 = threadIdxGlobal < uint32(4);
+const bool l_10 = threadIdxGlobal < uint32(32);
 if (l_10) {
 shared_memory_9[threadIdxGlobal] = float(0.0);
 }
