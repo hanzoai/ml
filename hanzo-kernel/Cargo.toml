@@ -6,12 +6,12 @@
 name = "hanzo-kernel"
 version = "0.2.49"
 edition = "2021"
-description = "Hanzo's first-party GPU kernel DSL: one Rust source, lowered to CUDA/ROCm/Vulkan/Metal."
+description = "Hanzo's first-party GPU kernel DSL: one Rust source, lowered to CUDA/ROCm/Vulkan/Metal/WGPU(DX12)."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hanzoai/ml"
 documentation = "https://docs.rs/hanzo-kernel"
 readme = "README.md"
-keywords = ["gpu", "kernel", "cuda", "vulkan", "metal"]
+keywords = ["gpu", "kernel", "cuda", "vulkan", "metal", "wgpu", "dx12"]
 categories = ["hardware-support", "science"]
 
 [dependencies]
@@ -31,6 +31,11 @@ hanzo-cubecl-hip = { version = "0.10", optional = true }
 [features]
 default = ["cpu"]
 cpu = ["cubecl/cpu"]
+# Portable WGSL lowering via cubecl-wgpu (`wgpu<wgsl>` -> DirectX 12 HLSL/DXIL on Xbox Series X|S & Windows, plus WebGPU/Vulkan/Metal).
+wgpu = ["cubecl/wgpu"]
+wgsl = ["wgpu"]
+dx12 = ["wgpu"]
+webgpu = ["wgpu"]
 vulkan = ["cubecl/wgpu", "cubecl/vulkan"]
 spirv-dump = ["cubecl/spirv-dump"]
 metal = ["cubecl/wgpu", "cubecl/metal"]
