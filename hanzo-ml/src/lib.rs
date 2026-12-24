@@ -105,6 +105,7 @@ pub(crate) use utils::{ml_env_os, ml_env_var};
 pub mod act;
 pub mod autograd_live;
 pub mod dflash2_qsa;
+mod dflash2_qsa_dispatch;
 pub mod moe;
 pub mod moe_grouped;
 pub mod nullspace;
@@ -114,6 +115,8 @@ pub mod ttt;
 mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
+#[cfg(feature = "vulkan")]
+mod vulkan_dsl_qsa;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 pub mod zen;

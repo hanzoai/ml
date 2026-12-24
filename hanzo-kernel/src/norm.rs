@@ -197,7 +197,7 @@ pub fn add_rmsnorm_blk<F: Float>(
 }
 
 /// LayerNorm over the last dim: `out[i] = (x[i] - mean) / sqrt(var + eps) * w[i] + b[i]`, per row of `n`.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn layer_norm<F: Float>(
     x: &Array<F>,
     w: &Array<F>,
@@ -480,7 +480,7 @@ pub fn layer_norm_ref(
 /// dim) is the other knob, set by the host. Every `(rpt, block)` is a distinct compiled kernel yet
 /// bit-IDENTICAL to `rms_norm_ref`: the per-row sum-of-squares is the same left fold in the same order,
 /// so only the thread->row mapping and occupancy differ. This is the object the autotuner schedules.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn rms_norm_tuned<F: Float>(
     x: &Array<F>,
     w: &Array<F>,

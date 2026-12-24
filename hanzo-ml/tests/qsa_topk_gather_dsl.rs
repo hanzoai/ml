@@ -230,6 +230,54 @@ fn run_qsa_gather_parity(dev: &Device) -> Result<()> {
                 }
             }
         }
+    } else {
+        // Vulkan packed-u32 FP8 E4M3 (4 bytes per u32 word) fused dequant + scale test.
+        let fp8_src: Vec<float8::F8E4M3> = (0..total)
+            .map(|i| float8::F8E4M3::from_f32(((i % 61) as f32 - 30.0) * 0.25))
+            .collect();
+        let packed_u32: Vec<u32> = fp8_src
+            .chunks_exact(4)
+            .map(|c| {
+                u32::from_le_bytes([
+                    c[0].to_bits(),
+                    c[1].to_bits(),
+                    c[2].to_bits(),
+                    c[3].to_bits(),
+                ])
+            })
+            .collect();
+        let cache_u32 = Tensor::from_vec(packed_u32, (total / 4,), dev)?;
+        let scale = Tensor::from_vec(vec![0.375f32], (1,), dev)?;
+        let got = try_qsa_gather_paged_kv(
+            &cache_u32,
+            &bt_t,
+            &tk_t,
+            1,
+            heads,
+            dim,
+            block_size,
+            1,
+            Some(&scale),
+            Some(DType::F32),
+        )?
+        .expect("try_qsa_gather_paged_kv packed-u32 FP8 must dispatch on Vulkan")
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        for h in 0..heads {
+            for (ti, &tok) in tokens.iter().enumerate() {
+                let blk = table[(tok as usize) / block_size] as usize;
+                let off = (tok as usize) % block_size;
+                for d in 0..dim {
+                    let src = ((blk * heads + h) * dim + d) * block_size + off;
+                    let want = fp8_src[src].to_f32() * 0.375f32;
+                    let g = got[(h * n_tokens + ti) * dim + d];
+                    assert!(
+                        (g - want).abs() <= 1e-6,
+                        "vulkan fp8 gather mismatch h={h} t={ti} d={d}: got={g} want={want}"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -465,6 +513,7 @@ fn qsa_topk_and_gather_rocm_parity() -> Result<()> {
     let dev = Device::new_rocm(0)?;
     run_qsa_topk_parity(&dev)?;
     run_qsa_gather_parity(&dev)?;
+    run_qsa_sparse_prefill_parity(&dev)?;
     Ok(())
 }
 

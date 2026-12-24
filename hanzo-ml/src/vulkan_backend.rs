@@ -792,7 +792,7 @@ impl std::fmt::Debug for VulkanDevice {
 }
 
 pub struct VulkanStorage {
-    buffer: vk::Buffer,
+    pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     count: usize,
     dtype: DType,
@@ -4668,7 +4668,7 @@ impl VulkanDevice {
         Ok(Some(out))
     }
 
-    fn dispatch_dsl_tracked(
+    pub(crate) fn dispatch_dsl_tracked(
         &self,
         artifact: &'static str,
         bufs: &[vk::Buffer],
@@ -5098,7 +5098,7 @@ impl VulkanDevice {
         Ok(Some(out))
     }
 
-    fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> Result<&'static str> {
+    pub(crate) fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> Result<&'static str> {
         match self.inner.subgroup_size {
             64 => Ok(w64),
             32 => Ok(w32),
@@ -7725,7 +7725,7 @@ impl VulkanDevice {
     }
 
     // Allocate an f32 storage holding `count` elements (uninitialized device memory).
-    fn alloc_f32(&self, count: usize) -> Result<VulkanStorage> {
+    pub(crate) fn alloc_f32(&self, count: usize) -> Result<VulkanStorage> {
         let (buffer, memory, host_visible) = unsafe { self.raw_buffer((count * 4) as u64)? };
         Ok(VulkanStorage {
             buffer,

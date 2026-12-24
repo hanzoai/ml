@@ -54,6 +54,7 @@ pub mod prelude {
 pub use cubecl;
 
 pub mod gen;
+pub mod offline_hip;
 pub mod ternary;
 pub mod tune;
 

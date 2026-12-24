@@ -10,7 +10,7 @@
 use crate::prelude::*;
 
 /// Half-split rotation (GPT-NeoX): rotate `(x[j], x[j+d/2])` by `(cos[j], sin[j])`.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn rope_half<F: Float>(
     x: &Array<F>,
     cos: &Array<F>,
@@ -35,7 +35,7 @@ pub fn rope_half<F: Float>(
 }
 
 /// Interleaved rotation (GPT-J): rotate adjacent pairs `(x[2j], x[2j+1])` by `(cos[j], sin[j])`.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn rope_interleaved<F: Float>(
     x: &Array<F>,
     cos: &Array<F>,

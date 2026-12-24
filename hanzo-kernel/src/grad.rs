@@ -23,7 +23,7 @@ fn total(v: f32, smem: &mut SharedMemory<f32>) -> f32 {
 }
 
 /// `dx = y (dy − ⟨dy, y⟩)` per row; `meta = [d]`.
-#[kernel(targets(cuda, rocm, metal), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu), unchecked)]
 pub fn softmax_back<F: Float>(
     y: &Array<F>,
     dy: &Array<F>,
@@ -52,7 +52,7 @@ pub fn softmax_back<F: Float>(
 
 /// LayerNorm per row, `x̂ = (x − μ) r`, `r = (var + eps)^-½`, `u = dy α`:
 /// `dx = r (u − mean(u) − x̂ mean(u x̂))`; each row's `(μ, r)` into `stats`. `meta = [d]`.
-#[kernel(targets(cuda, rocm, metal), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu), unchecked)]
 pub fn layer_norm_back<F: Float>(
     x: &Array<F>,
     dy: &Array<F>,
@@ -112,7 +112,7 @@ pub fn layer_norm_back<F: Float>(
 /// LayerNorm's parameter gradients as per-chunk partials: unit `(j, c)` sums column `j` over rows
 /// `c·per .. (c + 1)·per`, `dα` into `partial[c][0][j]`, `dβ` into `partial[c][1][j]`;
 /// `meta = [rows, d, per]`.
-#[kernel(targets(cuda, rocm, metal, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn layer_norm_params<F: Float>(
     x: &Array<F>,
     dy: &Array<F>,

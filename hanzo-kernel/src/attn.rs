@@ -10,7 +10,7 @@
 use crate::prelude::*;
 
 /// GQA SDPA. Layouts are `[head, seq, d]` row-major. `causal=1` masks keys `kk > qpos` (aligned q/k).
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn sdpa<F: Float>(
     q: &Array<F>,
     k: &Array<F>,
@@ -115,7 +115,7 @@ pub fn sdpa_run<R: Runtime>(
 /// occupancy cure for `sdpa` (which is one thread per (head,query) -> one thread streams the entire
 /// head serially). GQA-native (reads the shared KV head, no repeat_kv), single-pass, numerically the
 /// same online softmax as `sdpa`. `nt` = threads/workgroup (a power of two, 32 or more). GPU-only (cooperative block).
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn sdpa_blk<F: Float>(
     q: &Array<F>,
     k: &Array<F>,
@@ -335,7 +335,7 @@ pub fn sdpa_ref(
 /// Same online-softmax math as `sdpa` -- the same structural cure -- but usable in production decode.
 /// Decode: `seq_q=1`, `causal=0`, the query sees the whole `seq_k`-long cache. Prefill: `seq_q=seq_k`,
 /// `causal=1`, aligned triangular mask.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn sdpa_runtime<F: Float>(
     q: &Array<F>,
     k: &Array<F>,
