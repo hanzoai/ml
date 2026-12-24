@@ -467,8 +467,9 @@ pub fn qsa_index_score<F: Float>(
     let nwarps = step / plane_dim;
 
     let mut s_kc = SharedMemory::<f32>::new(256usize);
-    let mut s_warp = SharedMemory::<f32>::new(4usize);
-    if tid < 4usize {
+    // One slot per plane: up to 256 threads over planes as narrow as 8 lanes.
+    let mut s_warp = SharedMemory::<f32>::new(32usize);
+    if tid < 32usize {
         s_warp[tid] = 0.0f32;
     }
     let mut d = tid;
@@ -1413,7 +1414,8 @@ pub fn qsa_sparse_prefill<F: Float>(
 
     let mut s_toks = SharedMemory::<u32>::new(8usize);
     let mut s_count = SharedMemory::<u32>::new(1usize);
-    let mut s_warp = SharedMemory::<f32>::new(16usize);
+    // 8 token slots per plane, up to 8 planes (64 threads over 8-lane planes).
+    let mut s_warp = SharedMemory::<f32>::new(64usize);
 
     let g_base = q_idx * blocks;
     let pos = pos_start + q_idx;
@@ -1502,9 +1504,9 @@ pub fn qsa_sparse_prefill<F: Float>(
 
             let mut m_tile = neg_inf;
             for t in 0..count {
-                let mut sc = s_warp[t];
-                if nwarps > 1usize {
-                    sc += s_warp[8usize + t];
+                let mut sc = 0.0f32;
+                for w in 0..nwarps {
+                    sc += s_warp[w * 8usize + t];
                 }
                 if sc > m_tile {
                     m_tile = sc;
@@ -1526,9 +1528,9 @@ pub fn qsa_sparse_prefill<F: Float>(
             o3 *= alpha;
 
             for t in 0..count {
-                let mut sc = s_warp[t];
-                if nwarps > 1usize {
-                    sc += s_warp[8usize + t];
+                let mut sc = 0.0f32;
+                for w in 0..nwarps {
+                    sc += s_warp[w * 8usize + t];
                 }
                 let prob = (sc - m_new).exp();
                 l_i += prob;

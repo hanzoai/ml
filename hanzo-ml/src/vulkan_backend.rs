@@ -6,6 +6,7 @@
 //! covered op set bails with `Error::Msg`.
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
+use crate::vulkan_subgroup;
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 use ash::vk;
 use rand::Rng;
@@ -4574,7 +4575,10 @@ impl VulkanDevice {
             return Ok(None);
         }
         let is_wave64 = self.inner.subgroup_size == 64;
-        if self.inner.subgroup_size != 32 && !is_wave64 {
+        // PQ2_0/PTQ1_0 decode (`matvec_pq2_0_gguf_*`) maps 8 lanes per 128-weight block over a
+        // 32-lane plane and reduces with a plane-wide `plane_sum`; on an 8- or 16-lane plane the
+        // block decomposition and the sum are both wrong. Decline and let the caller fall back.
+        if !matches!(self.inner.subgroup_size, 32 | 64) {
             warn_unsupported_subgroup_once(
                 "try_pq2_matvec",
                 self.inner.subgroup_size,
@@ -4894,7 +4898,11 @@ impl VulkanDevice {
         q_offset_override: usize,
     ) -> Result<Option<VulkanStorage>> {
         let is_wave64 = self.inner.subgroup_size == 64;
-        if self.inner.subgroup_size != 32 && !is_wave64 {
+        // The FlashAttention kernels tile with a 16x16x16 cooperative-matrix fragment spread over a
+        // whole 32- or 64-lane plane (`plane = subgroup_size`): on an 8- or 16-lane plane the
+        // fragment and the `plane_shuffle_xor` score reduction are mispartitioned. Decline and let
+        // the caller fall back, exactly as before narrow planes were accepted.
+        if !matches!(self.inner.subgroup_size, 32 | 64) {
             warn_unsupported_subgroup_once(
                 "try_flash_attn_paged",
                 self.inner.subgroup_size,
@@ -5098,12 +5106,21 @@ impl VulkanDevice {
         Ok(Some(out))
     }
 
+    /// Canonical plane-32 plane-sum allowlist: kernels whose scratch holds one slot per plane and
+    /// sums over `CUBE_DIM / PLANE_DIM` planes, so the committed plane-32 SPIR-V is numerically
+    /// identical on 8-, 16-, 32- and 64-lane planes. Anything else (fixed 32-lane scratch arrays,
+    /// fixed plane strides, or `plane_sum` reductions written for a 32-lane plane) declines.
+    fn vk_dsl_narrow_ok(&self, artifact: &str) -> bool {
+        vulkan_subgroup::vk_dsl_narrow_ok(artifact)
+    }
+
     fn vk_dsl_name(&self, w32: &'static str, w64: &'static str) -> Result<&'static str> {
         match self.inner.subgroup_size {
             64 => Ok(w64),
             32 => Ok(w32),
+            8 | 16 if self.vk_dsl_narrow_ok(w32) => Ok(w32),
             other => crate::bail!(
-                "vulkan: canonical DSL kernel `{w32}`/`{w64}` requires subgroup_size 32 or 64,                  got {other} (native={}, required_subgroup_size={:?}; driver did not advertise                  VK_EXT_subgroup_size_control COMPUTE support for width 32 or 64)",
+                "vulkan: canonical DSL kernel `{w32}`/`{w64}` requires subgroup_size 32 or 64 (or an 8/16-lane plane-32 allowlisted kernel),                  got {other} (native={}, required_subgroup_size={:?}; driver did not advertise                  VK_EXT_subgroup_size_control COMPUTE support for width 32 or 64)",
                 self.inner.native_subgroup_size,
                 self.inner.required_subgroup_size,
             ),
@@ -8111,7 +8128,10 @@ impl BackendDevice for VulkanDevice {
                     .into_owned();
                 let is_cpu = p.device_type == vk::PhysicalDeviceType::CPU
                     || name.to_lowercase().contains("llvmpipe");
-                if !is_cpu {
+                // Narrow-subgroup tests run on Mesa lavapipe (8 lanes); never set in production.
+                let allow_cpu = crate::ml_env_var("ML_VK_ALLOW_CPU", "HANZO_VK_ALLOW_CPU")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                if !is_cpu || allow_cpu {
                     gpus.push(pd);
                 }
             }
@@ -8232,7 +8252,7 @@ impl BackendDevice for VulkanDevice {
             let subgroup_size = sg_neg.effective_subgroup_size;
             let required_subgroup_size = sg_neg.required_subgroup_size;
             let require_full_subgroups = sg_neg.require_full_subgroups;
-            if subgroup_size != 32 && subgroup_size != 64 {
+            if !matches!(subgroup_size, 8 | 16 | 32 | 64) {
                 warn_unsupported_subgroup_once(
                     "device_init",
                     subgroup_size,
@@ -14100,7 +14120,7 @@ fn warn_unsupported_subgroup_once(
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         eprintln!(
-            "[vulkan] warning: {op}: subgroup_size={effective} (native={native},              required_subgroup_size={required:?}) is neither 32 nor 64; 32/64-lane SPIR-V              kernels require Vulkan 1.3 / VK_EXT_subgroup_size_control COMPUTE support for 32 or 64"
+            "[vulkan] warning: {op}: subgroup_size={effective} (native={native},              required_subgroup_size={required:?}) is outside the 32/64-lane kernel range; 32/64-lane SPIR-V              kernels require Vulkan 1.3 / VK_EXT_subgroup_size_control COMPUTE support for 32 or 64              (8- and 16-lane planes run only the plane-32 allowlist, see hanzo_ml::vulkan_subgroup)"
         );
     });
 }
@@ -14108,6 +14128,27 @@ fn warn_unsupported_subgroup_once(
 #[cfg(test)]
 mod subgroup_size_control_tests {
     use super::*;
+
+    #[test]
+    fn narrow_planes_run_only_the_allowlisted_plane32_kernels() {
+        for art in crate::vulkan_subgroup::NARROW_PLANE_ALLOWLIST {
+            assert!(
+                vulkan_subgroup::vk_dsl_narrow_ok(art),
+                "{art} is on the narrow-plane allowlist"
+            );
+        }
+        for art in [
+            "mul_sigmoid_f32",
+            "moe_route_f32",
+            "matvec_pq2_0_gguf_nsg4_nr4_f32",
+            "flash_attn_paged_d128_f32",
+        ] {
+            assert!(
+                !vulkan_subgroup::vk_dsl_narrow_ok(art),
+                "{art} declines on 8/16 lanes"
+            );
+        }
+    }
 
     #[test]
     fn negotiate_intel_arc_xe_8_and_16_pin_to_32() {
@@ -14288,13 +14329,13 @@ mod subgroup_size_control_tests {
             unreachable!()
         };
         assert!(
-            matches!(vk.subgroup_size(), 32 | 64),
-            "expected effective subgroup_size 32 or 64, got {} (native={}, req={:?})",
+            matches!(vk.subgroup_size(), 8 | 16 | 32 | 64),
+            "expected effective subgroup_size 8, 16, 32 or 64, got {} (native={}, req={:?})",
             vk.subgroup_size(),
             vk.native_subgroup_size(),
             vk.required_subgroup_size(),
         );
-        if matches!(vk.native_subgroup_size(), 32 | 64) {
+        if matches!(vk.native_subgroup_size(), 32 | 64) || vk.subgroup_size() < 32 {
             assert_eq!(vk.required_subgroup_size(), None);
         } else {
             assert_eq!(vk.required_subgroup_size(), Some(vk.subgroup_size()));
