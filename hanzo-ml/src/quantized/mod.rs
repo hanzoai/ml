@@ -1975,6 +1975,7 @@ fn vk_moe_kernel(dt: GgmlDType) -> Option<&'static str> {
         GgmlDType::IQ4_XS => Some("moe_matvec_iq4xs"),
         GgmlDType::IQ3_S => Some("moe_matvec_iq3s"),
         GgmlDType::PQ2_0 => Some("moe_matvec_pq2_0"),
+        GgmlDType::PTQ1_0 => Some("moe_matvec_ptq1_0"),
         _ => None,
     }
 }
@@ -3478,6 +3479,52 @@ impl QTensor {
         }
     }
 
+    /// Losslessly convert a 2D `PQ2_0` or `PTQ1_0` tensor (with `cols % 256 == 0`) into a
+    /// zero-padding 17-word [`pq2_pack17::Pq2Pair17Matrix`] for coalesced GPU loads and direct
+    /// single-row quantized embedding lookup.
+    pub fn to_pq2_pair17_matrix(&self) -> Result<pq2_pack17::Pq2Pair17Matrix> {
+        let (rows, cols) = self.shape.dims2()?;
+        let raw = self.data()?;
+        match self.dtype() {
+            GgmlDType::PQ2_0 => {
+                let blocks = as_t_slice::<BlockPQ2_0>(&raw);
+                pq2_pack17::Pq2Pair17Matrix::from_pq2_blocks(blocks, rows, cols)
+            }
+            GgmlDType::PTQ1_0 => {
+                let blocks = as_t_slice::<BlockPTQ1_0>(&raw);
+                pq2_pack17::Pq2Pair17Matrix::from_ptq1_blocks(blocks, rows, cols)
+            }
+            dt => {
+                crate::bail!("to_pq2_pair17_matrix: unsupported dtype {dt:?}, expected PQ2_0/PTQ1_0")
+            }
+        }
+    }
+
+    /// Build a frequency-bucketed Cauchy-Schwarz early-exit [`vocab_head::BucketedVocabHead`]
+    /// directly from a 2D LM-head `QTensor`. Uses zero-padding `Pq2Pair17` storage for `PQ2_0`
+    /// and `PTQ1_0` weights (when `cols % 256 == 0`) and falls back to `DenseF32` otherwise.
+    pub fn to_bucketed_vocab_head(
+        &self,
+        hot_tokens: &[usize],
+        tail_bucket_size: usize,
+    ) -> Result<vocab_head::BucketedVocabHead> {
+        let (rows, cols) = self.shape.dims2()?;
+        let storage = if matches!(self.dtype(), GgmlDType::PQ2_0 | GgmlDType::PTQ1_0)
+            && cols.is_multiple_of(pq2_pack17::PQ2_PAIR_ELEMS)
+        {
+            vocab_head::VocabStorage::Pq2Pack17(self.to_pq2_pair17_matrix()?)
+        } else {
+            let dense = self.dequantize(&Device::Cpu)?.to_dtype(crate::DType::F32)?;
+            let data = dense.flatten_all()?.to_vec1::<f32>()?;
+            vocab_head::VocabStorage::DenseF32 {
+                rows,
+                cols,
+                data,
+            }
+        };
+        vocab_head::BucketedVocabHead::new(storage, hot_tokens, tail_bucket_size)
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn storage_ref(&self) -> &dyn QuantizedType {
         match &*self.storage {
@@ -3881,7 +3928,8 @@ fn vulkan_prefill_gemm_max_rows(dtype: GgmlDType) -> usize {
         | GgmlDType::Q4K
         | GgmlDType::Q5K
         | GgmlDType::Q6K
-        | GgmlDType::PQ2_0 => usize::MAX,
+        | GgmlDType::PQ2_0
+        | GgmlDType::PTQ1_0 => usize::MAX,
         _ => 0,
     }
 }
@@ -4234,6 +4282,7 @@ impl crate::Module for QMatMul {
                             GgmlDType::Q5K => d.matmul_q5k_gpu(wq, xv, m, *n, *k)?,
                             GgmlDType::Q6K => d.matmul_q6k_gpu(wq, xv, m, *n, *k)?,
                             GgmlDType::PQ2_0 => d.matmul_pq2_0_gpu(wq, xv, m, *n, *k)?,
+                            GgmlDType::PTQ1_0 => d.matmul_ptq1_0_gpu(wq, xv, m, *n, *k)?,
                             other => crate::bail!("VulkanQuant: no native matmul for {other:?}"),
                         }
                     };
@@ -5213,7 +5262,127 @@ mod tests {
     fn vulkan_pq2_0_dispatch_gates_enabled() {
         use super::{vk_moe_kernel, vulkan_prefill_gemm_max_rows};
         assert_eq!(vk_moe_kernel(GgmlDType::PQ2_0), Some("moe_matvec_pq2_0"));
+        assert_eq!(vk_moe_kernel(GgmlDType::PTQ1_0), Some("moe_matvec_ptq1_0"));
         assert_eq!(vulkan_prefill_gemm_max_rows(GgmlDType::PQ2_0), usize::MAX);
+        assert_eq!(vulkan_prefill_gemm_max_rows(GgmlDType::PTQ1_0), usize::MAX);
+    }
+
+    /// Reference emulator of the 28-byte (7-word aligned) PTQ1_0 load path used by
+    /// `mul_mat_ptq1_0.comp` and `moe_matvec_ptq1_0.comp`, verified across 512 packed expert rows.
+    #[test]
+    fn ptq1_0_7word_decode_matches_512_packed_expert_rows() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        use half::f16;
+
+        for (e_cnt, n, k) in [(8usize, 64usize, 256usize), (4, 32, 128)] {
+            let w_f32: Vec<f32> = (0..e_cnt * n * k)
+                .map(|i| (((i * 41 + 13) % 23) as f32 - 11.0) * 0.09)
+                .collect();
+            let x_f32: Vec<f32> = (0..k)
+                .map(|i| (((i * 19 + 5) % 17) as f32 - 8.0) * 0.11)
+                .collect();
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w_cpu, GgmlDType::PTQ1_0)?;
+            let w_deq = qt.dequantize(&Device::Cpu)?.to_vec3::<f32>()?;
+            let raw = qt.data()?;
+            assert_eq!(raw.len(), e_cnt * n * (k / 128) * 28);
+            let words: Vec<u32> = raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let nblocks = k / 128;
+            let mut max_err = 0.0f32;
+            for e in 0..e_cnt {
+                for r in 0..n {
+                    let row_word = (e * n + r) * nblocks * 7;
+                    let mut acc = 0.0f32;
+                    for b in 0..nblocks {
+                        let bw = row_word + b * 7;
+                        let d = f16::from_bits((words[bw + 6] >> 16) as u16).to_f32();
+                        let xblk = b * 128;
+                        for idx in 0..26usize {
+                            let mut q = (words[bw + (idx >> 2)] >> ((idx & 3) * 8)) & 0xFF;
+                            let mut s = 0.0f32;
+                            if idx < 16 {
+                                for t in 0..5 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + t * 16 + idx];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            } else if idx < 24 {
+                                let j = idx - 16;
+                                for t in 0..5 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + 80 + t * 8 + j];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            } else {
+                                let j = idx - 24;
+                                for t in 0..4 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + 120 + t * 2 + j];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            }
+                            acc += d * s;
+                        }
+                    }
+                    let expected: f32 = w_deq[e][r]
+                        .iter()
+                        .zip(&x_f32)
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    max_err = max_err.max((acc - expected).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "PTQ1_0 7-word parity failed for ({e_cnt},{n},{k}): max_err={max_err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qtensor_to_pq2_pair17_and_bucketed_vocab_head_exact() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+
+        let (vocab, hidden) = (96usize, 256usize);
+        let w_f32: Vec<f32> = (0..vocab * hidden)
+            .map(|i| (((i * 31 + 17) % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let w = Tensor::from_vec(w_f32, (vocab, hidden), &Device::Cpu)?;
+        let hot: Vec<usize> = (0..16).collect();
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.15)
+            .collect();
+
+        for dtype in [GgmlDType::PQ2_0, GgmlDType::PTQ1_0] {
+            let qt = QTensor::quantize(&w, dtype)?;
+            let deq = qt.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let pack17 = qt.to_pq2_pair17_matrix()?;
+            for row_id in [0usize, 15, 47, 95] {
+                let mut got = vec![0.0f32; hidden];
+                pack17.lookup_row(row_id, &mut got)?;
+                assert_eq!(got, deq[row_id], "0-ULP lookup_row mismatch for {dtype:?}");
+            }
+            let head = qt.to_bucketed_vocab_head(&hot, 16)?;
+            let greedy = head.decode_greedy_exact(&x)?;
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (r, row) in deq.iter().enumerate() {
+                let dot: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+                if dot > best_val {
+                    best_val = dot;
+                    best_id = r;
+                }
+            }
+            assert_eq!(greedy.token_id, best_id, "greedy mismatch for {dtype:?}");
+            assert!((greedy.logit - best_val).abs() < 1e-3);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "vulkan")]

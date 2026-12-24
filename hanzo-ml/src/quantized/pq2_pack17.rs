@@ -11,7 +11,7 @@
 //! (`68` bytes, 4-byte aligned, `0` padding bytes) restores exact `2.125 bpw` density with
 //! coalesced 32-bit GPU/CPU loads and bit-exact round-trip equivalence to `BlockPQ2_0`.
 
-use super::iq_quants::{BlockPQ2_0, QK_PQ2_0};
+use super::iq_quants::{BlockPQ2_0, BlockPTQ1_0, QK_PQ2_0};
 use super::k_quants::GgmlType;
 use crate::Result;
 use half::f16;
@@ -184,6 +184,68 @@ impl Pq2Pair17Matrix {
         let mut pairs = Vec::with_capacity(rows * pairs_per_row);
         for chunk in blocks.chunks_exact(2) {
             pairs.push(Pq2Pair17::pack(&chunk[0], &chunk[1]));
+        }
+        Ok(Self {
+            rows,
+            cols,
+            pairs_per_row,
+            pairs,
+        })
+    }
+
+    /// Losslessly unpack row-major `BlockPTQ1_0` (`1.75 bpw`) blocks into a zero-padding
+    /// `Pq2Pair17Matrix`, preserving the exact `f16` block scale and ternary codes (`0.0` ULP).
+    pub fn from_ptq1_blocks(blocks: &[BlockPTQ1_0], rows: usize, cols: usize) -> Result<Self> {
+        if !cols.is_multiple_of(PQ2_PAIR_ELEMS) {
+            crate::bail!(
+                "pq2_pack17: cols {cols} must be divisible by {PQ2_PAIR_ELEMS} (2 x BlockPTQ1_0)"
+            );
+        }
+        let blocks_per_row = cols / QK_PQ2_0;
+        let expected = rows * blocks_per_row;
+        if blocks.len() != expected {
+            crate::bail!(
+                "pq2_pack17: expected {expected} BlockPTQ1_0 blocks for [{rows}, {cols}], got {}",
+                blocks.len()
+            );
+        }
+        let unpack_one = |src: &BlockPTQ1_0| -> BlockPQ2_0 {
+            const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+            let mut qs = [0u8; QK_PQ2_0 / 4];
+            let mut yi = 0usize;
+            for n in 0..5 {
+                for m in 0..16 {
+                    let q = src.qs[m].wrapping_mul(POW3[n]);
+                    let trit = (((q as u16) * 3) >> 8) as u8;
+                    qs[yi / 4] |= trit << ((yi % 4) * 2);
+                    yi += 1;
+                }
+            }
+            for n in 0..5 {
+                for m in 0..8 {
+                    let q = src.qs[16 + m].wrapping_mul(POW3[n]);
+                    let trit = (((q as u16) * 3) >> 8) as u8;
+                    qs[yi / 4] |= trit << ((yi % 4) * 2);
+                    yi += 1;
+                }
+            }
+            for n in 0..4 {
+                for m in 0..2 {
+                    let q = src.qh[m].wrapping_mul(POW3[n]);
+                    let trit = (((q as u16) * 3) >> 8) as u8;
+                    qs[yi / 4] |= trit << ((yi % 4) * 2);
+                    yi += 1;
+                }
+            }
+            debug_assert_eq!(yi, QK_PQ2_0);
+            BlockPQ2_0 { d: src.d, qs }
+        };
+        let pairs_per_row = cols / PQ2_PAIR_ELEMS;
+        let mut pairs = Vec::with_capacity(rows * pairs_per_row);
+        for chunk in blocks.chunks_exact(2) {
+            let b0 = unpack_one(&chunk[0]);
+            let b1 = unpack_one(&chunk[1]);
+            pairs.push(Pq2Pair17::pack(&b0, &b1));
         }
         Ok(Self {
             rows,

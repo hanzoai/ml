@@ -111,6 +111,8 @@ fn kernel_spv(name: &str) -> Result<&'static [u8]> {
         "moe_matvec_pq2_0" => spv!("moe_matvec_pq2_0"),
         "gather_qrows" => spv!("gather_qrows"),
         "mul_mat_vec_ptq1_0" => spv!("mul_mat_vec_ptq1_0"),
+        "mul_mat_ptq1_0" => spv!("mul_mat_ptq1_0"),
+        "moe_matvec_ptq1_0" => spv!("moe_matvec_ptq1_0"),
         "hadamard_fwht" => spv!("hadamard_fwht"),
         "mul_mat_vec_iq4nl" => spv!("mul_mat_vec_iq4nl"),
         "moe_matvec_q4k" => spv!("moe_matvec_q4k"),
@@ -1832,7 +1834,7 @@ impl VulkanDevice {
         let total = nrows * n;
         let out = self.alloc_f32(total)?;
         let push = push_u32(&[n as u32, k as u32, nrows as u32]);
-        let grid = if kernel == "moe_matvec_pq2_0" {
+        let grid = if kernel == "moe_matvec_pq2_0" || kernel == "moe_matvec_ptq1_0" {
             ((n as u32).div_ceil(4), (nrows as u32).clamp(1, 65535), 1)
         } else {
             ((total as u32).div_ceil(WG1D), 1, 1)
@@ -1916,6 +1918,44 @@ impl VulkanDevice {
             let push = push_u32(&[m0 as u32, mcount as u32, nout as u32, k as u32, 0u32]);
             self.dispatch(
                 "mul_mat_pq2_0",
+                &[wq.buffer, x.buffer, out.buffer],
+                &push,
+                (cols, 1, 1),
+            )?;
+            m0 += mcount;
+        }
+        Ok(out)
+    }
+
+    /// PTQ1_0 native quantized matrix-matrix product (small-batch verify & prefill): reads verbatim
+    /// 28-byte (7-word aligned, 1.75 bpw) GGML PTQ1_0 blocks directly from VRAM with zero padding,
+    /// reusing each decoded block across up to 4 activation rows instead of dequantizing to FP32.
+    pub fn matmul_ptq1_0_gpu(
+        &self,
+        wq: &VulkanStorage,
+        x: &VulkanStorage,
+        m: usize,
+        nout: usize,
+        k: usize,
+    ) -> Result<VulkanStorage> {
+        if !k.is_multiple_of(128) {
+            crate::bail!("matmul_ptq1_0_gpu: k must be a multiple of 128, got {k}");
+        }
+        if x.count < m * k {
+            crate::bail!("matmul_ptq1_0_gpu: x count {} < m*k {}", x.count, m * k);
+        }
+        let out = self.alloc_f32(m * nout)?;
+        if nout == 0 || m == 0 {
+            return Ok(out);
+        }
+        const PTQ1_MAX_M: usize = 4;
+        let cols = (nout as u32).div_ceil(4);
+        let mut m0 = 0usize;
+        while m0 < m {
+            let mcount = (m - m0).min(PTQ1_MAX_M);
+            let push = push_u32(&[m0 as u32, mcount as u32, nout as u32, k as u32, 0u32]);
+            self.dispatch(
+                "mul_mat_ptq1_0",
                 &[wq.buffer, x.buffer, out.buffer],
                 &push,
                 (cols, 1, 1),

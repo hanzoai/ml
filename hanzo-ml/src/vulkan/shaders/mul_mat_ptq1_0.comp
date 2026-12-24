@@ -1,0 +1,109 @@
+#version 450
+// PTQ1_0 quantized matrix-matrix product (small-batch verify & prefill):
+// y[m, n] = sum_k x[m, k] * W[n, k] over verbatim native GGML 28-byte (7-word aligned) PTQ1_0
+// blocks (1.75 bpw, zero padding).
+//
+// 16-lane cooperative K-reduction (4 output columns per 64-thread WG): decodes each base-3
+// ternary payload byte ONCE and reuses the 4..5 trits across up to MAX_M (= 4) activation rows,
+// preventing FP32 weight dequantization and UMA VRAM/GTT exhaustion during prefill.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint  w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Pc { uint m0; uint mcount; uint nout; uint k; uint woff; };
+
+const uint MAX_M = 4u;
+
+shared float ssum[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sub_row = tid >> 4u;
+    uint lane = tid & 15u;
+    uint n = gl_WorkGroupID.x * 4u + sub_row;
+    uint nblocks = k / 128u;
+    uint total_bytes = nblocks * 26u;
+
+    float acc[MAX_M];
+    for (uint r = 0u; r < MAX_M; r++) {
+        acc[r] = 0.0;
+    }
+
+    if (n < nout) {
+        uint row_word = woff + n * nblocks * 7u;
+        for (uint bi = lane; bi < total_bytes; bi += 16u) {
+            uint b = bi / 26u;
+            uint idx = bi - b * 26u;
+            uint bw = row_word + b * 7u;
+            float d = unpackHalf2x16(w[bw + 6u]).y;
+            uint q = bitfieldExtract(w[bw + (idx >> 2u)], int((idx & 3u) * 8u), 8);
+            uint xblk = b * 128u;
+
+            if (idx < 16u) {
+                float t0 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t1 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t2 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t3 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t4 = float(int((q * 3u) >> 8u) - 1);
+                uint koff = xblk + idx;
+                for (uint r = 0u; r < mcount; r++) {
+                    uint xb = (m0 + r) * k + koff;
+                    float s = t0 * x[xb]
+                            + t1 * x[xb + 16u]
+                            + t2 * x[xb + 32u]
+                            + t3 * x[xb + 48u]
+                            + t4 * x[xb + 64u];
+                    acc[r] += d * s;
+                }
+            } else if (idx < 24u) {
+                uint j = idx - 16u;
+                float t0 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t1 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t2 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t3 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t4 = float(int((q * 3u) >> 8u) - 1);
+                uint koff = xblk + 80u + j;
+                for (uint r = 0u; r < mcount; r++) {
+                    uint xb = (m0 + r) * k + koff;
+                    float s = t0 * x[xb]
+                            + t1 * x[xb + 8u]
+                            + t2 * x[xb + 16u]
+                            + t3 * x[xb + 24u]
+                            + t4 * x[xb + 32u];
+                    acc[r] += d * s;
+                }
+            } else {
+                uint j = idx - 24u;
+                float t0 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t1 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t2 = float(int((q * 3u) >> 8u) - 1); q = (q * 3u) & 0xFFu;
+                float t3 = float(int((q * 3u) >> 8u) - 1);
+                uint koff = xblk + 120u + j;
+                for (uint r = 0u; r < mcount; r++) {
+                    uint xb = (m0 + r) * k + koff;
+                    float s = t0 * x[xb]
+                            + t1 * x[xb + 2u]
+                            + t2 * x[xb + 4u]
+                            + t3 * x[xb + 6u];
+                    acc[r] += d * s;
+                }
+            }
+        }
+    }
+
+    for (uint r = 0u; r < mcount; r++) {
+        ssum[tid] = acc[r];
+        barrier();
+        if (lane < 8u) ssum[tid] += ssum[tid + 8u];
+        barrier();
+        if (lane < 4u) ssum[tid] += ssum[tid + 4u];
+        barrier();
+        if (lane < 2u) ssum[tid] += ssum[tid + 2u];
+        barrier();
+        if (lane == 0u && n < nout) {
+            y[(m0 + r) * nout + n] = ssum[tid] + ssum[tid + 1u];
+        }
+        barrier();
+    }
+}
