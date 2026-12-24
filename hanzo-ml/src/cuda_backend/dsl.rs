@@ -490,6 +490,36 @@ impl CudaDevice {
         Ok((func, shmem))
     }
 
+    /// Capture-safe metadata upload helper for `dsl_const_*` cache misses.
+    ///
+    /// Returns `(slice, cache_globally)`:
+    /// - Outside capture: uploads normally and sets `cache_globally = true` (persistent device
+    ///   allocation retained in `DSL_*_CACHE` across replays).
+    /// - During CUDA graph capture: first checks `CUDA_GRAPH_HTOD_CACHE` (persistent warmup slice);
+    ///   otherwise allocates a graph-local stream-ordered `CudaSlice` filled via
+    ///   `cuMemcpyHtoDAsync_v2` from the immutable pinned slab and sets `cache_globally = false`
+    ///   so graph-private `cuMemAllocAsync` virtual pointers NEVER pollute the global cache.
+    fn dsl_const_upload<T: cudarc::driver::DeviceRepr + 'static>(
+        &self,
+        data: &[T],
+    ) -> Result<(Arc<CudaSlice<T>>, bool)> {
+        let capturing = self.cuda_graph_capture_active();
+        if capturing {
+            if let Some(warm) = self.cached_htod_slice_if_present(data) {
+                return Ok((Arc::new(warm), true));
+            }
+            let byte_len = std::mem::size_of_val(data);
+            let _ = crate::dsl_graph_guard::decide_cuda_dsl_const_miss(
+                true,
+                byte_len,
+                self.capture_const_slab_ready(),
+            )?;
+            let slice = self.clone_htod_capture_async(data)?;
+            return Ok((Arc::new(slice), false));
+        }
+        Ok((Arc::new(self.clone_htod(data)?), true))
+    }
+
     /// Cached 3-word `[u32; 3]` device metadata buffer for DSL dispatches (zero alloc per op).
     pub fn dsl_const_u32(&self, words: &[u32; 3]) -> Result<Arc<CudaSlice<u32>>> {
         let cache = DSL_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -497,8 +527,10 @@ impl CudaDevice {
         if let Some(buf) = cache.lock().unwrap().get(&key) {
             return Ok(buf.clone());
         }
-        let slice = Arc::new(self.clone_htod(words.as_slice())?);
-        cache.lock().unwrap().insert(key, slice.clone());
+        let (slice, cache_globally) = self.dsl_const_upload(words.as_slice())?;
+        if cache_globally {
+            cache.lock().unwrap().insert(key, slice.clone());
+        }
         Ok(slice)
     }
 
@@ -509,10 +541,12 @@ impl CudaDevice {
         if let Some(buf) = cache.lock().unwrap().get(&key) {
             return Ok(buf.clone());
         }
-        let slice = Arc::new(self.clone_htod(words)?);
-        let mut guard = cache.lock().unwrap();
-        // Retain all cached metadata slices so captured CUDA graphs never lose bound device pointers.
-        guard.insert(key, slice.clone());
+        let (slice, cache_globally) = self.dsl_const_upload(words)?;
+        if cache_globally {
+            let mut guard = cache.lock().unwrap();
+            // Retain all cached metadata slices so captured CUDA graphs never lose bound device pointers.
+            guard.insert(key, slice.clone());
+        }
         Ok(slice)
     }
 
@@ -524,9 +558,11 @@ impl CudaDevice {
         if let Some(buf) = cache.lock().unwrap().get(&key) {
             return Ok(buf.clone());
         }
-        let slice = Arc::new(self.clone_htod(vals)?);
-        let mut guard = cache.lock().unwrap();
-        guard.insert(key, slice.clone());
+        let (slice, cache_globally) = self.dsl_const_upload(vals)?;
+        if cache_globally {
+            let mut guard = cache.lock().unwrap();
+            guard.insert(key, slice.clone());
+        }
         Ok(slice)
     }
 

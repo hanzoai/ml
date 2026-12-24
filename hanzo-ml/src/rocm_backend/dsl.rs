@@ -290,8 +290,9 @@ impl RocmDevice {
         if let Some(buf) = cache.lock().unwrap().get(&self.id()) {
             return Ok(buf.clone());
         }
-        let zeros = [0u32; 32];
-        let mem = Arc::new(self.clone_htod(&zeros)?);
+        // Capture-safe: `alloc_zeros` uses `hipMemsetAsync` on the active HIP stream (zero H2D
+        // copy, never trips HIP 906) and respects the pool's capture-reservation scope.
+        let mem = Arc::new(self.alloc_zeros::<u32>(32)?);
         cache.lock().unwrap().insert(self.id(), mem.clone());
         Ok(mem)
     }
@@ -312,8 +313,13 @@ impl RocmDevice {
             }
             return Ok(buf);
         }
-        let mem = Arc::new(self.clone_htod(words)?);
-        if self.is_graph_capturing() {
+        let capturing = self.is_graph_capturing();
+        let mem = Arc::new(if capturing {
+            self.clone_htod_async(words)?
+        } else {
+            self.clone_htod(words)?
+        });
+        if capturing {
             pinned.lock().unwrap().insert(key, mem.clone());
             return Ok(mem);
         }
@@ -342,8 +348,13 @@ impl RocmDevice {
             }
             return Ok(buf);
         }
-        let mem = Arc::new(self.clone_htod(vals)?);
-        if self.is_graph_capturing() {
+        let capturing = self.is_graph_capturing();
+        let mem = Arc::new(if capturing {
+            self.clone_htod_async(vals)?
+        } else {
+            self.clone_htod(vals)?
+        });
+        if capturing {
             pinned.lock().unwrap().insert(key, mem.clone());
             return Ok(mem);
         }

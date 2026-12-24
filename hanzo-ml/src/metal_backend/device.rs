@@ -3,7 +3,7 @@ use crate::{DType, Result};
 use hanzo_metal_kernels::{
     metal::{
         BlitCommandsGuard, Buffer, BufferMap, Commands, CommandsGuard, Device, MTLResourceOptions,
-        ResidencySet,
+        MetalGraphBatchGuard, ResidencySet,
     },
     Kernels,
 };
@@ -220,6 +220,45 @@ impl MetalDevice {
     pub fn batch<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _hold = self.commands.hold();
         f()
+    }
+
+    /// Open a native Metal graph-batching scope: dispatches coalesce into ONE single
+    /// `MTLCommandBuffer` (up to `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER = 4096`, env-overridable)
+    /// while preserving `MTLResidencySet` residency and fail-closed safety.
+    ///
+    /// Pair with [`Self::end_graph_batch_scope`], or prefer the RAII [`Self::graph_batch_guard`].
+    pub fn begin_graph_batch_scope(&self) -> usize {
+        self.commands.begin_graph_batch_scope()
+    }
+
+    /// Close a native Metal graph-batching scope opened by [`Self::begin_graph_batch_scope`],
+    /// committing the single coalesced `MTLCommandBuffer` when the outermost scope closes and
+    /// restoring normal per-buffer batching.
+    pub fn end_graph_batch_scope(&self) -> Result<usize> {
+        self.commands
+            .end_graph_batch_scope()
+            .map_err(|e| MetalError::from(e).into())
+    }
+
+    /// True while a native Metal graph-batching scope is active on this device.
+    pub fn is_graph_batch_active(&self) -> bool {
+        self.commands.is_graph_batch_active()
+    }
+
+    /// Open an RAII [`MetalGraphBatchGuard`] that coalesces all dispatches until drop (or
+    /// explicit [`MetalGraphBatchGuard::finish`]), committing once cleanly and restoring normal
+    /// batching even on early error return.
+    pub fn graph_batch_guard(&self) -> MetalGraphBatchGuard<'_> {
+        self.commands.graph_batch_guard()
+    }
+
+    /// Execute `f` inside a native Metal graph-batching scope, committing the single coalesced
+    /// `MTLCommandBuffer` once when `f` completes.
+    pub fn with_graph_batch<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let guard = self.graph_batch_guard();
+        let out = f()?;
+        guard.finish().map_err(MetalError::from)?;
+        Ok(out)
     }
 
     pub fn device(&self) -> &Device {
@@ -519,6 +558,71 @@ mod tests {
         // BF16 and F16 are 2 bytes per element. A scalar tensor requests
         // a 2-byte buffer. This must not be rounded down to 1.
         assert_eq!(buf_size(2), 2);
+    }
+
+    #[test]
+    fn test_metal_device_graph_batch_scope_coalesces_single_command_buffer() -> Result<()> {
+        use crate::backend::BackendDevice;
+        let dev = match MetalDevice::new(0) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        dev.wait_until_completed()?;
+        assert!(!dev.is_graph_batch_active());
+
+        // Allocate a resident buffer before scope to confirm MTLResidencySet stays intact.
+        let buf = dev.allocate_buffer(4096)?;
+        assert_eq!(buf.length(), 4096);
+
+        let (disp0, comm0) = dev.counts();
+        dev.with_graph_batch(|| {
+            assert!(dev.is_graph_batch_active());
+            // 450 dispatches (~40-layer Zen 7 decode token) must coalesce into 1 CB (0 mid-token commits).
+            for _ in 0..450 {
+                let _enc = dev.command_encoder()?;
+            }
+            assert_eq!(
+                dev.counts().1,
+                comm0,
+                "mid-token commit occurred inside Metal graph batch scope"
+            );
+            Ok(())
+        })?;
+        assert!(!dev.is_graph_batch_active());
+        let (disp1, comm1) = dev.counts();
+        assert_eq!(disp1 - disp0, 450);
+        assert_eq!(
+            comm1 - comm0,
+            1,
+            "with_graph_batch must flush exactly once at scope exit"
+        );
+
+        // Verify RAII drop commits cleanly even on early error return.
+        let (_, comm2) = dev.counts();
+        let err_res: Result<()> = (|| {
+            let _guard = dev.graph_batch_guard();
+            assert!(dev.is_graph_batch_active());
+            for _ in 0..80 {
+                let _enc = dev.command_encoder()?;
+            }
+            crate::bail!("simulated mid-step error");
+        })();
+        assert!(err_res.is_err());
+        assert!(!dev.is_graph_batch_active());
+        assert_eq!(dev.counts().1 - comm2, 1);
+
+        // Verify explicit begin/end pair.
+        let (_, comm3) = dev.counts();
+        assert_eq!(dev.begin_graph_batch_scope(), 1);
+        for _ in 0..90 {
+            let _enc = dev.command_encoder()?;
+        }
+        assert_eq!(dev.counts().1, comm3);
+        assert_eq!(dev.end_graph_batch_scope()?, 0);
+        assert_eq!(dev.counts().1 - comm3, 1);
+
+        dev.wait_until_completed()?;
+        Ok(())
     }
 }
 

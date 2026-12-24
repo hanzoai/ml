@@ -61,6 +61,7 @@ pub mod cuda_backend;
 mod custom_op;
 mod device;
 pub mod display;
+pub(crate) mod dsl_graph_guard;
 mod dtype;
 pub mod dummy_cuda_backend;
 pub mod dummy_dtype;
@@ -156,7 +157,7 @@ pub use dummy_cuda_backend as cuda;
 pub use cuda::{CudaDevice, CudaStorage};
 
 #[cfg(feature = "metal")]
-pub use metal_backend::{MetalDevice, MetalError, MetalStorage};
+pub use metal_backend::{MetalDevice, MetalError, MetalGraphBatchGuard, MetalStorage};
 
 #[cfg(not(feature = "metal"))]
 pub use dummy_metal_backend::{MetalDevice, MetalError, MetalStorage};

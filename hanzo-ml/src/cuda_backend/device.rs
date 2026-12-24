@@ -2,7 +2,7 @@ use crate::backend::{BackendDevice, BackendStorage};
 use crate::{CpuStorage, CpuStorageRef, DType, Layout, Result, Shape};
 pub use cudarc;
 use cudarc::driver::{
-    result as cuda_result, sys as cuda_sys, CudaFunction, DevicePtr, UnifiedSlice,
+    result as cuda_result, sys as cuda_sys, CudaFunction, DevicePtr, DevicePtrMut, UnifiedSlice,
 };
 use float8::F8E4M3;
 use half::{bf16, f16};
@@ -31,6 +31,43 @@ impl DeviceId {
 
 struct CudaRng(cudarc::curand::CudaRng);
 unsafe impl Send for CudaRng {}
+
+/// Process-lifetime, bump-only pinned host slab (`cuMemHostAlloc`) for capture-safe async H2D
+/// metadata uploads (`cuMemcpyHtoDAsync_v2`). Allocated BEFORE `begin_capture` and never recycled,
+/// so captured CUDA graph memcpy nodes always read immutable pinned host memory across every replay.
+struct CudaCaptureConstSlab {
+    base: *mut u8,
+    state: crate::dsl_graph_guard::CaptureConstSlabState,
+}
+
+unsafe impl Send for CudaCaptureConstSlab {}
+
+impl CudaCaptureConstSlab {
+    fn new() -> Result<Self> {
+        let cap = crate::dsl_graph_guard::CAPTURE_CONST_SLAB_BYTES;
+        let ptr = unsafe { cuda_result::malloc_host(cap, 0) }.w()?;
+        Ok(Self {
+            base: ptr as *mut u8,
+            state: crate::dsl_graph_guard::CaptureConstSlabState::new(cap),
+        })
+    }
+
+    unsafe fn upload_async(
+        &mut self,
+        dst: cuda_sys::CUdeviceptr,
+        src: &[u8],
+        stream: cuda_sys::CUstream,
+    ) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let offset = self.state.alloc_offset("CUDA", src.len())?;
+        let slot = self.base.add(offset);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), slot, src.len());
+        let pinned_slice = std::slice::from_raw_parts(slot as *const u8, src.len());
+        cuda_result::memcpy_htod_async(dst, pinned_slice, stream).w()
+    }
+}
 
 const CUDA_GRAPH_HTOD_CACHE_MAX_BYTES: usize = 4096;
 
@@ -112,6 +149,7 @@ pub struct CudaDevice {
     seed_value: Arc<RwLock<u64>>,
     pub(crate) launches: Arc<AtomicU64>,
     graphs: Arc<AtomicU64>,
+    capture_const_slab: Arc<Mutex<Option<CudaCaptureConstSlab>>>,
 }
 
 /// Captured work that replays as one launch.
@@ -178,8 +216,76 @@ impl CudaDevice {
     }
 
     pub fn enable_cuda_graph_htod_cache(&self) -> CudaGraphHtodCacheGuard {
+        if !self.cuda_graph_capture_active() {
+            let _ = self.ensure_capture_const_slab();
+        }
         CUDA_GRAPH_HTOD_CACHE_DEPTH.with(|depth| depth.set(depth.get() + 1));
         CudaGraphHtodCacheGuard
+    }
+
+    pub(crate) fn ensure_capture_const_slab(&self) -> Result<()> {
+        let mut slab = self.capture_const_slab.lock().unwrap();
+        if slab.is_none() {
+            *slab = Some(CudaCaptureConstSlab::new()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_const_slab_ready(&self) -> bool {
+        self.capture_const_slab.lock().unwrap().is_some()
+    }
+
+    /// Look up an already-warmed entry in `CUDA_GRAPH_HTOD_CACHE` without performing any upload.
+    pub(crate) fn cached_htod_slice_if_present<T: cudarc::driver::DeviceRepr + 'static>(
+        &self,
+        src: &[T],
+    ) -> Option<cudarc::driver::CudaSlice<T>> {
+        let byte_len = std::mem::size_of_val(src);
+        if byte_len == 0 || byte_len > CUDA_GRAPH_HTOD_CACHE_MAX_BYTES {
+            return None;
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) }.to_vec();
+        let key = (self.id, TypeId::of::<T>(), bytes);
+        CUDA_GRAPH_HTOD_CACHE.with(|cache| {
+            cache.borrow().get(&key).and_then(|cached| {
+                cached
+                    .downcast_ref::<cudarc::driver::CudaSlice<T>>()
+                    .cloned()
+            })
+        })
+    }
+
+    /// Stream-ordered async H2D upload from the pre-allocated immutable pinned slab for small
+    /// capture-time constants. Never calls blocking/pageable `cuMemcpyHtoD` or `cuMemHostAlloc`
+    /// while capture is active; fails closed with a descriptive error if the slab is missing or
+    /// exhausted.
+    pub(crate) fn clone_htod_capture_async<T: cudarc::driver::DeviceRepr>(
+        &self,
+        src: &[T],
+    ) -> Result<cudarc::driver::CudaSlice<T>> {
+        check_elem_count(src.len())?;
+        let byte_len = std::mem::size_of_val(src);
+        if byte_len == 0 {
+            return unsafe { self.alloc::<T>(0) };
+        }
+        let slab_ready = self.capture_const_slab_ready();
+        let _ = crate::dsl_graph_guard::decide_cuda_dsl_const_miss(true, byte_len, slab_ready)?;
+        let mut dst = unsafe { self.alloc::<T>(src.len())? };
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) };
+        let mut slab = self.capture_const_slab.lock().unwrap();
+        let slab_ref = slab.as_mut().ok_or_else(|| {
+            crate::Error::Msg(
+                "CUDA graph capture: pinned const slab missing; pre-warm constants or call capture() before begin_capture".into(),
+            )
+        })?;
+        {
+            let (dptr, _guard) = dst.device_ptr_mut(&self.stream);
+            unsafe {
+                slab_ref.upload_async(dptr, bytes, self.stream.cu_stream())?;
+            }
+        }
+        Ok(dst)
     }
 
     pub fn memcpy_htod<
@@ -193,6 +299,28 @@ impl CudaDevice {
     ) -> Result<()> {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.memcpy_htod_capture_cached(src, dst);
+        }
+        if !src.is_empty() && self.cuda_graph_capture_active() {
+            let (src_slice, _sync) = unsafe { src.stream_synced_slice(&self.stream) };
+            let byte_len = std::mem::size_of_val(src_slice);
+            let _ = crate::dsl_graph_guard::decide_cuda_dsl_const_miss(
+                true,
+                byte_len,
+                self.capture_const_slab_ready(),
+            )?;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(src_slice.as_ptr().cast::<u8>(), byte_len) };
+            let mut slab = self.capture_const_slab.lock().unwrap();
+            let slab_ref = slab.as_mut().ok_or_else(|| {
+                crate::Error::Msg(
+                    "CUDA graph capture: pinned const slab missing; pre-warm constants or call capture() before begin_capture".into(),
+                )
+            })?;
+            let (dptr, _guard) = dst.device_ptr_mut(&self.stream);
+            unsafe {
+                slab_ref.upload_async(dptr, bytes, self.stream.cu_stream())?;
+            }
+            return Ok(());
         }
         self.stream.memcpy_htod(src, dst).w()
     }
@@ -242,20 +370,14 @@ impl CudaDevice {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.clone_htod_capture_cached(src);
         }
+        if !src_slice.is_empty() && self.cuda_graph_capture_active() {
+            return self.clone_htod_capture_async(src_slice);
+        }
         self.stream.clone_htod(src).w()
     }
 
     fn check_capture_copy(&self, op: &str) -> Result<()> {
-        if cuda_graph_htod_cache_enabled() {
-            let is_capturing = self.cuda_graph_capture_active();
-            if is_capturing {
-                crate::bail!(
-                    "{op} during CUDA graph capture: host/device copies are not \
-                     permitted while capturing (use param cache for kernel parameters)"
-                );
-            }
-        }
-        Ok(())
+        crate::dsl_graph_guard::check_cuda_capture_d2h(self.cuda_graph_capture_active(), op)
     }
 
     fn memcpy_htod_capture_cached<
@@ -402,6 +524,7 @@ impl CudaDevice {
     pub fn capture<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<(T, Graph)> {
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
         let _cache = self.enable_cuda_graph_htod_cache();
+        self.ensure_capture_const_slab()?;
         drop(f()?);
         self.stream.synchronize().w()?;
         self.stream
@@ -569,6 +692,7 @@ impl CudaDevice {
             seed_value: Arc::new(RwLock::new(299792458)),
             launches: Arc::new(AtomicU64::new(0)),
             graphs: Arc::new(AtomicU64::new(0)),
+            capture_const_slab: Arc::new(Mutex::new(None)),
         })
     }
 }

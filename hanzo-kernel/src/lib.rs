@@ -69,6 +69,7 @@ pub mod fuse;
 pub mod gdn;
 pub mod glu;
 pub mod grad;
+pub mod graph_contract;
 pub mod grouped_q4k;
 pub mod island;
 pub mod moe_grouped;

@@ -1994,9 +1994,9 @@ impl VulkanDevice {
             b
         };
         let _ = &idk;
-        let total = n_ids
-            .checked_mul(out_words)
-            .ok_or_else(|| crate::Error::Msg("vulkan: gather_qrows output overflows usize".into()))?;
+        let total = n_ids.checked_mul(out_words).ok_or_else(|| {
+            crate::Error::Msg("vulkan: gather_qrows output overflows usize".into())
+        })?;
         let out = self.alloc_u32(total + n_ids)?;
         let push = push_u32(&[
             rows as u32,
@@ -5195,7 +5195,8 @@ impl VulkanDevice {
         let total = num_tokens * n_streams * hidden;
         let out = self.alloc_f32(total)?;
         let dims = self.upload_u32(&[num_tokens as u32, n_streams as u32, hidden as u32])?;
-        let artifact = self.vk_dsl_name("hyper_combine_gated_f32", "hyper_combine_gated_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("hyper_combine_gated_f32", "hyper_combine_gated_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[x.buffer, y.buffer, gate.buffer, out.buffer, dims.buffer],
@@ -5241,7 +5242,8 @@ impl VulkanDevice {
         let r_act = self.alloc_f32(num_tokens * rank)?;
         let inj_gate = self.alloc_f32(num_tokens * n_streams)?;
         let dims = self.upload_u32(&[num_tokens as u32, rank as u32, n_streams as u32])?;
-        let artifact = self.vk_dsl_name("hyper_split_silu_inj_f32", "hyper_split_silu_inj_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("hyper_split_silu_inj_f32", "hyper_split_silu_inj_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[di.buffer, r_act.buffer, inj_gate.buffer, dims.buffer],
@@ -5384,7 +5386,8 @@ impl VulkanDevice {
             None => (experts.buffer, 0u32),
         };
         let dims = self.upload_u32(&[num_tokens as u32, topk as u32, hidden as u32, has_shared])?;
-        let artifact = self.vk_dsl_name("moe_weighted_combine_f32", "moe_weighted_combine_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("moe_weighted_combine_f32", "moe_weighted_combine_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5426,7 +5429,8 @@ impl VulkanDevice {
             head_dim as u32,
             half_rot as u32,
         ])?;
-        let artifact = self.vk_dsl_name("qk_norm_partial_rope_f32", "qk_norm_partial_rope_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("qk_norm_partial_rope_f32", "qk_norm_partial_rope_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5472,7 +5476,8 @@ impl VulkanDevice {
             u32::from(use_sigmoid),
             num_v_heads as u32,
         ])?;
-        let artifact = self.vk_dsl_name("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("gdn_decode_mixer_128_f32", "gdn_decode_mixer_128_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5582,7 +5587,8 @@ impl VulkanDevice {
     ) -> Result<VulkanStorage> {
         let out = self.alloc_u32(slots)?;
         let dims = self.upload_u32(&[anchor_token, slots as u32, top_k as u32, rank as u32])?;
-        let artifact = self.vk_dsl_name("dflash2_greedy_walk_f32", "dflash2_greedy_walk_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("dflash2_greedy_walk_f32", "dflash2_greedy_walk_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -5681,7 +5687,8 @@ impl VulkanDevice {
             x_vec as u32,
             n_tokens as u32,
         ])?;
-        let artifact = self.vk_dsl_name("qsa_gather_paged_kv_f32", "qsa_gather_paged_kv_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("qsa_gather_paged_kv_f32", "qsa_gather_paged_kv_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -6033,7 +6040,8 @@ impl VulkanDevice {
             bits as u32,
             act_mode,
         ])?;
-        let artifact = self.vk_dsl_name("moe_afq_gate_up_silu_f32", "moe_afq_gate_up_silu_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("moe_afq_gate_up_silu_f32", "moe_afq_gate_up_silu_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -6138,7 +6146,8 @@ impl VulkanDevice {
             bits as u32,
             u32::from(x_has_slot),
         ])?;
-        let artifact = self.vk_dsl_name("moe_afq_grouped_proj_f32", "moe_afq_grouped_proj_f32_p64")?;
+        let artifact =
+            self.vk_dsl_name("moe_afq_grouped_proj_f32", "moe_afq_grouped_proj_f32_p64")?;
         self.dispatch_dsl_tracked(
             artifact,
             &[
@@ -6756,6 +6765,70 @@ impl VulkanDevice {
         Ok((buf, mem))
     }
 
+    // Allocate a `STORAGE_BUFFER | TRANSFER_SRC | TRANSFER_DST` buffer guaranteed to be
+    // `HOST_VISIBLE | HOST_COHERENT` so metadata uploads during `VkGraph` command-graph capture
+    // write directly via `vkMapMemory` without invoking blocking `staged_upload` / `flush()` /
+    // `copy_buffer_blocking`. Sized to `pool_bucket(bytes)` so `VulkanStorage::drop` parks it in
+    // `pool.reserved` for the graph's lifetime and returns it cleanly to the matching pool bucket.
+    unsafe fn raw_storage_buffer_host_visible(
+        &self,
+        bytes: u64,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        let bytes = pool_bucket(bytes);
+        {
+            let mut pool = self.inner.bufpool.lock().unwrap();
+            if let Some(bucket) = pool.free.get_mut(&bytes) {
+                if let Some(pos) = bucket.iter().rposition(|p| p.host_visible) {
+                    let p = bucket.swap_remove(pos);
+                    pool.free_bytes = pool.free_bytes.saturating_sub(bytes);
+                    POOL_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok((p.buffer, p.memory));
+                }
+            }
+        }
+        POOL_FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        POOL_FRESH_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        let dev = self.dev();
+        let info = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buf = dev.create_buffer(&info, None).map_err(vkerr)?;
+        let req = dev.get_buffer_memory_requirements(buf);
+        let mp = &self.inner.mem_props;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let idx = match (0..mp.memory_type_count).find(|&i| {
+            (req.memory_type_bits & (1 << i)) != 0
+                && mp.memory_types[i as usize].property_flags.contains(host)
+        }) {
+            Some(i) => i,
+            None => {
+                dev.destroy_buffer(buf, None);
+                return Err(Error::Msg(
+                    "vulkan: no host-visible storage memory type for graph-capture metadata".into(),
+                ));
+            }
+        };
+        let mem = match dev.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(idx),
+            None,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                dev.destroy_buffer(buf, None);
+                return Err(vkerr(e));
+            }
+        };
+        dev.bind_buffer_memory(buf, mem, 0).map_err(vkerr)?;
+        Ok((buf, mem))
+    }
+
     // Copy `bytes` from `src[src_off..]` to `dst[dst_off..]` on a one-shot command buffer and block
     // until done. Uses the submitter's command pool + its fence. The submitter lock is held for the
     // whole copy so it can't interleave with a concurrent batch on the same `cmd`; callers flush
@@ -6770,6 +6843,7 @@ impl VulkanDevice {
     ) -> Result<()> {
         let dev = self.dev();
         let mut s = self.inner.submitter.lock().unwrap();
+        crate::dsl_graph_guard::check_vulkan_not_capturing(s.capturing, "copy_buffer_blocking")?;
         dev.reset_command_buffer(s.cmd, vk::CommandBufferResetFlags::empty())
             .map_err(vkerr)?;
         dev.begin_command_buffer(
@@ -6846,6 +6920,10 @@ impl VulkanDevice {
         if data.is_empty() {
             return Ok(());
         }
+        crate::dsl_graph_guard::check_vulkan_not_capturing(
+            self.is_graph_capturing(),
+            "staged_upload",
+        )?;
         self.flush()?;
         let dev = self.dev();
         let total = data.len() as u64;
@@ -6879,6 +6957,10 @@ impl VulkanDevice {
         if bytes == 0 {
             return Ok(Vec::new());
         }
+        crate::dsl_graph_guard::check_vulkan_not_capturing(
+            self.is_graph_capturing(),
+            "staged_readback",
+        )?;
         self.flush()?;
         let dev = self.dev();
         let chunk = bytes.min(Self::STAGE_CHUNK);
@@ -6939,6 +7021,7 @@ impl VulkanDevice {
         if n == 0 {
             return Ok(Vec::new());
         }
+        crate::dsl_graph_guard::check_vulkan_not_capturing(self.is_graph_capturing(), "read_f32")?;
         if !host_visible {
             let raw = self.staged_readback(buffer, (n * 4) as u64)?;
             let mut v = vec![0f32; n];
@@ -6999,6 +7082,7 @@ impl VulkanDevice {
         if n == 0 {
             return Ok(Vec::new());
         }
+        crate::dsl_graph_guard::check_vulkan_not_capturing(self.is_graph_capturing(), "read_u32")?;
         if !host_visible {
             let raw = self.staged_readback(buffer, (n * 4) as u64)?;
             let mut v = vec![0u32; n];
@@ -7114,8 +7198,7 @@ impl VulkanDevice {
                     && spirv_local_size_x(&spv)
                         .is_some_and(|lx| lx > 0 && lx % info.required_subgroup_size == 0)
                 {
-                    stage =
-                        stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+                    stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
                 }
                 stage = stage.push_next(info);
             }
@@ -7524,6 +7607,11 @@ impl VulkanDevice {
         self.inner.submitter.lock().unwrap().submits
     }
 
+    /// True while a `VkGraph` command-buffer capture is in flight on this device.
+    pub fn is_graph_capturing(&self) -> bool {
+        self.inner.submitter.lock().unwrap().capturing
+    }
+
     /// Begin capturing every subsequent dispatch into a dedicated, re-submittable command buffer --
     /// the decode command-graph. Any pending eager batch is flushed first so the capture buffer starts
     /// clean and independent. While the capture is in flight, `dispatch_outs` records into it and never
@@ -7560,6 +7648,24 @@ impl VulkanDevice {
             unsafe {
                 dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                     .map_err(vkerr)?;
+                // Make host writes performed before each `VkGraph::replay()` (e.g. token IDs and
+                // advancing `VkGraphAttn::set_seq_k` metadata) visible to the first compute shader.
+                let init_bar = [vk::MemoryBarrier::default()
+                    .src_access_mask(
+                        vk::AccessFlags::HOST_WRITE
+                            | vk::AccessFlags::SHADER_WRITE
+                            | vk::AccessFlags::SHADER_READ,
+                    )
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &init_bar,
+                    &[],
+                    &[],
+                );
             }
             s.graph_cmd = cmd;
             s.capturing = true;
@@ -7773,7 +7879,21 @@ impl VulkanDevice {
     }
 
     pub(crate) fn upload_f32(&self, data: &[f32]) -> Result<VulkanStorage> {
-        let s = self.alloc_f32(data.len())?;
+        let s = match crate::dsl_graph_guard::decide_vulkan_upload_path(self.is_graph_capturing()) {
+            crate::dsl_graph_guard::VulkanUploadPath::Standard => self.alloc_f32(data.len())?,
+            crate::dsl_graph_guard::VulkanUploadPath::CaptureHostVisibleDirectMap => {
+                let (buffer, memory) =
+                    unsafe { self.raw_storage_buffer_host_visible((data.len() * 4) as u64)? };
+                VulkanStorage {
+                    buffer,
+                    memory,
+                    count: data.len(),
+                    dtype: DType::F32,
+                    host_visible: true,
+                    device: self.clone(),
+                }
+            }
+        };
         unsafe { self.write_f32(s.buffer, s.memory, s.host_visible, data)? };
         Ok(s)
     }
@@ -7792,7 +7912,21 @@ impl VulkanDevice {
     }
 
     pub(crate) fn upload_u32(&self, data: &[u32]) -> Result<VulkanStorage> {
-        let s = self.alloc_u32(data.len())?;
+        let s = match crate::dsl_graph_guard::decide_vulkan_upload_path(self.is_graph_capturing()) {
+            crate::dsl_graph_guard::VulkanUploadPath::Standard => self.alloc_u32(data.len())?,
+            crate::dsl_graph_guard::VulkanUploadPath::CaptureHostVisibleDirectMap => {
+                let (buffer, memory) =
+                    unsafe { self.raw_storage_buffer_host_visible((data.len() * 4) as u64)? };
+                VulkanStorage {
+                    buffer,
+                    memory,
+                    count: data.len(),
+                    dtype: DType::U32,
+                    host_visible: true,
+                    device: self.clone(),
+                }
+            }
+        };
         unsafe { self.write_u32(s.buffer, s.memory, s.host_visible, data)? };
         Ok(s)
     }
@@ -8216,8 +8350,7 @@ impl BackendDevice for VulkanDevice {
             }
             let mut sg_ctrl_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
             if can_query_sg_control {
-                let mut f2 =
-                    vk::PhysicalDeviceFeatures2::default().push_next(&mut sg_ctrl_feat);
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut sg_ctrl_feat);
                 instance.get_physical_device_features2(pdev, &mut f2);
             }
             let sg_neg = negotiate_subgroup_size(
@@ -8734,6 +8867,10 @@ impl BackendDevice for VulkanDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
+        crate::dsl_graph_guard::check_vulkan_not_capturing(
+            self.is_graph_capturing(),
+            "synchronize",
+        )?;
         self.flush()?;
         unsafe { self.dev().device_wait_idle().map_err(vkerr) }
     }
@@ -13928,10 +14065,9 @@ fn vk_pipeline_cache_path(
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Some(
-        base.join("hanzo")
-            .join(format!("vk-pcache-{vendor_id:04x}-{device_id:04x}-{hex}.bin")),
-    )
+    Some(base.join("hanzo").join(format!(
+        "vk-pcache-{vendor_id:04x}-{device_id:04x}-{hex}.bin"
+    )))
 }
 
 fn encode_vk_pipeline_cache(
@@ -13999,9 +14135,11 @@ impl VulkanDevice {
         let Some(path) = self.inner.pipeline_cache_path.as_deref() else {
             return;
         };
-        let Ok(data) =
-            (unsafe { self.inner.device.get_pipeline_cache_data(self.inner.pipeline_cache) })
-        else {
+        let Ok(data) = (unsafe {
+            self.inner
+                .device
+                .get_pipeline_cache_data(self.inner.pipeline_cache)
+        }) else {
             return;
         };
         if data.is_empty() {
@@ -14091,12 +14229,7 @@ fn spirv_local_size_x(spv: &[u32]) -> Option<u32> {
     None
 }
 
-fn warn_unsupported_subgroup_once(
-    op: &str,
-    effective: u32,
-    native: u32,
-    required: Option<u32>,
-) {
+fn warn_unsupported_subgroup_once(op: &str, effective: u32, native: u32, required: Option<u32>) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         eprintln!(
@@ -14112,14 +14245,8 @@ mod subgroup_size_control_tests {
     #[test]
     fn negotiate_intel_arc_xe_8_and_16_pin_to_32() {
         for native in [8u32, 16u32] {
-            let neg = negotiate_subgroup_size(
-                native,
-                true,
-                true,
-                8,
-                32,
-                vk::ShaderStageFlags::COMPUTE,
-            );
+            let neg =
+                negotiate_subgroup_size(native, true, true, 8, 32, vk::ShaderStageFlags::COMPUTE);
             assert_eq!(
                 neg,
                 SubgroupNegotiation {
@@ -14130,14 +14257,8 @@ mod subgroup_size_control_tests {
                 }
             );
         }
-        let neg_no_full = negotiate_subgroup_size(
-            16,
-            true,
-            false,
-            8,
-            32,
-            vk::ShaderStageFlags::COMPUTE,
-        );
+        let neg_no_full =
+            negotiate_subgroup_size(16, true, false, 8, 32, vk::ShaderStageFlags::COMPUTE);
         assert_eq!(neg_no_full.effective_subgroup_size, 32);
         assert_eq!(neg_no_full.required_subgroup_size, Some(32));
         assert!(!neg_no_full.require_full_subgroups);
@@ -14146,14 +14267,8 @@ mod subgroup_size_control_tests {
     #[test]
     fn negotiate_nvidia_32_and_amd_32_64_keep_native() {
         for native in [32u32, 64u32] {
-            let neg = negotiate_subgroup_size(
-                native,
-                true,
-                true,
-                32,
-                64,
-                vk::ShaderStageFlags::COMPUTE,
-            );
+            let neg =
+                negotiate_subgroup_size(native, true, true, 32, 64, vk::ShaderStageFlags::COMPUTE);
             assert_eq!(
                 neg,
                 SubgroupNegotiation {
@@ -14168,47 +14283,22 @@ mod subgroup_size_control_tests {
 
     #[test]
     fn negotiate_wave64_fallback_and_unsupported_device() {
-        let neg64 = negotiate_subgroup_size(
-            16,
-            true,
-            true,
-            64,
-            64,
-            vk::ShaderStageFlags::COMPUTE,
-        );
+        let neg64 = negotiate_subgroup_size(16, true, true, 64, 64, vk::ShaderStageFlags::COMPUTE);
         assert_eq!(neg64.effective_subgroup_size, 64);
         assert_eq!(neg64.required_subgroup_size, Some(64));
 
-        let neg_no_ext = negotiate_subgroup_size(
-            16,
-            false,
-            false,
-            8,
-            32,
-            vk::ShaderStageFlags::COMPUTE,
-        );
+        let neg_no_ext =
+            negotiate_subgroup_size(16, false, false, 8, 32, vk::ShaderStageFlags::COMPUTE);
         assert_eq!(neg_no_ext.effective_subgroup_size, 16);
         assert_eq!(neg_no_ext.required_subgroup_size, None);
 
-        let neg_no_compute = negotiate_subgroup_size(
-            16,
-            true,
-            true,
-            8,
-            32,
-            vk::ShaderStageFlags::FRAGMENT,
-        );
+        let neg_no_compute =
+            negotiate_subgroup_size(16, true, true, 8, 32, vk::ShaderStageFlags::FRAGMENT);
         assert_eq!(neg_no_compute.effective_subgroup_size, 16);
         assert_eq!(neg_no_compute.required_subgroup_size, None);
 
-        let neg_small = negotiate_subgroup_size(
-            8,
-            true,
-            true,
-            8,
-            16,
-            vk::ShaderStageFlags::COMPUTE,
-        );
+        let neg_small =
+            negotiate_subgroup_size(8, true, true, 8, 16, vk::ShaderStageFlags::COMPUTE);
         assert_eq!(neg_small.effective_subgroup_size, 8);
         assert_eq!(neg_small.required_subgroup_size, None);
     }
@@ -14272,7 +14362,10 @@ mod subgroup_size_control_tests {
         ))
         .unwrap();
         let lx_1d = spirv_local_size_x(&spv_1d).expect("LocalSize present in mul_sigmoid_f32");
-        assert!(lx_1d > 0 && lx_1d % 32 == 0, "expected multiple of 32, got {lx_1d}");
+        assert!(
+            lx_1d > 0 && lx_1d % 32 == 0,
+            "expected multiple of 32, got {lx_1d}"
+        );
 
         let spv_2d =
             ash::util::read_spv(&mut std::io::Cursor::new(kernel_spv("bmm").unwrap())).unwrap();
