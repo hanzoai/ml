@@ -76,6 +76,7 @@ pub mod optim;
 pub mod packed;
 pub mod place;
 pub mod ple_ngram;
+pub mod pq2_pack17;
 pub mod rope;
 pub mod route;
 pub mod zen6;
