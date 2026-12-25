@@ -1,6 +1,6 @@
 use crate::source::{
     AFFINE, BACKWARD, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT, OPTIM,
-    QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
+    PQ2_PREFILL, QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
 };
 use crate::utils::get_env_bool;
 use crate::{
@@ -96,6 +96,7 @@ impl Kernels {
             Source::Indexing => INDEXING,
             Source::MlxSort => MLX_SORT,
             Source::Optim => OPTIM,
+            Source::Pq2Prefill => PQ2_PREFILL,
             Source::Quantized => QUANTIZED,
             Source::Random => RANDOM,
             Source::Reduce => REDUCE,

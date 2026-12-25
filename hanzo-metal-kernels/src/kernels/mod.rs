@@ -8,6 +8,7 @@ pub mod indexing;
 mod macros;
 pub mod mlx_gemm;
 pub mod optim;
+pub mod pq2_prefill;
 pub mod quantized;
 pub mod random;
 pub mod reduce;
@@ -23,6 +24,10 @@ pub use convolution::*;
 pub use fill::*;
 pub use indexing::*;
 pub use mlx_gemm::{call_mlx_gemm, call_mlx_gemv, GemmDType};
+pub use pq2_prefill::{
+    call_pq2_ptq1_prefill_mm, pq2_prefill_kernel_name, pq2_prefill_swizzle_log,
+    pq2_prefill_tile_bm, TernaryPrefillDType,
+};
 pub use quantized::{
     call_quantized_get_rows, call_quantized_matmul_mm_t, call_quantized_matmul_mm_t_offset,
     call_quantized_matmul_mv_t, call_quantized_matmul_mv_t_offset, GgmlDType,
