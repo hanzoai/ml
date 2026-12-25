@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "rocm-miopen")]
 use super::wrappers::SendSyncMIOpenHandle;
 use super::wrappers::{
-    capturing, DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng, SendSyncRocblasHandle,
-    SendSyncStream, Staging,
+    capturing, DevicePool, GraphBuffers, SendSyncDeviceMemory, SendSyncPseudoRng,
+    SendSyncRocblasHandle, SendSyncStream, Staging,
 };
 use super::{Affine, RocmError, RocmStorage, RocmStorageSlice};
 use rocm_rs::hip::Device as HipDevice;
@@ -94,6 +94,8 @@ pub struct Graph {
     exec: rocm_rs::hip::bindings::hipGraphExec_t,
     stream: Arc<SendSyncStream>,
     lock: Mutex<()>,
+    /// Last: fields drop after the graph is destroyed.
+    _buffers: GraphBuffers,
 }
 
 // SAFETY: HIP allows a graph on any thread once calls on it are serialized; `lock` does.
@@ -116,6 +118,8 @@ impl Graph {
 impl Drop for Graph {
     fn drop(&mut self) {
         use rocm_rs::hip::bindings as hip;
+        // A replay may still be running, and its buffers are recycled next.
+        let _ = self.stream.synchronize();
         unsafe {
             hip::hipGraphExecDestroy(self.exec);
             hip::hipGraphDestroy(self.graph);
@@ -182,7 +186,7 @@ impl RocmDevice {
         drop(f()?);
         self.synchronize()?;
         let stream = self.stream.as_raw();
-        self.begin_graph_capture_scope();
+        let buffers = self.graph_buffers();
         let begun = unsafe {
             hip::hipStreamBeginCapture(
                 stream,
@@ -195,9 +199,17 @@ impl RocmDevice {
         };
         let mut graph = std::ptr::null_mut();
         let ended = unsafe { hip::hipStreamEndCapture(stream, &mut graph) };
-        self.end_graph_capture_scope();
+        buffers.close();
         check(begun)?;
-        let out = out?;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                if !graph.is_null() {
+                    unsafe { hip::hipGraphDestroy(graph) };
+                }
+                return Err(e);
+            }
+        };
         check(ended)?;
         let mut exec = std::ptr::null_mut();
         let made = unsafe {
@@ -220,6 +232,7 @@ impl RocmDevice {
                 exec,
                 stream: self.stream.clone(),
                 lock: Mutex::new(()),
+                _buffers: buffers,
             },
         ))
     }
@@ -396,26 +409,12 @@ impl RocmDevice {
             .map_err(|e| crate::Error::Msg(format!("Synchronize failed: {}", e)))
     }
 
-    /// Open a hipGraph-capture reservation scope on the caching pool. Buffers
-    /// allocated while the scope is open are reserved (never recycled) on Drop so
-    /// the captured graph's device pointers can never be handed to a later
-    /// allocation — preventing the stale-replay corruption. Must be paired with
-    /// [`Self::end_graph_capture_scope`]. See `wrappers::PoolInner`.
-    pub fn begin_graph_capture_scope(&self) {
-        if let Ok(mut inner) = self.pool.lock() {
-            inner.begin_capture();
-        }
+    /// Start collecting the buffers of the graph about to be captured. See [`GraphBuffers`].
+    pub fn graph_buffers(&self) -> GraphBuffers {
+        GraphBuffers::open(&self.pool)
     }
 
-    /// Close a hipGraph-capture reservation scope opened by
-    /// [`Self::begin_graph_capture_scope`].
-    pub fn end_graph_capture_scope(&self) {
-        if let Ok(mut inner) = self.pool.lock() {
-            inner.end_capture();
-        }
-    }
-
-    /// True while a hipGraph-capture reservation scope is open on this device.
+    /// True while a hipGraph capture is in flight on this device.
     pub(crate) fn is_graph_capturing(&self) -> bool {
         super::wrappers::capturing(&self.pool)
     }

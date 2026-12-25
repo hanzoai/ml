@@ -81,15 +81,16 @@ pub fn class_bytes(size: usize) -> usize {
 /// - Evicted pointers are returned to the caller so `hipFree` runs outside the
 ///   pool `Mutex`.
 ///
-/// # hipGraph capture reservation (`capture_depth`)
+/// # hipGraph captures
 ///
 /// A captured decode forward bakes the *device pointer* of every output buffer
 /// into the graph's kernel nodes. After capture those buffers are normally
 /// dropped back into the freelist and handed out to later eager allocations —
 /// but the graph still writes to / reads from those exact pointers on every
-/// replay. While `capture_depth > 0`, every buffer allocated from the pool is
-/// permanently recorded in `reserved` on Drop (neither freed nor recycled) so
-/// no later allocation can ever alias a captured graph's storage.
+/// replay. A buffer allocated during a capture therefore carries that capture's
+/// id, and one dropped while the capture's graph still exists is parked instead
+/// of recycled. [`PoolInner::retire`] ends the graph's claim: what it parked
+/// returns to the pool, and what is still held returns on its own Drop.
 pub struct PoolInner {
     /// capacity in bytes -> idle `(ptr, tick)` pairs ordered oldest..newest.
     free: HashMap<usize, VecDeque<(usize, u64)>>,
@@ -101,10 +102,13 @@ pub struct PoolInner {
     total_cached_bytes: usize,
     /// Hard cap on `total_cached_bytes` (`0` disables caching).
     max_cached_bytes: usize,
-    /// Number of nested in-flight hipGraph captures.
-    capture_depth: usize,
-    /// Device pointers reserved by captures (kept out of the freelist forever).
-    reserved: Vec<usize>,
+    /// Captures in flight, innermost last.
+    capturing: Vec<u64>,
+    /// Next capture id.
+    next_capture: u64,
+    /// Capture id -> `(capacity, ptr)` dropped since. A capture has an entry for
+    /// as long as its graph can be replayed.
+    parked: HashMap<u64, Vec<(usize, usize)>>,
 }
 
 impl Default for PoolInner {
@@ -122,8 +126,9 @@ impl PoolInner {
             next_tick: 0,
             total_cached_bytes: 0,
             max_cached_bytes,
-            capture_depth: 0,
-            reserved: Vec::new(),
+            capturing: Vec::new(),
+            next_capture: 0,
+            parked: HashMap::new(),
         }
     }
 
@@ -140,19 +145,42 @@ impl PoolInner {
 
     /// True while a hipGraph capture scope is open on this pool.
     pub fn is_capturing(&self) -> bool {
-        self.capture_depth > 0
+        !self.capturing.is_empty()
     }
 
-    /// Enter a hipGraph capture scope: every buffer allocated from this pool
-    /// while the scope is open is reserved (leaked) on Drop instead of being
-    /// recycled, so the captured graph's device pointers are never reused.
-    pub fn begin_capture(&mut self) {
-        self.capture_depth += 1;
+    /// The innermost capture in flight: the one a buffer allocated now belongs to.
+    pub fn capture(&self) -> Option<u64> {
+        self.capturing.last().copied()
     }
 
-    /// Leave a hipGraph capture scope.
-    pub fn end_capture(&mut self) {
-        self.capture_depth = self.capture_depth.saturating_sub(1);
+    /// Start a capture. Its buffers stay out of the freelist until [`Self::retire`].
+    pub fn begin_capture(&mut self) -> u64 {
+        let id = self.next_capture;
+        self.next_capture += 1;
+        self.capturing.push(id);
+        self.parked.insert(id, Vec::new());
+        id
+    }
+
+    /// Stop recording: buffers allocated from here on do not belong to capture `id`.
+    pub fn end_capture(&mut self, id: u64) {
+        self.capturing.retain(|&c| c != id);
+    }
+
+    /// Capture `id` has no graph any more: recycle what it parked. The caller
+    /// frees what comes back outside the lock.
+    pub fn retire(&mut self, id: u64) -> Vec<usize> {
+        self.end_capture(id);
+        let mut out = Vec::new();
+        for (capacity, ptr) in self.parked.remove(&id).unwrap_or_default() {
+            out.append(&mut self.release(capacity, ptr, None));
+        }
+        out
+    }
+
+    /// Bytes parked for graphs that can still be replayed.
+    pub fn parked_bytes(&self) -> usize {
+        self.parked.values().flatten().map(|&(cap, _)| cap).sum()
     }
 
     /// Pop the most recently released idle buffer of exact `capacity`, if any.
@@ -176,21 +204,17 @@ impl PoolInner {
     /// Return `ptr` (of size `capacity`) to the pool, returning any pointers
     /// that must be freed by the caller outside the lock (in LRU eviction order).
     ///
-    /// - Capture-reserved pointers are permanently parked in `reserved`.
+    /// - A pointer allocated in `capture` is parked while that capture's graph exists.
     /// - When `max_cached_bytes == 0` or `capacity > max_cached_bytes`, `ptr` is
     ///   returned immediately for `hipFree` without evicting smaller hot buffers.
     /// - Otherwise, the oldest entries are evicted until `total_cached_bytes + capacity
     ///   <= max_cached_bytes` (and per-size count stays within [`MAX_POOLED_PER_SIZE`]).
-    pub fn release(&mut self, capacity: usize, ptr: usize, capture_reserved: bool) -> Vec<usize> {
+    pub fn release(&mut self, capacity: usize, ptr: usize, capture: Option<u64>) -> Vec<usize> {
         if ptr == 0 {
             return Vec::new();
         }
-        if capture_reserved {
-            // This pointer was baked into an in-flight hipGraph capture.
-            // Reserve it permanently (never freed, never recycled) so no
-            // later allocation can alias the graph's captured storage and
-            // corrupt a replay.
-            self.reserved.push(ptr);
+        if let Some(parked) = capture.and_then(|id| self.parked.get_mut(&id)) {
+            parked.push((capacity, ptr));
             return Vec::new();
         }
         if capacity == 0 || self.max_cached_bytes == 0 || capacity > self.max_cached_bytes {
@@ -276,11 +300,11 @@ pub fn release_with<F: FnMut(usize)>(
     pool: &Mutex<PoolInner>,
     capacity: usize,
     ptr: usize,
-    capture_reserved: bool,
+    capture: Option<u64>,
     mut free_fn: F,
 ) {
     let to_free = match pool.lock() {
-        Ok(mut inner) => inner.release(capacity, ptr, capture_reserved),
+        Ok(mut inner) => inner.release(capacity, ptr, capture),
         Err(_) => {
             if ptr != 0 {
                 free_fn(ptr);
@@ -290,6 +314,18 @@ pub fn release_with<F: FnMut(usize)>(
     };
     for evicted in to_free {
         free_fn(evicted);
+    }
+}
+
+/// Retire capture `id` and invoke `free_fn` on every pointer the pool has no
+/// room for AFTER releasing the pool `Mutex`.
+pub fn retire_with<F: FnMut(usize)>(pool: &Mutex<PoolInner>, id: u64, mut free_fn: F) {
+    let freed = pool
+        .lock()
+        .map(|mut inner| inner.retire(id))
+        .unwrap_or_default();
+    for ptr in freed {
+        free_fn(ptr);
     }
 }
 
@@ -387,7 +423,7 @@ mod tests {
             }
 
             for (class, ptr) in live {
-                release_with(&pool, class, ptr, false, |evicted_ptr| {
+                release_with(&pool, class, ptr, None, |evicted_ptr| {
                     // Verify lock is NOT held while invoking the free callback.
                     assert!(pool.try_lock().is_ok());
                     freed.push(evicted_ptr);
@@ -410,25 +446,25 @@ mod tests {
         let mut freed = Vec::new();
 
         // Fill pool: A(100) at tick 0, B(100) at tick 1, C(100) at tick 2.
-        release_with(&pool, 100, 1, false, |p| freed.push(p));
-        release_with(&pool, 100, 2, false, |p| freed.push(p));
-        release_with(&pool, 100, 3, false, |p| freed.push(p));
+        release_with(&pool, 100, 1, None, |p| freed.push(p));
+        release_with(&pool, 100, 2, None, |p| freed.push(p));
+        release_with(&pool, 100, 3, None, |p| freed.push(p));
         assert!(freed.is_empty());
         assert_eq!(pool.lock().unwrap().total_cached_bytes(), 300);
 
         // Reuse C (MRU in size-100 bucket) and release a distinct size-50 buffer D,
         // then release C back so recency order becomes: A(oldest), B, D, C(newest).
         assert_eq!(pool.lock().unwrap().acquire(100), Some(3));
-        release_with(&pool, 50, 4, false, |p| freed.push(p));
+        release_with(&pool, 50, 4, None, |p| freed.push(p));
         assert!(freed.is_empty()); // 200 + 50 <= 300
-        release_with(&pool, 100, 3, false, |p| freed.push(p));
+        release_with(&pool, 100, 3, None, |p| freed.push(p));
         // 250 + 100 = 350 > 300 -> must evict A (ptr 1), oldest globally!
         assert_eq!(freed, vec![1]);
         assert_invariants(&pool.lock().unwrap());
 
         // Now cached: B(100, tick 1), D(50, tick 3), C(100, tick 4) => total 250.
         // Release E(200): 250 + 200 = 450 > 300 -> must evict B(100) then D(50) in exact LRU order!
-        release_with(&pool, 200, 5, false, |p| freed.push(p));
+        release_with(&pool, 200, 5, None, |p| freed.push(p));
         assert_eq!(freed, vec![1, 2, 4]);
         assert_eq!(freed.len(), 3);
         {
@@ -449,13 +485,13 @@ mod tests {
         let pool = Mutex::new(PoolInner::with_max_bytes(1024));
         let mut freed = Vec::new();
 
-        release_with(&pool, 512, 10, false, |p| freed.push(p));
-        release_with(&pool, 512, 20, false, |p| freed.push(p));
+        release_with(&pool, 512, 10, None, |p| freed.push(p));
+        release_with(&pool, 512, 20, None, |p| freed.push(p));
         assert!(freed.is_empty());
         assert_eq!(pool.lock().unwrap().total_cached_bytes(), 1024);
 
         // Oversized buffer (2048 > 1024) must be freed immediately and leave both hot 512B buffers intact.
-        release_with(&pool, 2048, 99, false, |p| freed.push(p));
+        release_with(&pool, 2048, 99, None, |p| freed.push(p));
         assert_eq!(freed, vec![99]);
         {
             let inner = pool.lock().unwrap();
@@ -476,7 +512,7 @@ mod tests {
 
         for (i, size) in [64usize, 4096, 1 << 20, 8 << 20].into_iter().enumerate() {
             let ptr = (i + 1) * 0x1000;
-            release_with(&pool, size, ptr, false, |p| freed.push(p));
+            release_with(&pool, size, ptr, None, |p| freed.push(p));
             assert_eq!(pool.lock().unwrap().acquire(size), None);
             assert_eq!(pool.lock().unwrap().total_cached_bytes(), 0);
             assert_invariants(&pool.lock().unwrap());
@@ -489,8 +525,8 @@ mod tests {
         let mut pool = PoolInner::with_max_bytes(16 << 20);
         assert_eq!(pool.acquire(4096), None);
 
-        assert!(pool.release(4096, 0xA000, false).is_empty());
-        assert!(pool.release(4096, 0xB000, false).is_empty());
+        assert!(pool.release(4096, 0xA000, None).is_empty());
+        assert!(pool.release(4096, 0xB000, None).is_empty());
         assert_eq!(pool.total_cached_bytes(), 8192);
 
         // Exact size hit pops MRU buffer first without allocating or freeing.
@@ -506,38 +542,95 @@ mod tests {
     fn per_size_cap_evicts_oldest_in_class() {
         let mut pool = PoolInner::with_max_bytes(usize::MAX / 2);
         for i in 1..=MAX_POOLED_PER_SIZE {
-            assert!(pool.release(128, i, false).is_empty());
+            assert!(pool.release(128, i, None).is_empty());
         }
         assert_eq!(pool.total_cached_bytes(), MAX_POOLED_PER_SIZE * 128);
 
         // Releasing one more buffer of the same size evicts the oldest (ptr 1).
-        assert_eq!(pool.release(128, 999, false), vec![1]);
+        assert_eq!(pool.release(128, 999, None), vec![1]);
         assert_eq!(pool.total_cached_bytes(), MAX_POOLED_PER_SIZE * 128);
         assert_invariants(&pool);
     }
 
     #[test]
-    fn capture_reserved_never_freed_or_recycled() {
-        let mut pool = PoolInner::with_max_bytes(0);
-        pool.begin_capture();
-        assert!(pool.is_capturing());
-        // Even with max_cached_bytes == 0, a capture-reserved buffer is kept in `reserved`.
-        assert!(pool.release(4096, 0xDEAD, true).is_empty());
+    fn a_graph_keeps_its_buffers_until_it_is_retired() {
+        let mut pool = PoolInner::with_max_bytes(1 << 20);
+        let id = pool.begin_capture();
+        assert_eq!(pool.capture(), Some(id));
+        pool.end_capture(id);
+        assert!(!pool.is_capturing());
+
+        // Dropped after the capture, while the graph can still be replayed.
+        assert!(pool.release(4096, 0xA, Some(id)).is_empty());
         assert_eq!(pool.acquire(4096), None);
-        assert_eq!(pool.total_cached_bytes(), 0);
-        assert_eq!(pool.reserved, vec![0xDEAD]);
-        pool.end_capture();
+        assert_eq!(pool.parked_bytes(), 4096);
+
+        assert!(pool.retire(id).is_empty());
+        assert_eq!(pool.parked_bytes(), 0);
+        assert_eq!(pool.acquire(4096), Some(0xA));
+
+        // A buffer that outlives the graph is recycled on its own drop.
+        assert!(pool.release(8192, 0xB, Some(id)).is_empty());
+        assert_eq!(pool.acquire(8192), Some(0xB));
+        assert_invariants(&pool);
+    }
+
+    #[test]
+    fn retiring_one_graph_leaves_the_others_buffers_alone() {
+        let mut pool = PoolInner::with_max_bytes(0);
+        let old = pool.begin_capture();
+        pool.end_capture(old);
+        let new = pool.begin_capture();
+        assert!(pool.release(4096, 0xA, Some(old)).is_empty());
+        assert!(pool.release(4096, 0xB, Some(new)).is_empty());
+
+        // The pool holds nothing idle here, so a retired buffer goes to the driver.
+        assert_eq!(pool.retire(old), vec![0xA]);
+        assert_eq!(pool.capture(), Some(new));
+        assert_eq!(pool.parked_bytes(), 4096);
+        assert_eq!(pool.retire(new), vec![0xB]);
         assert!(!pool.is_capturing());
         assert_invariants(&pool);
     }
 
     #[test]
+    fn memory_is_bounded_by_the_graphs_that_exist() {
+        const LIVE: usize = 32;
+        const BUFFERS: usize = 100;
+        let mut pool = PoolInner::with_max_bytes(DEFAULT_POOL_MAX_BYTES);
+        let mut graphs = VecDeque::new();
+        let mut mallocs = 0usize;
+        for _ in 0..500 {
+            let id = pool.begin_capture();
+            let bufs: Vec<usize> = (0..BUFFERS)
+                .map(|_| {
+                    pool.acquire(1 << 20).unwrap_or_else(|| {
+                        mallocs += 1;
+                        mallocs
+                    })
+                })
+                .collect();
+            for ptr in bufs {
+                assert!(pool.release(1 << 20, ptr, pool.capture()).is_empty());
+            }
+            pool.end_capture(id);
+            graphs.push_back(id);
+            if graphs.len() > LIVE {
+                pool.retire(graphs.pop_front().unwrap());
+            }
+            assert!(pool.parked_bytes() <= (LIVE * BUFFERS) << 20);
+        }
+        assert_invariants(&pool);
+        assert!(pool.total_cached_bytes() <= BUFFERS << 20);
+    }
+
+    #[test]
     fn trim_evicts_largest_classes_first_and_releases_lock_before_free() {
         let pool = Mutex::new(PoolInner::with_max_bytes(10_000));
-        release_with(&pool, 100, 1, false, |_| panic!("unexpected free"));
-        release_with(&pool, 1000, 2, false, |_| panic!("unexpected free"));
-        release_with(&pool, 4000, 3, false, |_| panic!("unexpected free"));
-        release_with(&pool, 1000, 4, false, |_| panic!("unexpected free"));
+        release_with(&pool, 100, 1, None, |_| panic!("unexpected free"));
+        release_with(&pool, 1000, 2, None, |_| panic!("unexpected free"));
+        release_with(&pool, 4000, 3, None, |_| panic!("unexpected free"));
+        release_with(&pool, 1000, 4, None, |_| panic!("unexpected free"));
 
         let mut freed = Vec::new();
         trim_with(&pool, 1100, |ptr| {

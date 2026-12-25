@@ -273,7 +273,7 @@ static ROCM_DSL_U32_VEC_CACHE: OnceLock<Mutex<U32VecCache>> = OnceLock::new();
 static ROCM_DSL_F32_VEC_CACHE: OnceLock<Mutex<F32VecCache>> = OnceLock::new();
 // Entries ever referenced while a hipGraph capture scope is open MUST never be evicted by
 // `guard.clear()`: a graph bakes their raw device pointers directly into kernel argument lists,
-// so dropping an entry that was originally allocated during eager warmup (`capture_reserved == false`)
+// so dropping an entry that was originally allocated during eager warmup (not part of the capture)
 // returns its pointer to `PoolInner::free`, where a later allocation overwrites the kernel metadata
 // and triggers `hipErrorLaunchFailure (719)` / GPU hang on graph replay.
 static ROCM_DSL_U32_GRAPH_PINNED: OnceLock<Mutex<U32VecCache>> = OnceLock::new();
@@ -2379,7 +2379,7 @@ mod graph_pin_tests {
         let Ok(dev) = RocmDevice::new(0) else {
             return Ok(());
         };
-        // 1. Warmup allocation BEFORE capture scope (`capture_reserved == false`).
+        // 1. Warmup allocation before the capture.
         let u32_key = [1u32, 16, 128, 0xCAFE_BABE];
         let f32_key = [0.08838835f32, 0.0f32, 1.25f32];
         let u32_warm = dev.dsl_const_u32_slice(&u32_key)?;
@@ -2390,14 +2390,15 @@ mod graph_pin_tests {
         drop(f32_warm);
 
         // 2. Hit both entries during a hipGraph capture scope -> must pin them permanently.
-        dev.begin_graph_capture_scope();
+        let graph = dev.graph_buffers();
         let u32_cap = dev.dsl_const_u32_slice(&u32_key)?;
         let f32_cap = dev.dsl_const_f32_slice(&f32_key)?;
         assert_eq!(u32_cap.as_ptr() as usize, u32_ptr);
         assert_eq!(f32_cap.as_ptr() as usize, f32_ptr);
         drop(u32_cap);
         drop(f32_cap);
-        dev.end_graph_capture_scope();
+        graph.close();
+        drop(graph);
 
         // 3. Churn >2048 u32 keys and >512 f32 keys to force `guard.clear()` on both caches.
         for i in 0u32..2100 {
