@@ -20,7 +20,7 @@ mod wrappers;
 use device::GroupedQ4kKernel;
 pub use device::{DeviceId, Graph, RocmDevice, Timer};
 pub use error::{RocmError, WrapErr};
-pub use wrappers::SendSyncDeviceMemory;
+pub use wrappers::{GraphBuffers, SendSyncDeviceMemory};
 pub mod utils;
 
 pub enum RocmStorageSlice {

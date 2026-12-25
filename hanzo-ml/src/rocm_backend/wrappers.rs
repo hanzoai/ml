@@ -8,7 +8,7 @@ use rocm_rs::hip::{bindings, DeviceMemory, Stream};
 use rocm_rs::miopen::Handle;
 use rocm_rs::rocrand::PseudoRng;
 
-use crate::rocm_pool::{class_bytes, release_with, trim_with};
+use crate::rocm_pool::{class_bytes, release_with, retire_with, trim_with};
 pub use crate::rocm_pool::{PoolInner, POOL_IDLE_BYTES};
 
 pub type DevicePool = Arc<Mutex<PoolInner>>;
@@ -16,6 +16,43 @@ pub type DevicePool = Arc<Mutex<PoolInner>>;
 /// True while a hipGraph capture is in flight on this pool's device.
 pub fn capturing(pool: &DevicePool) -> bool {
     pool.lock().map(|p| p.is_capturing()).unwrap_or(false)
+}
+
+/// The device buffers one graph is captured with. A graph replays on their fixed addresses, so
+/// its owner holds this beside the graph and drops it after destroying the graph: the buffers
+/// then go back to the pool.
+pub struct GraphBuffers {
+    pool: DevicePool,
+    id: u64,
+}
+
+impl GraphBuffers {
+    /// Every buffer allocated on this pool until [`Self::close`] belongs to the graph.
+    pub fn open(pool: &DevicePool) -> Self {
+        let id = pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_capture();
+        Self {
+            pool: pool.clone(),
+            id,
+        }
+    }
+
+    /// The capture has ended.
+    pub fn close(&self) {
+        if let Ok(mut inner) = self.pool.lock() {
+            inner.end_capture(self.id);
+        }
+    }
+}
+
+impl Drop for GraphBuffers {
+    fn drop(&mut self) {
+        retire_with(&self.pool, self.id, |ptr| unsafe {
+            let _ = bindings::hipFree(ptr as *mut std::ffi::c_void);
+        });
+    }
 }
 
 /// Pinned host ring that uploads pass through. A pageable `hipMemcpy` holds the host until the
@@ -188,10 +225,8 @@ pub struct SendSyncDeviceMemory<T> {
     /// Bytes allocated: the pool's class for `size`, which is what the freelist is keyed by.
     capacity: usize,
     pool: Option<DevicePool>,
-    /// True when this buffer was allocated while a hipGraph capture was in
-    /// flight: on Drop it is reserved (leaked) rather than recycled so the
-    /// captured graph's pointer is never handed to another tensor.
-    capture_reserved: bool,
+    /// The hipGraph capture this buffer was allocated in: its address belongs to that graph.
+    capture: Option<u64>,
     phantom: PhantomData<T>,
 }
 
@@ -213,17 +248,17 @@ impl<T> SendSyncDeviceMemory<T> {
                 size: 0,
                 capacity: 0,
                 pool,
-                capture_reserved: false,
+                capture: None,
                 phantom: PhantomData,
             });
         }
         // Whether a hipGraph capture is in flight. Read under the same lock we use
         // to pop a free buffer so the decision is consistent with the pool state.
-        let mut capture_reserved = false;
+        let mut capture = None;
         let mut capacity = size;
         if let Some(p) = &pool {
             if let Ok(mut inner) = p.lock() {
-                capture_reserved = inner.is_capturing();
+                capture = inner.capture();
                 if size <= inner.max_cached_bytes() {
                     capacity = class_bytes(size);
                     if let Some(raw) = inner.acquire(capacity) {
@@ -232,7 +267,7 @@ impl<T> SendSyncDeviceMemory<T> {
                             size,
                             capacity,
                             pool: pool.clone(),
-                            capture_reserved,
+                            capture,
                             phantom: PhantomData,
                         });
                     }
@@ -257,7 +292,7 @@ impl<T> SendSyncDeviceMemory<T> {
             size,
             capacity,
             pool,
-            capture_reserved,
+            capture,
             phantom: PhantomData,
         })
     }
@@ -274,7 +309,7 @@ impl<T> SendSyncDeviceMemory<T> {
             size,
             capacity: size,
             pool: None,
-            capture_reserved: false,
+            capture: None,
             phantom: PhantomData,
         }
     }
@@ -430,13 +465,7 @@ impl<T> Drop for SendSyncDeviceMemory<T> {
             let _ = bindings::hipFree(ptr as *mut std::ffi::c_void);
         };
         if let Some(p) = &self.pool {
-            release_with(
-                p,
-                self.capacity,
-                self.ptr as usize,
-                self.capture_reserved,
-                free_ptr,
-            );
+            release_with(p, self.capacity, self.ptr as usize, self.capture, free_ptr);
         } else {
             free_ptr(self.ptr as usize);
         }
