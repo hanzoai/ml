@@ -50,6 +50,8 @@ Metal / CUDA / ROCm / Vulkan). Backend source under `hanzo-ml` is either **gener
 `kernel-gen` or a **named hand fallback with a measured reason**. Never ship a hand port of a DSL
 kernel. Per-backend speed comes from DSL schedules (`tune::Space`) and `island!` arms, not from
 forked operator logic. If the DSL or CubeCL cannot express or compile something, fix the compiler.
+- **CPU hand fallbacks:** `cpu::rowdot` (f32 linear projections) and `cpu::vmath` (`exp`, GELU) on
+  x86-64; the measured reason is in each module's header.
 - **Generate:** `cd hanzo-kernel && cargo run --release --features metal --bin kernel-gen --
   --target metal --out ../hanzo-ml/src/metal/dsl`. It captures the source the runtime itself
   compiled (`CUBECL_DEBUG_LOG`) and canonicalizes cubecl-cpp's hash-ordered local declarations.

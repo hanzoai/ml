@@ -3,6 +3,7 @@
 pub mod erf;
 pub(crate) mod features;
 pub mod kernels;
+pub mod vmath;
 
 #[allow(unused)]
 trait Cpu {
@@ -65,6 +66,9 @@ use half::{bf16, f16};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod avx;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod rowdot;
 
 #[cfg(target_arch = "wasm32")]
 #[cfg(target_feature = "simd128")]
