@@ -107,8 +107,17 @@ impl Kernels {
         }
     }
 
-    /// Load the give library from its [`source`].
-    /// If this has been previously loaded it will just fetch it from cache.
+    /// Returns `true` when `hanzo-metal-kernels` embedded precompiled `.metallib` archives
+    /// at build time (i.e. `METAL_PRECOMPILE` was not disabled and an Apple target was built).
+    pub const fn has_precompiled_libraries() -> bool {
+        Source::has_precompiled_libraries()
+    }
+
+    /// Load the given library from its [`Source`].
+    ///
+    /// Uses the build-time precompiled `.metallib` when embedded and `METAL_ENABLE_FAST_MATH`
+    /// is enabled (default), falling back seamlessly to runtime MSL source compilation when
+    /// built with `METAL_PRECOMPILE=0` or when `METAL_ENABLE_FAST_MATH=0` requests relaxed math.
     pub fn load_library(
         &self,
         device: &Device,
@@ -124,11 +133,17 @@ impl Kernels {
             Ok(lib.clone())
         } else {
             let lib = {
-                let source_content = self.get_library_source(source);
-                let compile_options = get_compile_options();
-                device
-                    .new_library_with_source(source_content, Some(&compile_options))
-                    .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?
+                let fast_math_enabled = get_env_bool("METAL_ENABLE_FAST_MATH", true);
+                let precompiled = source.precompiled_metallib();
+                if fast_math_enabled && !precompiled.is_empty() {
+                    device.new_library_with_data(precompiled)?
+                } else {
+                    let source_content = self.get_library_source(source);
+                    let compile_options = get_compile_options();
+                    device
+                        .new_library_with_source(source_content, Some(&compile_options))
+                        .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?
+                }
             };
             libraries.insert(source, lib.clone());
             Ok(lib)
@@ -259,5 +274,85 @@ mod tests {
             .all(|pipeline| std::ptr::eq(pipelines[0].as_ref(), pipeline.as_ref())));
         assert_eq!(kernels.libraries.read().unwrap().len(), 1);
         assert_eq!(kernels.pipelines.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn load_all_19_sources_cold() {
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        let has_precompiled = Kernels::has_precompiled_libraries();
+        let start = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+
+        for &source in Source::ALL {
+            let bytes = source.precompiled_metallib().len();
+            if has_precompiled {
+                assert!(
+                    bytes > 0,
+                    "Expected non-empty precompiled metallib for {}",
+                    source.name()
+                );
+            } else {
+                assert_eq!(
+                    bytes,
+                    0,
+                    "Expected empty stub for {} when METAL_PRECOMPILE=0",
+                    source.name()
+                );
+            }
+            total_bytes += bytes;
+            let _lib = kernels.load_library(&device, source).unwrap();
+        }
+
+        let elapsed = start.elapsed();
+        assert_eq!(kernels.libraries.read().unwrap().len(), Source::ALL.len());
+
+        // Verify representative entry points including Steel PQ2_0/PTQ1_0 and function constants.
+        for (source, fn_name) in [
+            (Source::Backward, "layernorm_bwd_f32"),
+            (Source::Fill, "fill_f32"),
+            (Source::Optim, "adamw_f32"),
+            (Source::Pq2Prefill, "pq2_0_prefill_mm_32x64x32_f32"),
+            (Source::Pq2Prefill, "ptq1_0_prefill_mm_32x64x32_f32"),
+            (Source::Random, "rand_uniform_f32"),
+            (Source::Reduce, "softmax_f32"),
+            (Source::Sort, "asort_asc_f32"),
+            (Source::Unary, "cos_f32"),
+        ] {
+            kernels
+                .load_pipeline(&device, source, fn_name)
+                .unwrap_or_else(|e| panic!("Failed to load {fn_name} from {:?}: {e}", source));
+        }
+
+        // Verify function-constant specialization works identically on precompiled AIR.
+        let ternary_constants = ConstantValues::new(vec![
+            (0, crate::Value::Bool(true)),
+            (1, crate::Value::Bool(true)),
+            (2, crate::Value::Bool(true)),
+        ]);
+        kernels
+            .load_pipeline_with_constants(
+                &device,
+                Source::Ternary,
+                "where_u32_f32",
+                Some(ternary_constants),
+            )
+            .expect("Function-constant specialization on Source::Ternary failed");
+
+        eprintln!(
+            "load_all_19_sources_cold: precompiled={has_precompiled} total_metallib_bytes={total_bytes} elapsed_ms={:.2}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn runtime_source_fallback_loads_library() {
+        let device = Device::system_default().unwrap();
+        let opts = get_compile_options();
+        let lib = device
+            .new_library_with_source(FILL, Some(&opts))
+            .expect("Runtime MSL source fallback failed");
+        lib.get_function("fill_f32", None)
+            .expect("fill_f32 missing from runtime-compiled library");
     }
 }
