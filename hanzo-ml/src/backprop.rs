@@ -255,10 +255,12 @@ impl Tensor {
                         grads.accumulate(rhs, &grad.neg()?)?;
                     }
                     Op::Binary(lhs, rhs, BinaryOp::Mul) => {
-                        let lhs_grad = grad.mul(rhs)?;
-                        grads.accumulate(lhs, &lhs_grad)?;
-                        let rhs_grad = grad.mul(lhs)?;
-                        grads.accumulate(rhs, &rhs_grad)?;
+                        if lhs.track_op() {
+                            grads.accumulate(lhs, &grad.mul(rhs)?)?;
+                        }
+                        if rhs.track_op() {
+                            grads.accumulate(rhs, &grad.mul(lhs)?)?;
+                        }
                     }
                     Op::Binary(lhs, rhs, BinaryOp::Div) => {
                         let lhs_grad = grad.div(rhs)?;
@@ -496,11 +498,12 @@ impl Tensor {
                         // Skipping checks, the op went ok, we can skip
                         // the matmul size checks for now.
 
-                        let lhs_grad = grad.matmul(&rhs.t()?)?;
-                        grads.accumulate(lhs, &lhs_grad)?;
-
-                        let rhs_grad = lhs.t()?.matmul(&grad)?;
-                        grads.accumulate(rhs, &rhs_grad)?;
+                        if lhs.track_op() {
+                            grads.accumulate(lhs, &grad.matmul(&rhs.t()?)?)?;
+                        }
+                        if rhs.track_op() {
+                            grads.accumulate(rhs, &lhs.t()?.matmul(&grad)?)?;
+                        }
                     }
                     Op::Cat(args, dim) => {
                         let mut start_idx = 0;
@@ -942,10 +945,14 @@ impl GradStore {
         self.0.insert(id, grad)
     }
 
-    /// Add `grad` to the gradient of `tensor`. The first gradient is stored as it is, without
+    /// Add `grad` to the gradient of `tensor`. A tensor that neither is a variable nor depends on one
+    /// gets none: nothing reads it, and it would stay in the store. The first gradient is stored as it is, without
     /// materializing zeroes to add it to: a node reached once costs no fill and no add. A stored
     /// gradient is always contiguous, as the sum it replaces was.
     fn accumulate(&mut self, tensor: &Tensor, grad: &Tensor) -> Result<()> {
+        if !tensor.track_op() {
+            return Ok(());
+        }
         match self.0.entry(tensor.id()) {
             Entry::Occupied(mut entry) => {
                 let sum = entry.get().add(grad)?;

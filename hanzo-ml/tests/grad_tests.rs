@@ -620,6 +620,25 @@ test_device!(
     simple_grad_gpu,
     simple_grad_metal
 );
+/// A frozen weight gets no gradient, and the gradient of what it is applied to does not change.
+fn frozen_factor_grad(device: &Device) -> Result<()> {
+    let x = Var::new(&[[1f32, 2.], [3., 4.]], device)?;
+    let w = Tensor::new(&[[2f32, 0.], [1., 3.]], device)?;
+    let y = (x.matmul(&w)? * &w)?;
+    let grads = y.sum_all()?.backward()?;
+    assert!(grads.get(&w).is_none());
+    // d sum((x w) * w) / dx = w w^T
+    let g = grads.get(&x).expect("gradient of the variable");
+    assert_eq!(g.to_vec2::<f32>()?, [[4., 2.], [2., 10.]]);
+    Ok(())
+}
+
+test_device!(
+    frozen_factor_grad,
+    frozen_factor_grad_cpu,
+    frozen_factor_grad_gpu,
+    frozen_factor_grad_metal
+);
 test_device!(sum_grad, sum_grad_cpu, sum_grad_gpu, sum_grad_metal);
 test_device!(
     expand_grad,
