@@ -3,13 +3,9 @@
 // Native GGML BlockPQ2_0 = 34 bytes = { f16 d; u8 qs[32] } for 128 ternary weights
 // w[j] = (int((qs[j/4] >> ((j%4)*2)) & 3) - 1) * d.
 //
-// Zero-padding 2-block / 17-word (68 B) aligned path: whenever nblocks = k/128 is even
-// (k % 256 == 0), every row and every 2-block pair starts on an exact u32 boundary:
-//   w[pw + 0]     = [d0_lo, d0_hi, qs0[0], qs0[1]]
-//   w[pw + 1..7]  = [qs0[2..29]]
-//   w[pw + 8]     = [qs0[30], qs0[31], d1_lo, d1_hi]
-//   w[pw + 9..16] = [qs1[0..31]] (100% u32-aligned)
-// Odd nblocks (k % 256 == 128) fall back to the byte-exact path.
+// Zero-padding 2-block / 17-word (68 B) aligned path + 256-entry LDS ternary LUT (q2tab[256]):
+// whenever nblocks = k/128 is even (k % 256 == 0), every row and 2-block pair starts on an exact
+// u32 boundary; odd nblocks fall back to the byte-exact path.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer W { uint  w[]; };
@@ -17,6 +13,7 @@ layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform Pc { uint nout; uint k; };
 
+shared vec4 q2tab[256];
 shared float ssum[64];
 
 uint rdbyte(uint bo) {
@@ -30,27 +27,28 @@ float rdscale(uint bo) {
 }
 
 float dot16(uint qw, uint xb) {
-    float s = float(int(qw & 3u) - 1) * x[xb]
-            + float(int((qw >> 2u) & 3u) - 1) * x[xb + 1u]
-            + float(int((qw >> 4u) & 3u) - 1) * x[xb + 2u]
-            + float(int((qw >> 6u) & 3u) - 1) * x[xb + 3u]
-            + float(int((qw >> 8u) & 3u) - 1) * x[xb + 4u]
-            + float(int((qw >> 10u) & 3u) - 1) * x[xb + 5u]
-            + float(int((qw >> 12u) & 3u) - 1) * x[xb + 6u]
-            + float(int((qw >> 14u) & 3u) - 1) * x[xb + 7u]
-            + float(int((qw >> 16u) & 3u) - 1) * x[xb + 8u]
-            + float(int((qw >> 18u) & 3u) - 1) * x[xb + 9u]
-            + float(int((qw >> 20u) & 3u) - 1) * x[xb + 10u]
-            + float(int((qw >> 22u) & 3u) - 1) * x[xb + 11u]
-            + float(int((qw >> 24u) & 3u) - 1) * x[xb + 12u]
-            + float(int((qw >> 26u) & 3u) - 1) * x[xb + 13u]
-            + float(int((qw >> 28u) & 3u) - 1) * x[xb + 14u]
-            + float(int((qw >> 30u) & 3u) - 1) * x[xb + 15u];
-    return s;
+    vec4 v0 = q2tab[qw & 0xFFu];
+    vec4 v1 = q2tab[(qw >> 8u) & 0xFFu];
+    vec4 v2 = q2tab[(qw >> 16u) & 0xFFu];
+    vec4 v3 = q2tab[qw >> 24u];
+    return dot(v0, vec4(x[xb],       x[xb + 1u],  x[xb + 2u],  x[xb + 3u]))
+         + dot(v1, vec4(x[xb + 4u],  x[xb + 5u],  x[xb + 6u],  x[xb + 7u]))
+         + dot(v2, vec4(x[xb + 8u],  x[xb + 9u],  x[xb + 10u], x[xb + 11u]))
+         + dot(v3, vec4(x[xb + 12u], x[xb + 13u], x[xb + 14u], x[xb + 15u]));
 }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 256u; i += 64u) {
+        q2tab[i] = vec4(
+            float(int(i & 3u) - 1),
+            float(int((i >> 2u) & 3u) - 1),
+            float(int((i >> 4u) & 3u) - 1),
+            float(int((i >> 6u) & 3u) - 1)
+        );
+    }
+    barrier();
+
     uint nblocks = k / 128u;
     bool even_blocks = (nblocks & 1u) == 0u;
 
@@ -85,11 +83,7 @@ void main() {
                 float d = rdscale(bb);
                 uint q = rdbyte(bb + 2u + j);
                 uint xbase = b * 128u + j * 4u;
-                float s = float(int(q & 3u) - 1) * x[xbase]
-                        + float(int((q >> 2u) & 3u) - 1) * x[xbase + 1u]
-                        + float(int((q >> 4u) & 3u) - 1) * x[xbase + 2u]
-                        + float(int((q >> 6u) & 3u) - 1) * x[xbase + 3u];
-                acc += d * s;
+                acc += d * dot(q2tab[q], vec4(x[xbase], x[xbase + 1u], x[xbase + 2u], x[xbase + 3u]));
             }
         }
         ssum[tid] = acc;

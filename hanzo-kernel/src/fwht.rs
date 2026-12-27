@@ -21,7 +21,7 @@ use hanzo_kernel_macros::kernel;
 /// - `dims`: `[n_blocks, sign_width, has_signs, inverse]`
 /// - `b`: power-of-two block size (`64, 128, 256, 512, 1024, 2048`), `b % 4 == 0`
 /// - `nt`: threads per cube (`b / 4`, up to `256`; each thread loads/stores `b / nt` elements)
-#[kernel(targets(cuda, rocm, vulkan, metal, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, vulkan, webgpu, metal, cpu), unchecked)]
 pub fn fwht_hadamard<F: Float>(
     x: &Array<F>,
     signs: &Array<f32>,

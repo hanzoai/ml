@@ -5,7 +5,7 @@ use crate::prelude::*;
 
 /// One AdamW step in place: `p = [lr, beta1, beta2, eps, decay, scale_m, scale_v, grad_scale]`,
 /// `scale_*` the bias corrections.
-#[kernel(targets(cuda, rocm, metal, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn adamw(
     w: &mut Array<f32>,
     g: &Array<f32>,
@@ -28,7 +28,7 @@ pub fn adamw(
 
 /// `partial[base + b]`: the sum of squares of block `b`'s grid-stride share of `x[..n]`,
 /// `meta = [n, base]`; block of `nt` threads.
-#[kernel(targets(cuda, rocm, metal), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu), unchecked)]
 pub fn sumsq(x: &Array<f32>, partial: &mut Array<f32>, meta: &Array<u32>, #[comptime] nt: usize) {
     let n = meta[0] as usize;
     let t = UNIT_POS as usize;

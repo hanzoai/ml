@@ -54,6 +54,7 @@ pub mod prelude {
 pub use cubecl;
 
 pub mod gen;
+pub mod offline_hip;
 pub mod ternary;
 pub mod tune;
 
@@ -64,11 +65,14 @@ pub mod attn;
 pub mod compiler;
 pub mod dag;
 pub mod dflash2_qsa;
+pub mod discovery;
 pub mod fuse;
 pub mod gdn;
 pub mod glu;
 pub mod grad;
+pub mod graph_contract;
 pub mod grouped_q4k;
+pub mod intrinsics;
 pub mod island;
 pub mod moe_grouped;
 pub mod norm;
@@ -76,7 +80,9 @@ pub mod optim;
 pub mod packed;
 pub mod place;
 pub mod ple_ngram;
+pub mod pq2_pack17;
 pub mod rope;
 pub mod route;
 pub mod zen6;
 pub mod zen7;
+pub mod zen8;

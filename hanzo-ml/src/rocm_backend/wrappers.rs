@@ -112,6 +112,68 @@ impl Staging {
     }
 }
 
+/// Process-lifetime, bump-only pinned host slab for capture-time immutable DSL metadata uploads.
+///
+/// Unlike [`Staging`], this slab NEVER recycles offsets and NEVER calls `hipEventSynchronize`, so
+/// `hipMemcpyAsync` nodes captured into a `hipGraph` always read immutable host bytes across every
+/// replay without tripping `HIP 906 (hipErrorStreamCaptureImplicit)`.
+pub struct CaptureConstSlab {
+    base: *mut u8,
+    state: crate::dsl_graph_guard::CaptureConstSlabState,
+}
+
+unsafe impl Send for CaptureConstSlab {}
+
+impl CaptureConstSlab {
+    /// Allocate a process-lifetime pinned host slab (never freed, mirroring [`Staging`]).
+    pub fn new() -> Result<Self, HipError> {
+        let cap = crate::dsl_graph_guard::CAPTURE_CONST_SLAB_BYTES;
+        let mut base = std::ptr::null_mut();
+        let err =
+            unsafe { bindings::hipHostMalloc(&mut base, cap, bindings::hipHostMallocDefault) };
+        if err != bindings::hipError_t_hipSuccess {
+            return Err(HipError::new(err));
+        }
+        Ok(Self {
+            base: base as *mut u8,
+            state: crate::dsl_graph_guard::CaptureConstSlabState::new(cap),
+        })
+    }
+
+    /// Copy `src` into a fresh, permanently-immutable pinned host slice and enqueue
+    /// `hipMemcpyAsync` onto `stream`.
+    ///
+    /// # Safety
+    /// `dst` must be a valid device allocation of at least `src.len()` bytes.
+    pub unsafe fn upload_async(
+        &mut self,
+        dst: *mut std::ffi::c_void,
+        src: &[u8],
+        stream: bindings::hipStream_t,
+    ) -> crate::Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let offset = self.state.alloc_offset("ROCm hipGraph", src.len())?;
+        let slot = self.base.add(offset);
+        std::ptr::copy_nonoverlapping(src.as_ptr(), slot, src.len());
+        let err = bindings::hipMemcpyAsync(
+            dst,
+            slot as *const std::ffi::c_void,
+            src.len(),
+            bindings::hipMemcpyKind_hipMemcpyHostToDevice,
+            stream,
+        );
+        if err != bindings::hipError_t_hipSuccess {
+            return Err(crate::Error::Msg(format!(
+                "ROCm hipGraph capture hipMemcpyAsync failed: {}",
+                HipError::new(err)
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Return the pool's idle buffers to the driver, keeping at most `keep` bytes.
 pub fn trim_pool(pool: &DevicePool, keep: usize) {
     trim_with(pool, keep, |ptr| unsafe {
@@ -256,6 +318,33 @@ impl<T> SendSyncDeviceMemory<T> {
                 bindings::hipMemcpyKind_hipMemcpyHostToDevice,
             )
         };
+        if err != bindings::hipError_t_hipSuccess {
+            return Err(HipError::new(err));
+        }
+        Ok(())
+    }
+
+    /// Capture-safe async H2D copy from a caller-pinned, graph-lifetime-immutable host buffer.
+    ///
+    /// # Safety
+    /// `pinned_src` must remain valid and unmodified for the lifetime of any capturing `hipGraph`.
+    pub unsafe fn copy_from_host_async(
+        &mut self,
+        pinned_src: *const std::ffi::c_void,
+        bytes: usize,
+        stream: bindings::hipStream_t,
+    ) -> Result<(), HipError> {
+        if self.ptr.is_null() || bytes == 0 {
+            return Ok(());
+        }
+        let n = std::cmp::min(self.size, bytes);
+        let err = bindings::hipMemcpyAsync(
+            self.ptr,
+            pinned_src,
+            n,
+            bindings::hipMemcpyKind_hipMemcpyHostToDevice,
+            stream,
+        );
         if err != bindings::hipError_t_hipSuccess {
             return Err(HipError::new(err));
         }

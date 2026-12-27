@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "rocm-miopen")]
 use super::wrappers::SendSyncMIOpenHandle;
 use super::wrappers::{
-    capturing, DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng, SendSyncRocblasHandle,
-    SendSyncStream, Staging,
+    capturing, CaptureConstSlab, DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng,
+    SendSyncRocblasHandle, SendSyncStream, Staging,
 };
 use super::{Affine, RocmError, RocmStorage, RocmStorageSlice};
 use rocm_rs::hip::Device as HipDevice;
@@ -47,6 +47,8 @@ pub struct RocmDevice {
     pool: DevicePool,
     /// Pinned ring for uploads, made on first use.
     staging: Arc<Mutex<Option<Staging>>>,
+    /// Immutable pinned host slab for capture-safe async H2D uploads (never wraps or syncs).
+    capture_const_slab: Arc<Mutex<Option<CaptureConstSlab>>>,
 }
 
 impl std::fmt::Debug for RocmDevice {
@@ -181,6 +183,9 @@ impl RocmDevice {
         };
         drop(f()?);
         self.synchronize()?;
+        // Pre-allocate the immutable pinned const slab BEFORE hipStreamBeginCapture so any cold
+        // DSL constant miss during capture uses hipMemcpyAsync without calling hipHostMalloc.
+        self.ensure_capture_const_slab()?;
         let stream = self.stream.as_raw();
         self.begin_graph_capture_scope();
         let begun = unsafe {
@@ -303,6 +308,7 @@ impl RocmDevice {
             grouped_q4k,
             pool: Arc::new(Mutex::new(super::wrappers::PoolInner::default())),
             staging: Arc::new(Mutex::new(None)),
+            capture_const_slab: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -354,12 +360,57 @@ impl RocmDevice {
         Ok(mem)
     }
 
-    /// Uploads through the pinned ring, so the host does not wait for the queue to drain. Large
-    /// copies and copies under a graph capture keep the blocking `hipMemcpy`.
-    pub fn clone_htod<T: Clone>(&self, src: &[T]) -> Result<SendSyncDeviceMemory<T>> {
-        let mut dst = self.alloc::<T>(src.len())?;
+    fn ensure_capture_const_slab(&self) -> Result<()> {
+        let mut slab = self.capture_const_slab.lock().unwrap();
+        if slab.is_none() {
+            *slab = Some(CaptureConstSlab::new().map_err(|e| {
+                crate::Error::Msg(format!("Failed to pin ROCm capture const slab: {e}"))
+            })?);
+        }
+        Ok(())
+    }
+
+    /// Capture-safe async H2D upload on the active HIP stream.
+    ///
+    /// While a `hipGraph` capture scope is active, NEVER falls back to blocking `hipMemcpy`
+    /// (which trips `HIP 906 hipErrorStreamCaptureImplicit`). Instead copies small metadata
+    /// (`<= CAPTURE_CONST_MAX_BYTES`) into the immutable pinned [`CaptureConstSlab`] and enqueues
+    /// `hipMemcpyAsync` on `self.stream`, or fails closed with a descriptive error.
+    pub fn clone_htod_async<T: Clone>(&self, src: &[T]) -> Result<SendSyncDeviceMemory<T>> {
         let bytes = std::mem::size_of_val(src);
-        if bytes == 0 || bytes > Staging::CHUNK || capturing(&self.pool) {
+        match crate::dsl_graph_guard::decide_rocm_capture_htod(self.is_graph_capturing(), bytes)? {
+            crate::dsl_graph_guard::RocmHtodAction::ZeroLen => self.alloc::<T>(src.len()),
+            crate::dsl_graph_guard::RocmHtodAction::NormalHtod => self.clone_htod(src),
+            crate::dsl_graph_guard::RocmHtodAction::CaptureAsyncPinned { .. } => {
+                let dst = self.alloc::<T>(src.len())?;
+                self.ensure_capture_const_slab()?;
+                let mut slab = self.capture_const_slab.lock().unwrap();
+                let raw = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, bytes) };
+                unsafe {
+                    slab.as_mut().unwrap().upload_async(
+                        dst.as_ptr(),
+                        raw,
+                        self.stream.0.as_raw(),
+                    )?;
+                }
+                Ok(dst)
+            }
+        }
+    }
+
+    /// Uploads through the pinned ring, so the host does not wait for the queue to drain.
+    /// Under a `hipGraph` capture, routes through [`Self::clone_htod_async`] (immutable pinned
+    /// `hipMemcpyAsync` or fail-closed) instead of calling blocking `hipMemcpy` (which trips HIP 906).
+    pub fn clone_htod<T: Clone>(&self, src: &[T]) -> Result<SendSyncDeviceMemory<T>> {
+        let bytes = std::mem::size_of_val(src);
+        if bytes == 0 {
+            return self.alloc::<T>(src.len());
+        }
+        if capturing(&self.pool) {
+            return self.clone_htod_async(src);
+        }
+        let mut dst = self.alloc::<T>(src.len())?;
+        if bytes > Staging::CHUNK {
             dst.copy_from_host(src)
                 .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
             return Ok(dst);

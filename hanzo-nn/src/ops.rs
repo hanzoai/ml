@@ -143,6 +143,15 @@ impl hanzo_ml::CustomOp1 for Sigmoid {
         Ok((storage.sigmoid(layout)?, layout.shape().clone()))
     }
 
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        storage: &hanzo_ml::WgpuStorage,
+        layout: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
+        Ok((storage.sigmoid(layout)?, layout.shape().clone()))
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -353,6 +362,16 @@ impl hanzo_ml::CustomOp1 for SoftmaxLastDim {
         storage: &hanzo_ml::VulkanStorage,
         layout: &Layout,
     ) -> Result<(hanzo_ml::VulkanStorage, Shape)> {
+        let out = storage.softmax_last_dim(layout)?;
+        Ok((out, layout.shape().clone()))
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        storage: &hanzo_ml::WgpuStorage,
+        layout: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
         let out = storage.softmax_last_dim(layout)?;
         Ok((out, layout.shape().clone()))
     }
@@ -933,6 +952,18 @@ impl hanzo_ml::CustomOp2 for RmsNorm {
         Ok((out, l1.shape().clone()))
     }
 
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        s1: &hanzo_ml::WgpuStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::WgpuStorage,
+        l2: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
+        let out = s1.rms_norm(l1, s2, l2, self.eps)?;
+        Ok((out, l1.shape().clone()))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -1231,6 +1262,18 @@ impl hanzo_ml::CustomOp2 for SiluMul {
         s2: &hanzo_ml::VulkanStorage,
         l2: &Layout,
     ) -> Result<(hanzo_ml::VulkanStorage, Shape)> {
+        let out = s1.silu_mul(l1, s2, l2)?;
+        Ok((out, l1.shape().clone()))
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        s1: &hanzo_ml::WgpuStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::WgpuStorage,
+        l2: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
         let out = s1.silu_mul(l1, s2, l2)?;
         Ok((out, l1.shape().clone()))
     }

@@ -12,8 +12,9 @@ use std::sync::OnceLock;
 pub use crate::zen::{attention, generation, hyper, memory, moe, quant, recurrence, residual};
 pub use crate::zen6::{
     try_gdn_decode_mixer_128, try_hyper_combine, try_hyper_combine_gated, try_hyper_mean,
-    try_hyper_rms_norm, try_hyper_silu_div, try_hyper_split_silu_inj, try_moe_route,
-    try_moe_weighted_combine, try_mul_sigmoid, try_qk_norm_partial_rope, zen6_dsl_enabled,
+    try_hyper_rms_norm, try_hyper_silu_div, try_hyper_split_silu_inj, try_moe_bin_ids,
+    try_moe_route, try_moe_swiglu_merged, try_moe_weighted_combine, try_mul_sigmoid,
+    try_qk_norm_partial_rope, zen6_dsl_enabled,
 };
 
 /// Returns `true` unless `HANZO_ZEN7_DSL`, `ML_ZEN7_DSL`, `HANZO_ZEN6_DSL`, or `ML_ZEN6_DSL`
@@ -82,5 +83,50 @@ mod tests {
         assert!(ZEN7_CAPABILITIES.mode_programmable_memory);
         assert!(ZEN7_CAPABILITIES.compressed_deltas);
         assert!(ZEN7_CAPABILITIES.loop_in_middle_recurrence);
+    }
+
+    #[test]
+    fn zen7_orthogonal_axes_vary_independently() {
+        use generation::{ZenExecutionFormat, ZenGeneration, ZenProfile};
+        assert_eq!(ZEN7_CAPABILITIES, ZenGeneration::Zen7.capabilities());
+
+        let base = Zen7Composition::default();
+        assert!(base.default_recurrence_passes >= 1);
+        assert!(base.default_recurrence_passes <= base.max_recurrence_passes);
+
+        // Profile axis and execution format axis are strictly orthogonal.
+        let profiles = [
+            ZenProfile::General,
+            ZenProfile::Coder,
+            ZenProfile::Cyber,
+            ZenProfile::Mini,
+            ZenProfile::Science,
+            ZenProfile::Custom("legal".into()),
+        ];
+        let formats = [
+            ZenExecutionFormat::Auto,
+            ZenExecutionFormat::Bf16,
+            ZenExecutionFormat::Fp8,
+            ZenExecutionFormat::Nvfp4,
+            ZenExecutionFormat::Gguf,
+            ZenExecutionFormat::Pq2,
+            ZenExecutionFormat::Ptq1,
+            ZenExecutionFormat::MixedPrecision,
+            ZenExecutionFormat::Mlx,
+        ];
+        for prof in &profiles {
+            for &fmt in &formats {
+                let comp = Zen7Composition {
+                    profile: prof.clone(),
+                    format: fmt,
+                    ..base.clone()
+                };
+                assert_eq!(&comp.profile, prof);
+                assert_eq!(comp.format, fmt);
+                assert_eq!(comp.num_streams, base.num_streams);
+                assert_eq!(comp.has_ple_memory, base.has_ple_memory);
+                assert_eq!(comp.has_qsa_indexer, base.has_qsa_indexer);
+            }
+        }
     }
 }

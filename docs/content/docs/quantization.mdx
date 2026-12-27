@@ -1,0 +1,9 @@
+---
+title: Quantization & Packed PQ2_0
+description: Native 2.125-bpw ternary PQ2_0 Vulkan/CUDA/ROCm/Metal kernels without FP16 weight expansion.
+---
+
+`PQ2_0` packs ternary MoE expert weights at 2.125 bits per weight. `hanzo-ml` executes `PQ2_0` directly on GPU without expanding expert banks to FP16/FP32:
+
+- **Decode (`M = 1`)**: 256-entry LDS ternary lookup table (`vec4 q2tab[256]`), 4 output rows per 64-thread workgroup, coalesced 16-lane K-reduction, and 2D dispatch `(n.div_ceil(4), nrows, 1)` so `ids[s]` is dynamically uniform across the workgroup.
+- **Prefill & Speculative Verify (`M > 1`)**: Persistent CSR-grouped `moe_grouped_pq2_0_dsl` shared across `QTensor::indexed_moe_forward` and fused `moe_gate_up`, binning router IDs once per layer and skipping `[t, topk, k]` broadcast copies.
