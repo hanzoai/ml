@@ -200,6 +200,9 @@ rocm_dsl_artifacts! {
     "qsa_gather_paged_kv_fp8_f32" => "qsa_gather_paged_kv_fp8_f_f32",
     "qsa_gather_paged_kv_fp8_f16" => "qsa_gather_paged_kv_fp8_f_",
     "qsa_gather_paged_kv_fp8_bf16" => "qsa_gather_paged_kv_fp8_f_",
+    "qsa_sparse_prefill_f32" => "qsa_sparse_prefill_f_f32",
+    "qsa_sparse_prefill_f16" => "qsa_sparse_prefill_f_",
+    "qsa_sparse_prefill_bf16" => "qsa_sparse_prefill_f_",
     "gdn_scan_trail_io_k128_v128_f32" => "gdn_scan_trail_io_f_f32",
     "gdn_scan_trail_io_k128_v128_f16" => "gdn_scan_trail_io_f_",
     "gdn_scan_trail_io_k128_v128_bf16" => "gdn_scan_trail_io_f_",
@@ -287,8 +290,9 @@ impl RocmDevice {
         if let Some(buf) = cache.lock().unwrap().get(&self.id()) {
             return Ok(buf.clone());
         }
-        let zeros = [0u32; 32];
-        let mem = Arc::new(self.clone_htod(&zeros)?);
+        // Capture-safe: `alloc_zeros` uses `hipMemsetAsync` on the active HIP stream (zero H2D
+        // copy, never trips HIP 906) and respects the pool's capture-reservation scope.
+        let mem = Arc::new(self.alloc_zeros::<u32>(32)?);
         cache.lock().unwrap().insert(self.id(), mem.clone());
         Ok(mem)
     }
@@ -309,8 +313,13 @@ impl RocmDevice {
             }
             return Ok(buf);
         }
-        let mem = Arc::new(self.clone_htod(words)?);
-        if self.is_graph_capturing() {
+        let capturing = self.is_graph_capturing();
+        let mem = Arc::new(if capturing {
+            self.clone_htod_async(words)?
+        } else {
+            self.clone_htod(words)?
+        });
+        if capturing {
             pinned.lock().unwrap().insert(key, mem.clone());
             return Ok(mem);
         }
@@ -339,8 +348,13 @@ impl RocmDevice {
             }
             return Ok(buf);
         }
-        let mem = Arc::new(self.clone_htod(vals)?);
-        if self.is_graph_capturing() {
+        let capturing = self.is_graph_capturing();
+        let mem = Arc::new(if capturing {
+            self.clone_htod_async(vals)?
+        } else {
+            self.clone_htod(vals)?
+        });
+        if capturing {
             pinned.lock().unwrap().insert(key, mem.clone());
             return Ok(mem);
         }
@@ -352,7 +366,7 @@ impl RocmDevice {
         Ok(mem)
     }
 
-    fn alloc_dsl_float(&self, elems: usize, dtype: DType) -> Result<RocmStorage> {
+    pub(super) fn alloc_dsl_float(&self, elems: usize, dtype: DType) -> Result<RocmStorage> {
         let slice = match dtype {
             DType::F32 => RocmStorageSlice::F32(self.alloc::<f32>(elems)?),
             DType::F16 => RocmStorageSlice::F16(self.alloc::<half::f16>(elems)?),
@@ -2360,7 +2374,11 @@ fn parse_launch_bounds_x(hip: &str) -> Option<u32> {
     rest[..end].trim().split(',').next()?.trim().parse().ok()
 }
 
-fn rocm_storage_ptr(s: &RocmStorage, elem_offset: usize, dtype: DType) -> Result<*mut c_void> {
+pub(super) fn rocm_storage_ptr(
+    s: &RocmStorage,
+    elem_offset: usize,
+    dtype: DType,
+) -> Result<*mut c_void> {
     if s.slice.dtype() != dtype {
         crate::bail!(
             "rocm_storage_ptr: expected dtype {dtype:?}, got {:?}",

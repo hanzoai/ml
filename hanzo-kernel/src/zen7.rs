@@ -69,6 +69,7 @@ pub mod quant {
     pub use crate::fwht;
     pub use crate::mmq;
     pub use crate::packed;
+    pub use crate::pq2_pack17;
     pub use crate::quant as core;
     pub use crate::ternary;
 }

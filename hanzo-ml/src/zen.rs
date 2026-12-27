@@ -344,7 +344,9 @@ pub mod recurrence {
 /// Axis 4 — Sparse MoE routing, CSR-grouped projections, and weighted combine operators.
 pub mod moe {
     pub use crate::moe_grouped::*;
-    pub use crate::zen6::{try_moe_route, try_moe_weighted_combine};
+    pub use crate::zen6::{
+        try_moe_bin_ids, try_moe_route, try_moe_swiglu_merged, try_moe_weighted_combine,
+    };
 }
 
 /// Axis 5 — Programmable PLE n-gram / EngramEdit / MoDE MVCC sparse memory overlays.
@@ -616,7 +618,10 @@ mod tests {
                 Some(g)
             );
         }
-        assert_eq!(ZenGeneration::from_model_id("zenlm/zen8-coder-pq2"), Some(ZenGeneration::Zen8));
+        assert_eq!(
+            ZenGeneration::from_model_id("zenlm/zen8-coder-pq2"),
+            Some(ZenGeneration::Zen8)
+        );
         assert_eq!(ZenGeneration::from_model_id("llama-3-8b"), None);
 
         // Helper: capability bit-inclusion `a <= b` (every feature enabled in `a` is enabled in `b`).

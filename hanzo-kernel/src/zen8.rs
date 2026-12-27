@@ -9,6 +9,9 @@ pub use crate::compiler::{
     CompiledPlan, ExecPhase, GraphCompiler, GraphIr, HwCaps, HwProfile, MoeSchedule, OpKind,
     QuantFormat, StateEffect, StateKind,
 };
+pub use crate::graph_contract::{
+    GraphCaptureAudit, GraphNodeSpec, GraphViolation, NativeGraphContract, NativeGraphKind,
+};
 pub use crate::island;
 pub use crate::zen7::{
     attention, gdn_decode_mixer_128, gdn_decode_mixer_128_run, hyper, hyper_combine,

@@ -29,6 +29,7 @@ thiserror = "2"
 tracing = "0.1.41"
 objc2-metal = { version = "0.3.2", features = ["block2"] }
 block2 = { version = ">=0.6.1, <0.8.0", features = ["alloc"], default-features = false }
+dispatch2 = { version = "0.3.0", default-features = false, features = ["block2"] }
 objc2 = "0.6.3"
 objc2-foundation = "0.3.2"
 

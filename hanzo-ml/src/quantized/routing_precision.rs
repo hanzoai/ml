@@ -1,7 +1,7 @@
 //! Routing-aware mixed-precision expert allocator for MoE models.
 //!
 //! Assigns per-(layer, expert) GGUF quantization tiers from observed router activation frequencies
-//! subject to a hard resident weight byte budget (e.g. 11.5 GiB on 16 GB unified-memory PS5/BC-250
+//! subject to a hard resident weight byte budget (e.g. 11.5 GiB on 16 GB unified-memory APU / console
 //! targets, or 8.5 / 6.0 GiB on 12 GB / 8 GB discrete GPUs). Cold tail experts remain in packed
 //! `PQ2_0` (2.125 bpw) while frequently routed experts are upgraded to `Q4_K` / `Q6_K` in
 //! descending order of routing-weighted fidelity gain per additional byte.
@@ -59,7 +59,7 @@ pub struct RoutingBudgetConfig {
 
 impl RoutingBudgetConfig {
     /// Zen Mini 35B-A3B preset targeting an 11.5 GiB resident weight budget on 16 GB unified memory
-    /// (PS5 / BC-250 / 16 GB laptops), with the 10.73 GiB PLE table demand-paged off GPU.
+    /// (consumer APU / console / 16 GB laptops), with the 10.73 GiB PLE table demand-paged off GPU.
     pub fn zen_mini_16gb_unified(base_resident_bytes: usize) -> Self {
         Self {
             num_layers: 41,

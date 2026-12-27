@@ -14,6 +14,10 @@
 //!        5. Content-addressed PlanCache keyed by (ir_hash, hw_profile, phase, placement, rev)
 //! ```
 
+use crate::graph_contract::node_spec_for_op;
+pub use crate::graph_contract::{
+    GraphCaptureAudit, GraphNodeSpec, GraphViolation, NativeGraphContract, NativeGraphKind,
+};
 use crate::place::{Device, Expert, Place};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -947,6 +951,8 @@ pub struct CompiledPlan {
     pub fused_op_count: usize,
     pub steps: Vec<ScheduledStep>,
     pub memory: MemoryPlan,
+    pub graph_contract: NativeGraphContract,
+    pub graph_audit: GraphCaptureAudit,
     pub graph_capture_safe: bool,
 }
 
@@ -1328,7 +1334,17 @@ impl PlanCacheKey {
         h.update(&self.kernel_abi_version.to_le_bytes());
 
         let caps = self.hw.caps();
+        let graph_contract = self.hw.native_graph_contract();
         h.update_lp(caps.name.as_bytes());
+        h.update_lp(graph_contract.kind.as_str().as_bytes());
+        h.update(&(graph_contract.max_dispatches_per_buffer as u64).to_le_bytes());
+        h.update(&[
+            u8::from(graph_contract.requires_device_indirect_step_meta),
+            u8::from(graph_contract.forbids_sync_htod_in_capture),
+            u8::from(graph_contract.forbids_auto_free_on_launch),
+            u8::from(graph_contract.requires_const_pinning),
+            u8::from(graph_contract.coalesces_single_command_buffer),
+        ]);
         h.update(&(caps.subgroup_size as u64).to_le_bytes());
         h.update(&(caps.shared_mem_bytes as u64).to_le_bytes());
         h.update(&(caps.max_splits_kv as u64).to_le_bytes());
@@ -1552,6 +1568,16 @@ impl GraphCompiler {
             });
         }
 
+        let graph_contract = hw.native_graph_contract();
+        let mut graph_audit = GraphCaptureAudit::new(graph_contract);
+        for (idx, step) in steps.iter().enumerate() {
+            let spec = node_spec_for_op(idx, &step.op, step.split_kv);
+            graph_audit.record_node(&spec);
+        }
+        graph_audit.finalize(distinct_devices);
+        let graph_capture_safe =
+            hw.caps().supports_graph_capture && distinct_devices == 1 && graph_audit.is_clean();
+
         let plan = CompiledPlan {
             fingerprint: fp,
             compiler_version: COMPILER_VERSION,
@@ -1564,7 +1590,9 @@ impl GraphCompiler {
             fused_op_count: steps.len(),
             steps,
             memory,
-            graph_capture_safe: hw.caps().supports_graph_capture && distinct_devices == 1,
+            graph_contract,
+            graph_audit,
+            graph_capture_safe,
         };
         let mut inner = self.cache.lock().unwrap();
         let bucket = inner.buckets.entry(fp).or_default();
@@ -2111,15 +2139,20 @@ mod tests {
                 slot.size_bytes
             );
             let u = *last_use.get(&vid).unwrap_or(&d);
-            live_ranges.push((vid, d, u, slot.byte_offset, slot.byte_offset + align256(slot.size_bytes)));
+            live_ranges.push((
+                vid,
+                d,
+                u,
+                slot.byte_offset,
+                slot.byte_offset + align256(slot.size_bytes),
+            ));
         }
 
         // Pairwise check: two distinct values with overlapping byte ranges can ONLY touch at a
         // legal in-place alias handoff (u1 == d2 or u2 == d1 where one aliases the other's root),
         // NEVER strictly overlap in lifetime, and NEVER share bytes if non-aliased with overlapping [d, u].
-        let alias_root = |v: ValueId| -> ValueId {
-            plan.memory.inplace_aliases.get(&v).copied().unwrap_or(v)
-        };
+        let alias_root =
+            |v: ValueId| -> ValueId { plan.memory.inplace_aliases.get(&v).copied().unwrap_or(v) };
         for i in 0..live_ranges.len() {
             let (v1, d1, u1, s1, e1) = live_ranges[i];
             for j in (i + 1)..live_ranges.len() {
@@ -2192,27 +2225,63 @@ mod tests {
 
         ir.push_op(OpKind::RmsNorm, vec![inp], vec![a], vec![], false);
         ir.push_op(
-            OpKind::QuantLinear { weight_fmt: QuantFormat::Pq2_0 },
+            OpKind::QuantLinear {
+                weight_fmt: QuantFormat::Pq2_0,
+            },
             vec![a, w_pq2],
             vec![b],
             vec![],
             false,
         );
         ir.push_op(
-            OpKind::QuantLinear { weight_fmt: QuantFormat::Q4K },
+            OpKind::QuantLinear {
+                weight_fmt: QuantFormat::Q4K,
+            },
             vec![a, w_q4k],
             vec![c],
             vec![],
             false,
         );
-        ir.push_op(OpKind::PointwiseMap { tag: "silu".into() }, vec![b], vec![d], vec![], true);
-        ir.push_op(OpKind::PointwiseMap { tag: "scale".into() }, vec![c], vec![e], vec![], true);
+        ir.push_op(
+            OpKind::PointwiseMap { tag: "silu".into() },
+            vec![b],
+            vec![d],
+            vec![],
+            true,
+        );
+        ir.push_op(
+            OpKind::PointwiseMap {
+                tag: "scale".into(),
+            },
+            vec![c],
+            vec![e],
+            vec![],
+            true,
+        );
         ir.push_op(OpKind::RmsNorm, vec![d], vec![f], vec![], false);
-        ir.push_op(OpKind::HyperWriteback, vec![d, e, f], vec![g], vec![], false);
+        ir.push_op(
+            OpKind::HyperWriteback,
+            vec![d, e, f],
+            vec![g],
+            vec![],
+            false,
+        );
         ir.push_op(OpKind::RmsNorm, vec![g], vec![h], vec![], true);
         // h is consumed by TWO later ops (i_val and j_val), so i_val must NOT alias h in-place!
-        ir.push_op(OpKind::PointwiseMap { tag: "neg".into() }, vec![h], vec![i_val], vec![], true);
-        ir.push_op(OpKind::HyperWriteback, vec![h, i_val, a], vec![j_val], vec![], false);
+        ir.push_op(
+            OpKind::PointwiseMap { tag: "neg".into() },
+            vec![h],
+            vec![i_val],
+            vec![],
+            true,
+        );
+        ir.push_op(
+            OpKind::HyperWriteback,
+            vec![h, i_val, a],
+            vec![j_val],
+            vec![],
+            false,
+        );
         ir.push_op(OpKind::RmsNorm, vec![j_val], vec![out], vec![], false);
         ir.mark_output(out);
 
@@ -2291,7 +2360,10 @@ mod tests {
             QuantFormat::Bf16,
             QuantFormat::Fp16,
             QuantFormat::Fp32,
-            QuantFormat::Afq { bits: 4, group_size: 64 },
+            QuantFormat::Afq {
+                bits: 4,
+                group_size: 64,
+            },
         ];
         let sizes = [0usize, 1, 3, 7, 32, 128, 256, 512, 2048];
         for fmt in all_formats {
@@ -2302,7 +2374,10 @@ mod tests {
                 assert!(b >= prev, "{fmt:?} not monotonic at n={n}");
                 let min_bytes = ((n as f64) * (fmt.bits_per_elem() as f64) / 8.0).ceil() as usize;
                 assert!(b >= min_bytes, "{fmt:?}.bytes_for({n}) = {b} < {min_bytes}");
-                assert!(b < min_bytes + 4, "{fmt:?}.bytes_for({n}) = {b} over-padded past 4B");
+                assert!(
+                    b < min_bytes + 4,
+                    "{fmt:?}.bytes_for({n}) = {b} over-padded past 4B"
+                );
                 prev = b;
             }
         }
@@ -2328,7 +2403,9 @@ mod tests {
         assert_eq!(all_profiles.len(), 13);
 
         let head_dims = [32usize, 64, 128, 256];
-        let ctx_lens = [0usize, 512, 1023, 1024, 2048, 4096, 8192, 16_384, 32_768, 131_072];
+        let ctx_lens = [
+            0usize, 512, 1023, 1024, 2048, 4096, 8192, 16_384, 32_768, 131_072,
+        ];
         let gqa_ratios = [1usize, 2, 4, 8, 12, 16];
         let batches = [0usize, 1, 2, 4, 8, 15, 16, 32];
 
@@ -2360,7 +2437,10 @@ mod tests {
                                 "{hw:?} splits={s} is not a power of 2 (hd={hd} ctx={ctx} gqa={gqa} b={batch})"
                             );
                             if ctx < 1024 || batch >= 16 {
-                                assert_eq!(s, 1, "{hw:?} short ctx or large batch must use 1 split");
+                                assert_eq!(
+                                    s, 1,
+                                    "{hw:?} short ctx or large batch must use 1 split"
+                                );
                             }
                             assert!(
                                 s >= prev_splits,
@@ -2426,11 +2506,15 @@ mod tests {
             // 1. Uncheckpointed write under SpecVerify MUST fail closed with exact StateKind.
             let ir_unck = build_ir(&[vec![StateEffect::Write(kind)]]);
             assert_eq!(
-                compiler.compile(&ir_unck, HwProfile::AppleM4Max, spec, None).unwrap_err(),
+                compiler
+                    .compile(&ir_unck, HwProfile::AppleM4Max, spec, None)
+                    .unwrap_err(),
                 CompileError::UncheckpointedSpeculativeMutation(kind)
             );
             // Same IR succeeds in non-speculative Decode phase.
-            assert!(compiler.compile(&ir_unck, HwProfile::AppleM4Max, decode, None).is_ok());
+            assert!(compiler
+                .compile(&ir_unck, HwProfile::AppleM4Max, decode, None)
+                .is_ok());
 
             // 2. Write BEFORE Checkpoint (wrong order) MUST fail closed.
             let ir_wrong_order = build_ir(&[
@@ -2438,7 +2522,9 @@ mod tests {
                 vec![StateEffect::Checkpoint(kind)],
             ]);
             assert_eq!(
-                compiler.compile(&ir_wrong_order, HwProfile::AppleM4Max, spec, None).unwrap_err(),
+                compiler
+                    .compile(&ir_wrong_order, HwProfile::AppleM4Max, spec, None)
+                    .unwrap_err(),
                 CompileError::UncheckpointedSpeculativeMutation(kind)
             );
 
@@ -2448,13 +2534,17 @@ mod tests {
                 vec![StateEffect::Write(kind)],
             ]);
             assert_eq!(
-                compiler.compile(&ir_wrong_kind, HwProfile::AppleM4Max, spec, None).unwrap_err(),
+                compiler
+                    .compile(&ir_wrong_kind, HwProfile::AppleM4Max, spec, None)
+                    .unwrap_err(),
                 CompileError::UncheckpointedSpeculativeMutation(kind)
             );
 
             // 4. Pure Read without checkpoint is allowed under SpecVerify.
             let ir_read = build_ir(&[vec![StateEffect::Read(kind)]]);
-            assert!(compiler.compile(&ir_read, HwProfile::AppleM4Max, spec, None).is_ok());
+            assert!(compiler
+                .compile(&ir_read, HwProfile::AppleM4Max, spec, None)
+                .is_ok());
 
             // 5. Proper Checkpoint -> Write -> Rollback passes verification.
             let ir_safe = build_ir(&[
@@ -2462,7 +2552,9 @@ mod tests {
                 vec![StateEffect::Write(kind)],
                 vec![StateEffect::Rollback(kind)],
             ]);
-            assert!(compiler.compile(&ir_safe, HwProfile::AppleM4Max, spec, None).is_ok());
+            assert!(compiler
+                .compile(&ir_safe, HwProfile::AppleM4Max, spec, None)
+                .is_ok());
         }
     }
 }

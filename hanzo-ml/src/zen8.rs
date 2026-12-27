@@ -7,9 +7,9 @@
 pub use crate::zen::{attention, generation, hyper, memory, moe, quant, recurrence, residual};
 pub use crate::zen7::{
     try_gdn_decode_mixer_128, try_hyper_combine, try_hyper_combine_gated, try_hyper_mean,
-    try_hyper_rms_norm, try_hyper_silu_div, try_hyper_split_silu_inj, try_moe_route,
-    try_moe_weighted_combine, try_mul_sigmoid, try_qk_norm_partial_rope, zen7_dsl_enabled,
-    Zen7Composition,
+    try_hyper_rms_norm, try_hyper_silu_div, try_hyper_split_silu_inj, try_moe_bin_ids,
+    try_moe_route, try_moe_swiglu_merged, try_moe_weighted_combine, try_mul_sigmoid,
+    try_qk_norm_partial_rope, zen7_dsl_enabled, Zen7Composition,
 };
 
 /// Canonical capability matrix for Zen 8.
