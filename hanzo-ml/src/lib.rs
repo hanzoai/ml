@@ -107,6 +107,8 @@ pub mod act;
 pub mod autograd_live;
 pub mod dflash2_qsa;
 mod dflash2_qsa_dispatch;
+pub mod loop_ops;
+pub mod loop_ref;
 pub mod moe;
 pub mod moe_grouped;
 pub mod nullspace;
