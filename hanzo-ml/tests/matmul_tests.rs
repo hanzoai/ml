@@ -294,3 +294,125 @@ test_device!(
 );
 test_device!(squeeze_mm, squeeze_mm_cpu, squeeze_mm_gpu, squeeze_mm_metal);
 test_device!(mm_layout, mm_layout_cpu, mm_layout_gpu, mm_layout_metal);
+
+#[test]
+fn short_projection_with_offset_broadcast_and_column_tail() -> Result<()> {
+    let (b, m, k, n) = (2, 7, 1024, 1031);
+    let x = Tensor::from_vec(
+        (0..b * m * k)
+            .map(|i| if i % k == i / k { 1f32 } else { 0. })
+            .collect::<Vec<_>>(),
+        (b, m, k),
+        &Device::Cpu,
+    )?;
+    let w = Tensor::from_vec(
+        (0..(n + 1) * k)
+            .map(|i| (i % 251) as f32)
+            .collect::<Vec<_>>(),
+        (n + 1, k),
+        &Device::Cpu,
+    )?
+    .narrow(0, 1, n)?;
+    for dtype in [DType::F32, DType::F16] {
+        let weights = w.to_dtype(dtype)?.t()?.broadcast_left(b)?;
+        // The batch-invariant rhs folds (2, 7) into one (14, k) left side, so this
+        // takes the short-projection path.
+        let y = x.to_dtype(dtype)?.matmul(&weights)?.to_dtype(DType::F32)?;
+        assert_eq!(y.dims(), [b, m, n]);
+        for (i, row) in y.reshape((b * m, n))?.to_vec2::<f32>()?.iter().enumerate() {
+            for (j, val) in row.iter().enumerate() {
+                assert_eq!(*val, (((j + 1) * k + i) % 251) as f32);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn row_major_projection_matches_reference() -> Result<()> {
+    // Linear-layer shaped products: single rows, vector tails in the reduction axis, tile
+    // remainders in both directions, and an input taller than one cache block.
+    for (m, n, k) in [(1, 9, 128), (5, 7, 131), (70, 33, 1000), (300, 6, 1024)] {
+        let x = (0..m * k)
+            .map(|i| ((i * 7 + 3) % 29) as f32 / 17. - 0.8)
+            .collect::<Vec<_>>();
+        let w = (0..n * k)
+            .map(|i| ((i * 5 + 11) % 31) as f32 / 19. - 0.7)
+            .collect::<Vec<_>>();
+        let y = Tensor::from_vec(x.clone(), (m, k), &Device::Cpu)?
+            .matmul(&Tensor::from_vec(w.clone(), (n, k), &Device::Cpu)?.t()?)?
+            .to_vec2::<f32>()?;
+        for (i, row) in y.iter().enumerate() {
+            for (j, &got) in row.iter().enumerate() {
+                let want = (0..k)
+                    .map(|l| f64::from(x[i * k + l]) * f64::from(w[j * k + l]))
+                    .sum::<f64>() as f32;
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.),
+                    "m={m} n={n} k={k} [{i}][{j}] got {got} want {want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_projection_at_the_storage_entry_point() -> Result<()> {
+    use hanzo_ml::backend::BackendStorage;
+    use hanzo_ml::{CpuStorage, Layout};
+
+    // Tensor::matmul returns early for empty outputs; the storage method is public too.
+    let (m, n, k) = (0, 161, 128);
+    let lhs = CpuStorage::F32(vec![]);
+    let rhs = CpuStorage::F32(vec![1f32; n * k]);
+    let lhs_l = Layout::contiguous((m, k));
+    let rhs_l = Layout::contiguous((n, k)).transpose(0, 1)?;
+    let out = lhs.matmul(&rhs, (1, m, n, k), &lhs_l, &rhs_l)?;
+    let CpuStorage::F32(out) = out else {
+        panic!("f32 inputs give an f32 output")
+    };
+    assert!(out.is_empty());
+    Ok(())
+}
+
+#[test]
+fn row_major_projection_from_rayon_workers() -> Result<()> {
+    use rayon::prelude::*;
+
+    // Large enough to be split across threads. Several rayon workers call it at once, as
+    // concurrent requests inside a thread pool would.
+    let (m, n, k) = (33, 257, 512);
+    let x = (0..m * k)
+        .map(|i| ((i * 7 + 3) % 29) as f32 / 17. - 0.8)
+        .collect::<Vec<_>>();
+    let w = (0..n * k)
+        .map(|i| ((i * 5 + 11) % 31) as f32 / 19. - 0.7)
+        .collect::<Vec<_>>();
+    let want = (0..m * n)
+        .map(|ij| {
+            let (i, j) = (ij / n, ij % n);
+            (0..k)
+                .map(|l| f64::from(x[i * k + l]) * f64::from(w[j * k + l]))
+                .sum::<f64>() as f32
+        })
+        .collect::<Vec<_>>();
+    let x = Tensor::from_vec(x, (m, k), &Device::Cpu)?;
+    let w_t = Tensor::from_vec(w, (n, k), &Device::Cpu)?.t()?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        (0..24).into_par_iter().try_for_each(|_| -> Result<()> {
+            let got = x.matmul(&w_t)?.flatten_all()?.to_vec1::<f32>()?;
+            for (ij, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * w.abs().max(1.),
+                    "[{ij}] got {g} want {w}"
+                );
+            }
+            Ok(())
+        })
+    })
+}

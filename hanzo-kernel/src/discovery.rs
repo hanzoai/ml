@@ -679,7 +679,12 @@ mod tests {
         let fp1 = base.hw_fp();
         assert_eq!(fp1.len(), 64);
         assert_eq!(fp1, base.hw_fp());
-        assert_ne!(fp1, base.clone().with_kernel_rev("0.2.50").hw_fp());
+        assert_ne!(
+            fp1,
+            base.clone()
+                .with_kernel_rev(format!("{KERNEL_REV}-other"))
+                .hw_fp()
+        );
         let mut drv = base.clone();
         drv.driver_version = "cuda-13.1".into();
         assert_ne!(fp1, drv.hw_fp());
