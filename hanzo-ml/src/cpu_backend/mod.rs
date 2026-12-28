@@ -1473,6 +1473,39 @@ impl Map2 for ConvTranspose2D<'_> {
     }
 }
 
+/// Below this many multiply-adds a projection is not worth a parallel region.
+#[cfg(target_arch = "x86_64")]
+const ROWDOT_PAR_MIN: usize = 1 << 16;
+
+/// The row kernels need rows long enough to fill their vectors. Above a few thousand input
+/// rows the packed product has the better cache behavior. An empty input has an empty
+/// output, which leaves no room for the per-block output offsets.
+#[cfg(target_arch = "x86_64")]
+fn rowdot_wanted(m: usize, k: usize) -> bool {
+    k >= 128 && (1..=2048).contains(&m)
+}
+
+/// The lhs and destination of a row-major `(m, n, k)` projection, checked before a kernel
+/// takes raw pointers to them. Panics if either buffer is too short.
+#[cfg(all(not(feature = "mkl"), not(feature = "accelerate")))]
+fn projection<'a, T>(
+    lhs: &'a [T],
+    dst: &'a mut [T],
+    (m, n, k): (usize, usize, usize),
+) -> (&'a [T], &'a mut [T]) {
+    assert!(
+        lhs.len() >= m * k,
+        "matmul: lhs holds {} values, needs m*k = {m}*{k}",
+        lhs.len()
+    );
+    assert!(
+        dst.len() >= m * n,
+        "matmul: dst holds {} values, needs m*n = {m}*{n}",
+        dst.len()
+    );
+    (&lhs[..m * k], &mut dst[..m * n])
+}
+
 struct MatMul((usize, usize, usize, usize));
 
 impl MatMul {
@@ -1571,6 +1604,116 @@ impl Map2 for MatMul {
             // over itself, so a stride-zero batch on lhs goes through the loop below.
             (b, m, n, k)
         };
+        let row_major = (lhs_rs, lhs_cs) == (k, 1) && (rhs_rs, rhs_cs) == (1, k);
+        // A linear projection: both operands are row-major along the reduction axis, so the
+        // product is a grid of row dot products that needs no packing.
+        #[cfg(target_arch = "x86_64")]
+        if T::DTYPE == DType::F32 && b == 1 && row_major && rowdot_wanted(m, k) {
+            if let Some(isa) = crate::cpu::rowdot::Isa::detect() {
+                let cols = isa.weight_block(k);
+                // `b == 1` (see the guard), so `dst` is one row-major (m, n) matrix.
+                let (lhs, out) = projection(lhs, &mut dst, (m, n, k));
+                let (lhs_len, out_len) = (lhs.len(), out.len());
+                let dst_addr = out.as_mut_ptr().expose_provenance();
+                let lhs_addr = lhs.as_ptr().expose_provenance();
+                let run = |(block, weights): (usize, &[T])| {
+                    // SAFETY: T is f32 (checked above). Each task writes the disjoint columns
+                    // [block*cols, block*cols + weights.len()/k) of every n-wide row, and the
+                    // allocations stay live until all tasks have joined.
+                    unsafe {
+                        crate::cpu::rowdot::rows_dot(
+                            isa,
+                            (m, weights.len() / k, k),
+                            std::ptr::slice_from_raw_parts(
+                                std::ptr::with_exposed_provenance::<f32>(lhs_addr),
+                                lhs_len,
+                            ),
+                            std::ptr::slice_from_raw_parts(
+                                weights.as_ptr().cast::<f32>(),
+                                weights.len(),
+                            ),
+                            std::ptr::slice_from_raw_parts_mut(
+                                std::ptr::with_exposed_provenance_mut::<f32>(dst_addr)
+                                    .add(block * cols),
+                                out_len - block * cols,
+                            ),
+                            n,
+                        );
+                    }
+                };
+                let weights = &rhs[..n * k];
+                if num_threads > 1 && m * n * k >= ROWDOT_PAR_MIN {
+                    // The tensor storage locks are held here, so the caller must not pick
+                    // up other queued jobs while it waits. The barrier pool has its own
+                    // threads and no queue; a nested call runs inline.
+                    let (span, blocks) = (cols * k, n.div_ceil(cols));
+                    crate::utils::barrier_pool().execute_chunked(blocks, |range| {
+                        for block in range {
+                            let lo = block * span;
+                            run((block, &weights[lo..weights.len().min(lo + span)]));
+                        }
+                    });
+                } else {
+                    weights.chunks(cols * k).enumerate().for_each(run);
+                }
+                return Ok(dst);
+            }
+        }
+        // For short projections each depth panel would start another parallel packing and
+        // compute pass. Give each task whole weight rows and let it finish the reduction.
+        const COLS: usize = 32;
+        // F16 packing widens the left panel per task. Share that work on taller inputs.
+        let max_rows = match T::DTYPE {
+            DType::F32 => 512,
+            DType::F16 => 64,
+            _ => 0,
+        };
+        if cfg!(target_arch = "x86_64")
+            && num_threads > 1
+            && b == 1
+            && (2..=max_rows).contains(&m)
+            && n >= 1024
+            && k >= 1024
+            && row_major
+        {
+            // `b == 1` (see the guard), so `dst` is one row-major (m, n) matrix.
+            let (lhs, out) = projection(lhs, &mut dst, (m, n, k));
+            let dst_addr = out.as_mut_ptr().expose_provenance();
+            rhs[..n * k]
+                .par_chunks(COLS * k)
+                .enumerate()
+                .for_each(|(block, weights)| {
+                    let cols = weights.len() / k;
+                    // SAFETY: each task writes disjoint columns [block*COLS, block*COLS+cols)
+                    // of every n-wide row. The allocation stays live until all tasks have joined.
+                    unsafe {
+                        let out =
+                            std::ptr::with_exposed_provenance_mut::<T>(dst_addr).add(block * COLS);
+                        gemm(
+                            m,
+                            cols,
+                            k,
+                            out,
+                            1,
+                            n as isize,
+                            false,
+                            lhs.as_ptr(),
+                            1,
+                            k as isize,
+                            weights.as_ptr(),
+                            k as isize,
+                            1,
+                            T::zero(),
+                            T::one(),
+                            false,
+                            false,
+                            false,
+                            Parallelism::None,
+                        );
+                    }
+                });
+            return Ok(dst);
+        }
         for step in 0..b {
             let lhs_p = &lhs[step * a_skip..];
             let rhs_p = &rhs[step * b_skip..];
@@ -3549,4 +3692,55 @@ macro_rules! map_dtype {
             s => Err(Error::UnsupportedDTypeForOp(s.dtype(), $name).bt())?,
         }
     };
+}
+
+#[cfg(all(test, not(feature = "mkl"), not(feature = "accelerate")))]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "matmul: lhs holds 5 values, needs m*k = 2*3")]
+    fn short_lhs_is_refused() {
+        projection(&[0f32; 5], &mut [0f32; 8], (2, 4, 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "matmul: dst holds 7 values, needs m*n = 2*4")]
+    fn short_dst_is_refused() {
+        projection(&[0f32; 6], &mut [0f32; 7], (2, 4, 3));
+    }
+
+    /// A projection large enough for the x86-64 kernels, with one lhs value missing.
+    #[cfg(target_arch = "x86_64")]
+    fn short_projection<T: WithDType + num_traits::Num>() {
+        // With one thread the split path is not taken, and nothing here would check.
+        assert!(
+            crate::utils::get_num_threads() > 1,
+            "this test needs two threads"
+        );
+        let (m, n, k) = (2usize, 1024usize, 1024usize);
+        let lhs = vec![T::zero(); m * k - 1];
+        let rhs = vec![T::zero(); n * k];
+        let _ = MatMul((1, m, n, k)).f(
+            &lhs,
+            &Layout::contiguous((m, k)),
+            &rhs,
+            &Layout::new((k, n).into(), vec![1, k], 0),
+        );
+    }
+
+    // f32 takes the row-dot kernel where the CPU has one, f16 the split path.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "matmul: lhs holds 2047 values")]
+    fn matmul_refuses_a_short_f32_lhs() {
+        short_projection::<f32>()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "matmul: lhs holds 2047 values")]
+    fn matmul_refuses_a_short_f16_lhs() {
+        short_projection::<half::f16>()
+    }
 }
