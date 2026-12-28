@@ -386,8 +386,18 @@ impl MetalDevice {
     }
 }
 
+/// Metal's page. Sizes up to it go to the next power of two.
+const PAGE: usize = 16 * 1024;
+
+/// The size a new buffer gets for a request: above a page, the next sixteenth of the power of two
+/// above it, so that no more than an eighth is left over.
 fn buf_size(size: usize) -> usize {
-    size.next_power_of_two()
+    let power = size.next_power_of_two();
+    if size <= PAGE {
+        power
+    } else {
+        size.next_multiple_of((power / 16).max(PAGE))
+    }
 }
 
 /// Applies the [`BufferBuilder`] label, clearing any stale label on a reused pooled buffer.
@@ -515,6 +525,20 @@ mod tests {
     }
 
     #[test]
+    fn a_large_buffer_leaves_at_most_an_eighth_over() {
+        assert_eq!(buf_size(PAGE), PAGE);
+        assert_eq!(buf_size(PAGE + 1), 2 * PAGE);
+        assert_eq!(buf_size(1 << 30), 1 << 30);
+        // The logits of 1,200 tokens in f32: 1.19 GB, not 2 GiB.
+        let logits = 1200 * 248_320 * 4;
+        assert!(buf_size(logits) >= logits && buf_size(logits) < logits + logits / 8);
+        for size in (PAGE + 1..1 << 22).step_by(4099) {
+            let got = buf_size(size);
+            assert!(got >= size && got - size <= (size / 8).max(PAGE), "{size} -> {got}");
+        }
+    }
+
+    #[test]
     fn test_buf_size_bf16_f16_scalar() {
         // BF16 and F16 are 2 bytes per element. A scalar tensor requests
         // a 2-byte buffer. This must not be rounded down to 1.
@@ -522,9 +546,12 @@ mod tests {
     }
 }
 
+/// The smallest free buffer that holds `size` bytes and is at most twice what a new one would be:
+/// a small tensor that lives long must not hold a large buffer.
 fn find_available_buffer(size: usize, buffers: &BufferMap) -> Option<Arc<Buffer>> {
+    let most = buf_size(size).saturating_mul(2);
     let mut best_buffer: Option<&Arc<Buffer>> = None;
-    let mut best_buffer_size = usize::MAX;
+    let mut best_buffer_size = most.saturating_add(1);
     for (buffer_size, subbuffers) in buffers.iter() {
         if buffer_size >= &size && buffer_size < &best_buffer_size {
             for sub in subbuffers {
