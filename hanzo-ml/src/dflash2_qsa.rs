@@ -1207,7 +1207,9 @@ pub fn try_qsa_gather_paged_kv(
     }
     let cache_dtype = cache.dtype();
     let is_fp8 = cache_dtype == DType::F8E4M3;
-    let out_dtype = if is_fp8 {
+    let is_fp8_packed_u32 =
+        cache_dtype == DType::U32 && cache.device().is_vulkan() && target_dtype.is_some();
+    let out_dtype = if is_fp8 || is_fp8_packed_u32 {
         target_dtype.unwrap_or(DType::BF16)
     } else {
         cache_dtype
@@ -1220,7 +1222,7 @@ pub fn try_qsa_gather_paged_kv(
     }
     let out_shape = (heads, n_tokens, dim);
 
-    let scale_f32_opt = if is_fp8 {
+    let scale_f32_opt = if is_fp8 || is_fp8_packed_u32 {
         let s = match scale {
             Some(sc) => {
                 let sc = if sc.device().same_device(cache.device()) {
@@ -1402,6 +1404,25 @@ pub fn try_qsa_gather_paged_kv(
         }
         #[cfg(feature = "vulkan")]
         crate::Device::Vulkan(dev) => {
+            if is_fp8_packed_u32 {
+                let Some(sc_t) = &scale_f32_opt else {
+                    return Ok(None);
+                };
+                return crate::dflash2_qsa_dispatch::dispatch_vulkan_qsa_gather_fp8_u32(
+                    dev,
+                    cache,
+                    sc_t,
+                    block_table,
+                    tokens,
+                    layout_kind,
+                    heads,
+                    dim,
+                    block_size,
+                    x_vec,
+                    n_tokens,
+                    out_dtype,
+                );
+            }
             if is_fp8 || cache.dtype() != DType::F32 {
                 return Ok(None);
             }
@@ -1427,12 +1448,8 @@ pub fn try_qsa_gather_paged_kv(
                 x_vec,
                 n_tokens,
             )?;
-            let out_t = Tensor::from_storage(
-                Storage::Vulkan(out),
-                out_shape,
-                BackpropOp::none(),
-                false,
-            );
+            let out_t =
+                Tensor::from_storage(Storage::Vulkan(out), out_shape, BackpropOp::none(), false);
             let out_t = if out_dtype == DType::F32 {
                 out_t
             } else {
@@ -1447,9 +1464,9 @@ pub fn try_qsa_gather_paged_kv(
 /// Cross-backend zero-sync GPU DSL QSA sparse prefill attention over GPU-resident `top_groups`
 /// (`[sparse_n, blocks]` u32, padded with `u32::MAX`) and either an Eager or Paged KV cache.
 ///
-/// Runs across Vulkan (Intel Arc Pro B60/B70 Xe2, AMD Wave64, NVIDIA Wave32), CUDA, and Metal.
+/// Runs across Vulkan (Intel Arc Pro B60/B70 Xe2, AMD Wave64, NVIDIA Wave32), CUDA, ROCm, and Metal.
 ///
-/// - `q`: `[heads, sparse_n, head_dim]` (`F32`/`F16`/`BF16` on CUDA/Metal; `F32` on Vulkan; `head_dim <= 256`)
+/// - `q`: `[heads, sparse_n, head_dim]` (`F32`/`F16`/`BF16` on CUDA/ROCm/Metal; `F32` on Vulkan; `head_dim <= 256`)
 /// - `k`, `v`: matching dtype as `q`, shaped per `kv_layout`:
 ///   - `0` (Eager): `[1, kv_heads, kv_stride, head_dim]` or `[kv_heads, kv_stride, head_dim]`
 ///   - `1` (Paged Standard): `k = [num_blocks, kv_heads, head_dim / x_vec, block_size, x_vec]`,
@@ -1581,6 +1598,11 @@ pub fn try_qsa_sparse_prefill(
                 false,
             )))
         }
+        #[cfg(feature = "rocm")]
+        crate::Device::Rocm(dev) => crate::dflash2_qsa_dispatch::dispatch_rocm_qsa_sparse_prefill(
+            dev, dtype, q, k, v, top_groups, bt, sparse_n, heads, kv_heads, head_dim, kv_stride,
+            blocks, ratio, pos_start, kv_layout, bs_arg, xv_arg,
+        ),
         #[cfg(feature = "metal")]
         crate::Device::Metal(dev) => {
             let qc = ensure_contiguous_view(q)?;

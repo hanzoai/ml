@@ -1,0 +1,18 @@
+---
+title: Low-Memory SSD Expert Streaming
+description: Run 35B+ sparse MoE models under strict RAM budgets from 256 MiB mobile devices to 2 GB and 8 GB workstation caches.
+---
+
+`hanzo_ml::quantized::expert_stream` streams routed MoE expert banks from NVMe/SSD through a lock-free concurrent LRU cache with batch prefetch (`fetch_batch`), post-prefill demotion (`demote`), and OS page-cache bypass (`F_NOCACHE` on macOS/iOS, `POSIX_FADV_DONTNEED` on Linux).
+
+## Built-in Profiles (`LowMemoryProfile`)
+
+| Profile | Aliases | Expert Cache | Typical Peak RAM | Page-Cache Bypass | Prefill Chunk | Target Hardware |
+|---|---|---|---|---|---|---|
+| `ultra` | `ios`, `edge`, `256m` | 256 MiB | ~2.2 GiB | On | 256 | 2–4 GB RAM mobile / embedded |
+| `mobile` | `phone`, `1g` | 1 GiB | ~2.9 GiB | On | 512 | 4–8 GB RAM mobile / thin client |
+| `laptop` | `macos`, `2g` | 2 GiB | ~3.9 GiB | On | 1024 | 8–16 GB RAM notebooks |
+| `workstation` | `8g`, `stream` | 8 GiB | ~9.9 GiB | On | 2048 | 16–24 GB RAM SSD streaming |
+| `console` | — | Resident | ~11.5 GiB | Off | 1024 | 16 GB UMA RDNA 2 (`gfx1013`) |
+| `handheld` | `apu` | Resident | ~11.5 GiB | Off | 2048 | 24 GB UMA RDNA 3.5 (`gfx1150`) |
+| `desktop` | `resident`, `off` | Resident | Uncapped | Off | 4096 | 32 GB+ desktop / server GPUs |

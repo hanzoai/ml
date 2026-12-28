@@ -4,7 +4,7 @@
 use crate::prelude::*;
 
 /// `y = gelu(g) u`, elementwise over `n = meta[0]` values.
-#[kernel(targets(cuda, rocm, metal, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn geglu<F: Float>(g: &Array<F>, u: &Array<F>, y: &mut Array<F>, meta: &Array<u32>) {
     let i = ABSOLUTE_POS;
     if i < meta[0] as usize {
@@ -15,7 +15,7 @@ pub fn geglu<F: Float>(g: &Array<F>, u: &Array<F>, y: &mut Array<F>, meta: &Arra
 }
 
 /// `dg = dy u gelu'(g)`, `du = dy gelu(g)`, `gelu'(x) = Φ(x) + x φ(x)`.
-#[kernel(targets(cuda, rocm, metal, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn geglu_back<F: Float>(
     g: &Array<F>,
     u: &Array<F>,

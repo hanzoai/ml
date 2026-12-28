@@ -37,10 +37,17 @@ pub struct Captured {
 }
 
 impl Captured {
-    /// Entry-point name declared in the source, for MSL (`[[kernel]]\nvoid <name>(`) and CUDA/HIP
-    /// (`__global__ void [__launch_bounds__(...)] <name>(`).
+    /// Entry-point name declared in the source, for MSL (`[[kernel]]\nvoid <name>(`), CUDA/HIP
+    /// (`__global__ void [__launch_bounds__(...)] <name>(`), and WGSL (`@compute ... fn <name>(`).
     pub fn entry(&self) -> Option<&str> {
         let s = &self.source;
+        if let Some(at) = s.find("@compute") {
+            let rest = &s[at..];
+            let f = rest.find("fn ")? + "fn ".len();
+            let rest = rest[f..].trim_start();
+            let end = rest.find('(')?;
+            return Some(rest[..end].trim());
+        }
         let at = s.find("[[kernel]]").or_else(|| s.find("__global__"))?;
         let rest = &s[at..];
         let v = rest.find("void ")? + "void ".len();
@@ -287,5 +294,14 @@ mod tests {
     fn truncated_block_is_ignored() {
         let c = parse_log("[START_KERNEL_COMPILATION]\nsource:\n```cpp\nvoid x(");
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn parses_wgsl_compute_entries_for_wgpu_dx12_target() {
+        let wgsl_log = "[START_KERNEL_COMPILATION]\nname: wgsl_k\nsource:\n```wgsl\n@group(0) @binding(0) var<storage, read_write> out: array<f32>;\n\n@compute\n@workgroup_size(64, 1, 1)\nfn matvec_pq2_0_gguf_f_f32(@builtin(global_invocation_id) id: vec3<u32>) {\n}\n```\n[END_KERNEL_COMPILATION]\n";
+        let c = parse_log(wgsl_log);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].lang, "wgsl");
+        assert_eq!(c[0].entry(), Some("matvec_pq2_0_gguf_f_f32"));
     }
 }

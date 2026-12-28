@@ -116,6 +116,156 @@ fn wgpuerr<E: std::fmt::Display>(e: E) -> Error {
     Error::Msg(format!("wgpu: {e}"))
 }
 
+/// Probed hardware metadata and capability limits for a [`WgpuDevice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuAdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub driver: String,
+    pub is_integrated: bool,
+    pub shader_f16: bool,
+    pub max_buffer_size: u64,
+    pub max_storage_buffer_binding_size: u32,
+}
+
+/// Resolve the zero-env, hardware-optimal `wgpu::Backends` bitmask for a target `(os, arch)`.
+///
+/// - Web (`wasm32`): `BROWSER_WEBGPU`
+/// - Windows: `DX12 | VULKAN` (native DirectX 12 preferred, Vulkan fallback)
+/// - macOS: `METAL`
+/// - Linux: `VULKAN | GL` (Vulkan preferred, OpenGL compute fallback; software rasterizers filtered)
+/// - Other platforms: `PRIMARY`
+pub fn wgpu_target_backends_for(target_os: &str, target_arch: &str) -> wgpu::Backends {
+    if target_arch == "wasm32" {
+        wgpu::Backends::BROWSER_WEBGPU
+    } else if target_os == "windows" {
+        wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+    } else if target_os == "macos" {
+        wgpu::Backends::METAL
+    } else if target_os == "linux" {
+        wgpu::Backends::VULKAN | wgpu::Backends::GL
+    } else {
+        wgpu::Backends::PRIMARY
+    }
+}
+
+/// Active host platform's zero-env `wgpu::Backends` bitmask.
+pub fn wgpu_target_backends() -> wgpu::Backends {
+    wgpu_target_backends_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Returns `true` when an adapter is a CPU / software rasterizer that should be skipped when
+/// selecting a hardware GPU accelerator.
+fn is_software_adapter(device_type: wgpu::DeviceType, name: &str) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("softpipe")
+        || lower.contains("swrast")
+        || lower.contains("swiftshader")
+        || lower.contains("microsoft basic render driver")
+        || lower.contains("warp")
+}
+
+/// Lower `(backend_priority, device_type_priority)` ranks higher.
+///
+/// Prioritizes native OS graphics APIs (DX12 > Vulkan on Windows, Metal on macOS, Vulkan > GL on
+/// Linux, BrowserWebGpu on Web) and `PowerPreference::HighPerformance` (`DiscreteGpu` before
+/// `IntegratedGpu`).
+fn adapter_selection_rank(
+    target_os: &str,
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+) -> (u8, u8) {
+    let backend_prio = match target_os {
+        "windows" => match backend {
+            wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Vulkan => 1,
+            _ => 2,
+        },
+        "macos" => match backend {
+            wgpu::Backend::Metal => 0,
+            _ => 1,
+        },
+        "linux" => match backend {
+            wgpu::Backend::Vulkan => 0,
+            wgpu::Backend::Gl => 1,
+            _ => 2,
+        },
+        _ => match backend {
+            wgpu::Backend::BrowserWebGpu => 0,
+            wgpu::Backend::Dx12 | wgpu::Backend::Vulkan | wgpu::Backend::Metal => 1,
+            wgpu::Backend::Gl => 2,
+            _ => 3,
+        },
+    };
+    let dev_prio = match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    };
+    (backend_prio, dev_prio)
+}
+
+/// Select the hardware-probed `wgpu::Features` to request on `adapter`.
+///
+/// Enables `SHADER_F16` whenever supported by the adapter so FP16 WGSL compute paths can execute
+/// natively without runtime feature failures on older drivers.
+pub fn resolve_wgpu_features(supported: wgpu::Features) -> wgpu::Features {
+    let mut req = wgpu::Features::empty();
+    if supported.contains(wgpu::Features::SHADER_F16) {
+        req |= wgpu::Features::SHADER_F16;
+    }
+    req
+}
+
+/// Rank and deduplicate physical GPU adapters exposed across multiple APIs (e.g. the same GPU
+/// appearing under both DX12 and Vulkan on Windows, or Vulkan and GL on Linux), keeping the
+/// highest-priority backend per physical device and rejecting software adapters.
+fn select_hardware_adapter_indices(
+    target_os: &str,
+    infos: &[(wgpu::Backend, wgpu::DeviceType, u32, u32, &str)],
+) -> Vec<usize> {
+    let mut candidates: Vec<(usize, (u8, u8), u32, u32, String)> = infos
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, dtype, _, _, name))| !is_software_adapter(*dtype, name))
+        .map(|(idx, (backend, dtype, vendor, device, name))| {
+            (
+                idx,
+                adapter_selection_rank(target_os, *backend, *dtype),
+                *vendor,
+                *device,
+                name.to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    candidates.sort_by_key(|(idx, rank, _, _, _)| (*rank, *idx));
+
+    let mut seen: Vec<(u32, u32, String)> = Vec::with_capacity(candidates.len());
+    let mut selected = Vec::with_capacity(candidates.len());
+    for (idx, _, vendor, device, norm_name) in candidates {
+        let key = if vendor != 0 && device != 0 {
+            (vendor, device, String::new())
+        } else {
+            (0, 0, norm_name)
+        };
+        if !seen.contains(&key) {
+            seen.push(key);
+            selected.push(idx);
+        }
+    }
+    selected
+}
+
 struct WgpuInner {
     #[allow(dead_code)] // held to keep the wgpu instance alive for the device's lifetime
     instance: wgpu::Instance,
@@ -126,6 +276,8 @@ struct WgpuInner {
     gpu_id: usize,
     // Human-readable "<adapter name> [<backend>]" of the selected adapter (for Debug / reports).
     adapter_desc: String,
+    // Structured probed adapter metadata + requested limits & SHADER_F16 capability.
+    adapter_info: WgpuAdapterInfo,
     // CPU-side RNG seed (kernels are deterministic; randoms are generated on the CPU then uploaded).
     seed: Mutex<u64>,
     // kernel name -> compiled compute pipeline. &'static str keys: kernel names are compile-time
@@ -197,6 +349,31 @@ impl WgpuDevice {
     /// The selected adapter as "<name> [<backend>]" (e.g. "NVIDIA GB10 [Vulkan]"). For reports/logs.
     pub fn adapter_description(&self) -> &str {
         &self.inner.adapter_desc
+    }
+
+    /// Structured adapter capabilities, graphics backend, and requested limits.
+    pub fn adapter_info(&self) -> &WgpuAdapterInfo {
+        &self.inner.adapter_info
+    }
+
+    /// Whether `wgpu::Features::SHADER_F16` was supported by the adapter and enabled on this device.
+    pub fn supports_shader_f16(&self) -> bool {
+        self.inner.adapter_info.shader_f16
+    }
+
+    /// Maximum single storage buffer binding size (bytes) enabled on this device.
+    pub fn max_storage_buffer_binding_size(&self) -> u32 {
+        self.inner.adapter_info.max_storage_buffer_binding_size
+    }
+
+    /// Maximum buffer allocation size (bytes) enabled on this device.
+    pub fn max_buffer_size(&self) -> u64 {
+        self.inner.adapter_info.max_buffer_size
+    }
+
+    /// Whether the probed adapter reports an integrated/unified-memory GPU.
+    pub fn is_integrated(&self) -> bool {
+        self.inner.adapter_info.is_integrated
     }
 
     // Get or compile+cache the compute pipeline for `name`. Uses an auto-derived bind group layout
@@ -784,6 +961,21 @@ impl WgpuStorage {
 
     // --- native fused ops (mirror VulkanStorage), used by storage.rs dispatch wrappers ---
 
+    /// Elementwise sigmoid `1 / (1 + exp(-x))` via the native `sigmoid` WGSL kernel.
+    pub fn sigmoid(&self, layout: &Layout) -> Result<WgpuStorage> {
+        let mut xk = None;
+        let xb = self.contig_buf(layout, &mut xk)?;
+        let n = layout.shape().elem_count();
+        let out = self.device.alloc_f32(n)?;
+        self.device.dispatch(
+            "sigmoid",
+            &[&xb, &out.buffer],
+            &pack_u32(&[n as u32]),
+            Self::groups_1d(n),
+        )?;
+        Ok(out)
+    }
+
     /// softmax over the last dim. `self` is the input; `layout` its layout. One row per thread.
     pub fn softmax_last_dim(&self, layout: &Layout) -> Result<WgpuStorage> {
         let mut xk = None;
@@ -926,56 +1118,112 @@ impl BackendDevice for WgpuDevice {
     type Storage = WgpuStorage;
 
     fn new(ordinal: usize) -> Result<Self> {
-        // Backend selection by platform. On the GB10 box the real GPU driver is Vulkan (NVIDIA, the
-        // spark target); on Apple Silicon (macOS) there is no Vulkan ICD, the native GPU API is
-        // Metal, so target Metal there. GL is excluded either way so we never silently land on a
-        // software rasterizer through the GL backend.
-        #[cfg(target_os = "macos")]
-        const WGPU_BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
-        #[cfg(not(target_os = "macos"))]
-        const WGPU_BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
+        // Zero-env, OS-optimal backend selection:
+        // - Windows: DX12 first, Vulkan fallback
+        // - macOS: Metal
+        // - Linux: Vulkan first, GL fallback (software rasterizers filtered)
+        // - Web (wasm32): Browser WebGPU
+        let backends = wgpu_target_backends();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: WGPU_BACKENDS,
+            backends,
             ..Default::default()
         });
-        // Enumerate adapters on the selected backend and pick the `ordinal`-th NON-CPU one (skip
-        // llvmpipe / software), mirroring the raw-Vulkan backend's adapter filter. The GB10
-        // enumerates as an integrated GPU; Apple Silicon also enumerates as integrated (unified
-        // memory); llvmpipe enumerates as Cpu.
-        let mut gpus: Vec<wgpu::Adapter> = Vec::new();
-        for ad in instance.enumerate_adapters(WGPU_BACKENDS) {
-            let info = ad.get_info();
-            let is_cpu = info.device_type == wgpu::DeviceType::Cpu
-                || info.name.to_lowercase().contains("llvmpipe");
-            if !is_cpu {
-                gpus.push(ad);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let adapter = {
+            let raw_adapters: Vec<wgpu::Adapter> = instance.enumerate_adapters(backends);
+            let raw_infos: Vec<wgpu::AdapterInfo> =
+                raw_adapters.iter().map(|ad| ad.get_info()).collect();
+            let rank_inputs: Vec<(wgpu::Backend, wgpu::DeviceType, u32, u32, &str)> = raw_infos
+                .iter()
+                .map(|i| {
+                    (
+                        i.backend,
+                        i.device_type,
+                        i.vendor,
+                        i.device,
+                        i.name.as_str(),
+                    )
+                })
+                .collect();
+            let ordered = select_hardware_adapter_indices(std::env::consts::OS, &rank_inputs);
+            if let Some(&picked_idx) = ordered.get(ordinal) {
+                raw_adapters.into_iter().nth(picked_idx).unwrap()
+            } else if ordered.is_empty() && ordinal == 0 {
+                // Fallback to wgpu's PowerPreference::HighPerformance request_adapter path when
+                // enumeration yields no direct hardware match (e.g. virtualized/headless setups).
+                let ad =
+                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    }))
+                    .ok_or_else(|| Error::Msg("wgpu: no non-CPU GPU adapter".into()))?;
+                let info = ad.get_info();
+                if is_software_adapter(info.device_type, &info.name) {
+                    return Err(Error::Msg(format!(
+                        "wgpu: only software adapter available ({})",
+                        info.name
+                    )));
+                }
+                ad
+            } else if ordered.is_empty() {
+                return Err(Error::Msg("wgpu: no non-CPU GPU adapter".into()));
+            } else {
+                return Err(Error::Msg(format!("wgpu: no adapter at ordinal {ordinal}")));
             }
-        }
-        if gpus.is_empty() {
-            return Err(Error::Msg("wgpu: no non-CPU GPU adapter".into()));
-        }
-        // Prefer a discrete/integrated GPU at the requested ordinal; the GB10 is integrated.
-        let adapter = if ordinal < gpus.len() {
-            gpus.swap_remove(ordinal)
-        } else {
-            return Err(Error::Msg(format!("wgpu: no adapter at ordinal {ordinal}")));
         };
+
+        #[cfg(target_arch = "wasm32")]
+        let adapter = {
+            if ordinal != 0 {
+                return Err(Error::Msg(format!(
+                    "wgpu: wasm32 only supports ordinal 0, got {ordinal}"
+                )));
+            }
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+            .ok_or_else(|| Error::Msg("wgpu: no Browser WebGPU adapter available".into()))?
+        };
+
         let info = adapter.get_info();
         let adapter_desc = format!("{} [{:?}]", info.name, info.backend);
 
-        // Request the adapter's full limits so large buffers (weights, big GEMMs) are not clipped by
-        // wgpu's conservative defaults (128 MiB storage binding / 256 MiB buffer).
-        let limits = adapter.limits();
+        // Request the adapter's full limits (including max_storage_buffer_binding_size and
+        // max_buffer_size) so large weights and GEMMs are never clipped by wgpu's conservative
+        // defaults (128 MiB storage binding / 256 MiB buffer), and enable SHADER_F16 when
+        // supported by the adapter.
+        let required_limits = adapter.limits();
+        let required_features = resolve_wgpu_features(adapter.features());
+        let shader_f16 = required_features.contains(wgpu::Features::SHADER_F16);
+        let max_buffer_size = required_limits.max_buffer_size;
+        let max_storage_buffer_binding_size = required_limits.max_storage_buffer_binding_size;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("hanzo-ml-wgpu"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
+                required_features,
+                required_limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
         ))
         .map_err(wgpuerr)?;
+
+        let adapter_info = WgpuAdapterInfo {
+            name: info.name,
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            vendor: info.vendor,
+            device: info.device,
+            driver: info.driver,
+            is_integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
+            shader_f16,
+            max_buffer_size,
+            max_storage_buffer_binding_size,
+        };
 
         let inner = WgpuInner {
             instance,
@@ -984,6 +1232,7 @@ impl BackendDevice for WgpuDevice {
             queue,
             gpu_id: ordinal,
             adapter_desc,
+            adapter_info,
             seed: Mutex::new(299792458),
             pipelines: Mutex::new(HashMap::new()),
         };
@@ -1708,5 +1957,146 @@ impl BackendStorage for WgpuStorage {
         _: Option<f64>,
     ) -> Result<Self> {
         todo_wgpu!("upsample_bilinear2d")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_backends_match_os_and_arch_policy() {
+        assert_eq!(
+            wgpu_target_backends_for("windows", "x86_64"),
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        );
+        assert_eq!(
+            wgpu_target_backends_for("windows", "aarch64"),
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        );
+        assert_eq!(
+            wgpu_target_backends_for("macos", "aarch64"),
+            wgpu::Backends::METAL
+        );
+        assert_eq!(
+            wgpu_target_backends_for("linux", "x86_64"),
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        );
+        assert_eq!(
+            wgpu_target_backends_for("unknown", "wasm32"),
+            wgpu::Backends::BROWSER_WEBGPU
+        );
+        assert_eq!(
+            wgpu_target_backends_for("windows", "wasm32"),
+            wgpu::Backends::BROWSER_WEBGPU
+        );
+    }
+
+    #[test]
+    fn windows_prefers_dx12_discrete_and_deduplicates_vulkan_mirror() {
+        let infos = [
+            (
+                wgpu::Backend::Vulkan,
+                wgpu::DeviceType::DiscreteGpu,
+                0x10de,
+                0x2684,
+                "NVIDIA GeForce RTX 4090",
+            ),
+            (
+                wgpu::Backend::Dx12,
+                wgpu::DeviceType::Cpu,
+                0x1414,
+                0x008c,
+                "Microsoft Basic Render Driver",
+            ),
+            (
+                wgpu::Backend::Dx12,
+                wgpu::DeviceType::IntegratedGpu,
+                0x8086,
+                0xa780,
+                "Intel(R) UHD Graphics",
+            ),
+            (
+                wgpu::Backend::Dx12,
+                wgpu::DeviceType::DiscreteGpu,
+                0x10de,
+                0x2684,
+                "NVIDIA GeForce RTX 4090",
+            ),
+        ];
+        // DX12 RTX 4090 (idx 3) wins over Vulkan RTX 4090 (idx 0, deduplicated);
+        // DX12 iGPU (idx 2) is ordinal 1; WARP/Basic Render Driver (idx 1) is filtered out.
+        let picked = select_hardware_adapter_indices("windows", &infos);
+        assert_eq!(picked, vec![3, 2]);
+    }
+
+    #[test]
+    fn windows_falls_back_to_vulkan_when_dx12_absent() {
+        let infos = [
+            (
+                wgpu::Backend::Vulkan,
+                wgpu::DeviceType::DiscreteGpu,
+                0x1002,
+                0x744c,
+                "AMD Radeon RX 7900 XTX",
+            ),
+            (
+                wgpu::Backend::Dx12,
+                wgpu::DeviceType::Other,
+                0x1414,
+                0x008c,
+                "Microsoft Basic Render Driver",
+            ),
+        ];
+        let picked = select_hardware_adapter_indices("windows", &infos);
+        assert_eq!(picked, vec![0]);
+    }
+
+    #[test]
+    fn linux_prefers_vulkan_over_gl_and_filters_software_rasterizers() {
+        let infos = [
+            (
+                wgpu::Backend::Vulkan,
+                wgpu::DeviceType::Cpu,
+                0x10005,
+                0,
+                "llvmpipe (LLVM 18.1)",
+            ),
+            (
+                wgpu::Backend::Gl,
+                wgpu::DeviceType::DiscreteGpu,
+                0x10de,
+                0x2b85,
+                "NVIDIA RTX 5090",
+            ),
+            (
+                wgpu::Backend::Vulkan,
+                wgpu::DeviceType::DiscreteGpu,
+                0x10de,
+                0x2b85,
+                "NVIDIA RTX 5090",
+            ),
+            (
+                wgpu::Backend::Vulkan,
+                wgpu::DeviceType::Other,
+                0,
+                0,
+                "SwiftShader Device",
+            ),
+        ];
+        let picked = select_hardware_adapter_indices("linux", &infos);
+        assert_eq!(picked, vec![2]);
+    }
+
+    #[test]
+    fn shader_f16_feature_is_requested_only_when_supported() {
+        assert_eq!(
+            resolve_wgpu_features(wgpu::Features::empty()),
+            wgpu::Features::empty()
+        );
+        assert_eq!(
+            resolve_wgpu_features(wgpu::Features::SHADER_F16 | wgpu::Features::TIMESTAMP_QUERY),
+            wgpu::Features::SHADER_F16
+        );
     }
 }

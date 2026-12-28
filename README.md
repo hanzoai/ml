@@ -184,11 +184,20 @@ And then head over to
 - Simple syntax, looks and feels like PyTorch.
     - Model training.
     - Embed user-defined ops/kernels, such as [flash-attention v2](https://github.com/hanzoai/ml/blob/89ba005962495f2bfbda286e185e9c3c7f5300a3/hanzo-flash-attn/src/lib.rs#L152).
-- Backends.
-    - Optimized CPU backend, with MKL on x86 and Accelerate on macOS.
-    - CUDA, including unified memory on NVIDIA GB10 / DGX Spark, and multi-GPU via NCCL.
-    - Metal on Apple Silicon, ROCm on AMD, and Vulkan.
-    - WASM support, run your models in a browser.
+- Backends & Hardware Targets.
+    - **CPU**: Optimized SIMD kernels (AVX-512/AVX2/MKL on x86_64, NEON dotprod/i8mm + Accelerate on ARM64/Apple Silicon).
+    - **CUDA**: Blackwell/Hopper/Ampere/Ada including FP4/NVFP4 Tensor Core MMA, FlashAttention, unified memory on DGX Spark GB10, and multi-GPU via NCCL.
+    - **ROCm**: Instinct CDNA2/3/4 and RDNA 3/3.5/4 native WMMA, dp4a, and grouped MoE prefill/decode kernels.
+    - **Metal**: Apple Silicon unified-memory native quantized matvec, tiled prefill, grouped MoE, and GDN kernels.
+    - **Vulkan**: Portable compute backend across discrete GPUs, desktop/mobile APUs (RDNA 3.5, Intel Xe2/Xe3), and 16 GB RDNA 2 console APUs (`GFX1013`):
+        - Native zero-padding 17-word (`68 B`) paired `PQ2_0` ternary decode, MoE matvec, and small-batch GEMM with 256-entry LDS lookup tables (`q2tab`) and 16-lane cooperative K-reduction.
+        - Persistent CSR-grouped `moe_grouped_pq2_0` and `mmq_q4k_id` Vulkan DSL kernels (`hanzo-kernel`, Wave32 & Wave64) sharing GPU CSR bins across gate and up projections.
+        - Quantized on-GPU row gather (`gather_qrows`) avoiding full-table FP32 dequantization.
+        - Automatic dedicated compute-queue (ACE) selection, persistent on-disk `VkPipelineCache` validated by `(vendorID, deviceID, pipelineCacheUUID)`, userspace fence spin, and hardware-guarded `int_dot8` / cooperative-matrix probing (`GFX1013` safe).
+    - **WASM**: Browser execution support.
+- Low-Memory MoE Streaming (`hanzo_ml::quantized::expert_stream`).
+    - Streams stacked `[E, N, K]` GGUF routed-expert banks directly from NVMe under a bounded LRU cache (`set_budget_bytes`, `set_no_page_cache`) across Linux (`pread` + `POSIX_FADV_DONTNEED`), macOS/iOS (`pread` + `F_NOCACHE`), and Windows (`seek_read`).
+    - Lock-free concurrent batch reads (`fetch_batch`) with batch-slot eviction protection, post-prefill union demotion (`demote`), learned hot-expert pinning, and `StreamStats` telemetry.
 - Included models.
     - Language Models.
         - LLaMA v1, v2, and v3 with variants such as SOLAR-10.7B.
@@ -233,7 +242,7 @@ And then head over to
         - SegFormer.
 - File formats: load models from safetensors, npz, ggml, or PyTorch files.
 - Serverless (on CPU), small and fast deployments.
-- Quantization support using the llama.cpp quantized types.
+- Quantization support across GGUF `Q2_K`–`Q8_0`, `IQ1`–`IQ4`, `TQ2_0`, native `PQ2_0` / `PTQ1_0` ternary (with importance-matrix Lloyd-Max quantization and routing-aware mixed-precision budget planning), `MXFP4`, `NVFP4`, and `AFQ`.
 
 <!--- ANCHOR_END: features --->
 

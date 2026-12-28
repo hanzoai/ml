@@ -6,13 +6,14 @@
 //! Each artifact is captured from the runtime's own compilation log (see `hanzo_kernel::gen`), so the
 //! committed text is exactly what that backend compiled. Run on a host that has the target device.
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "metal", feature = "cuda", feature = "rocm", feature = "wgpu"))]
 use hanzo_kernel::gen::capture;
 #[cfg(any(
     feature = "metal",
     feature = "cuda",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 use hanzo_kernel::gen::Spec;
 use hanzo_kernel::prelude::*;
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: kernel-gen --target metal|cuda|rocm|vulkan (--out DIR | --check DIR) [--only ROCM_ARTIFACT]"
+        "usage: kernel-gen --target metal|cuda|rocm|vulkan|wgpu|wgsl|dx12|webgpu (--out DIR | --check DIR) [--only ROCM_ARTIFACT]"
     );
     std::process::exit(2);
 }
@@ -31,7 +32,8 @@ fn usage() -> ! {
     feature = "metal",
     feature = "cuda",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 macro_rules! pq2_spec {
     ($r:ty, $artifact:literal, $entry:literal, $e:ty, $conv:expr, $nsg:literal, $nr0:literal) => {
@@ -55,7 +57,8 @@ macro_rules! pq2_spec {
     feature = "metal",
     feature = "cuda",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 macro_rules! pq2_gemm_spec {
     ($r:ty, $artifact:literal, $entry:literal, $e:ty, $conv:expr, $bm:literal) => {
@@ -79,7 +82,8 @@ macro_rules! pq2_gemm_spec {
     feature = "metal",
     feature = "cuda",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 macro_rules! ptq1_spec {
     ($r:ty, $artifact:literal, $entry:literal, $e:ty, $conv:expr, $nsg:literal, $nr0:literal) => {
@@ -103,7 +107,8 @@ macro_rules! ptq1_spec {
     feature = "metal",
     feature = "cuda",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 macro_rules! ptq1_gemm_spec {
     ($r:ty, $artifact:literal, $entry:literal, $e:ty, $conv:expr, $bm:literal) => {
@@ -127,7 +132,8 @@ macro_rules! ptq1_gemm_spec {
     feature = "metal",
     feature = "cuda",
     feature = "rocm",
-    feature = "vulkan"
+    feature = "vulkan",
+    feature = "wgpu"
 ))]
 fn ternary_specs<R: Runtime>() -> Vec<Spec<R>> {
     vec![
@@ -2445,7 +2451,7 @@ fn moe_grouped_specs<R: Runtime>() -> Vec<Spec<R>> {
     ]
 }
 
-#[cfg(any(feature = "metal", feature = "cuda", feature = "rocm"))]
+#[cfg(any(feature = "metal", feature = "cuda", feature = "rocm", feature = "wgpu"))]
 fn write_or_check(dir: &Path, check: bool, ext: &str, items: &[(&str, String)]) -> bool {
     let mut ok = true;
     for (stem, raw_src) in items {
@@ -2876,6 +2882,29 @@ fn main() {
             }
             let _ = std::fs::remove_dir_all(&spv_tmp);
             write_or_check_spv(&dir, check, &items)
+        }
+        #[cfg(feature = "wgpu")]
+        "wgpu" | "wgsl" | "dx12" | "webgpu" => {
+            use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
+            let client = WgpuRuntime::client(&WgpuDevice::default());
+            let name = WgpuRuntime::name(&client);
+            if !name.contains("wgsl") {
+                eprintln!(
+                    "runtime is `{name}`, not wgpu<wgsl>: build with `--no-default-features --features wgpu` (without metal/vulkan) to emit portable WGSL for DX12/WebGPU"
+                );
+                std::process::exit(1);
+            }
+            let mut specs = ternary_specs::<WgpuRuntime>();
+            specs.retain(|s| s.artifact.ends_with("_f32"));
+            let got = capture(&client, &specs, &log).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            let items: Vec<(&str, String)> = got
+                .into_iter()
+                .map(|(i, s)| (specs[i].artifact, s))
+                .collect();
+            write_or_check(&dir, check, "wgsl", &items)
         }
         t => {
             eprintln!("target `{t}` not built in (enable its cargo feature) or not supported yet");

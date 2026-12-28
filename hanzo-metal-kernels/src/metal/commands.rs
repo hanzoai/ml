@@ -17,6 +17,15 @@ use std::time::Instant;
 pub type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 
 const DEFAULT_METAL_COMPUTE_PER_BUFFER: usize = 50;
+/// Maximum compute/blit encoders coalesced into a single `MTLCommandBuffer` while a native
+/// Metal graph-batching scope is active (overridable via `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`).
+pub const METAL_GRAPH_MAX_COMPUTE_PER_BUFFER: usize = 4096;
+
+fn parse_graph_compute_per_buffer(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(METAL_GRAPH_MAX_COMPUTE_PER_BUFFER)
+}
 
 /// GPU occupancy telemetry, gated by `METAL_PROFILE_GPU`. Each committed command buffer reports its
 /// own on-GPU interval (`GPUEndTime - GPUStartTime`) from a completion handler; the totals are read
@@ -210,6 +219,10 @@ pub struct Commands {
     /// The maximum amount of [compute command encoder](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder?language=objc)
     /// per [command buffer](https://developer.apple.com/documentation/metal/mtlcommandbuffer?language=objc)
     compute_per_buffer: usize,
+    /// Maximum encoders coalesced into one `MTLCommandBuffer` inside a graph-batch scope.
+    graph_compute_per_buffer: usize,
+    /// Nesting depth of active graph-batch scopes (`begin_graph_batch_scope` / `MetalGraphBatchGuard`).
+    graph_batch_depth: AtomicUsize,
     /// Live [`Commands::hold`] guards.
     held: AtomicUsize,
     dispatched: AtomicU64,
@@ -245,6 +258,12 @@ impl Commands {
             }
         };
 
+        let graph_compute_per_buffer = parse_graph_compute_per_buffer(
+            std::env::var("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER")
+                .ok()
+                .as_deref(),
+        );
+
         if let Some(raw) = residency_set.raw() {
             command_queue.addResidencySet(raw);
         }
@@ -257,6 +276,8 @@ impl Commands {
             compute_count: AtomicUsize::new(0),
             command_queue,
             compute_per_buffer,
+            graph_compute_per_buffer,
+            graph_batch_depth: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
             dispatched: AtomicU64::new(0),
             committed: AtomicU64::new(0),
@@ -267,6 +288,15 @@ impl Commands {
         })
     }
 
+    #[inline]
+    fn effective_compute_per_buffer(&self) -> usize {
+        if !self.prof.ops_mode && self.graph_batch_depth.load(Ordering::Acquire) > 0 {
+            self.graph_compute_per_buffer
+        } else {
+            self.compute_per_buffer
+        }
+    }
+
     pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
         let mut state_guard = self.state.lock().unwrap();
         let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
@@ -274,7 +304,8 @@ impl Commands {
         if self.profile {
             self.prof.dispatches.fetch_add(1, Ordering::Relaxed);
         }
-        let flush = count >= self.compute_per_buffer && self.held.load(Ordering::Relaxed) == 0;
+        let flush =
+            count >= self.effective_compute_per_buffer() && self.held.load(Ordering::Relaxed) == 0;
 
         if flush {
             self.commit_swap_locked(&mut state_guard, 1)?;
@@ -310,7 +341,8 @@ impl Commands {
         if self.profile {
             self.prof.dispatches.fetch_add(1, Ordering::Relaxed);
         }
-        let flush = count >= self.compute_per_buffer && self.held.load(Ordering::Relaxed) == 0;
+        let flush =
+            count >= self.effective_compute_per_buffer() && self.held.load(Ordering::Relaxed) == 0;
 
         if flush {
             self.commit_swap_locked(&mut state_guard, 1)?;
@@ -428,6 +460,71 @@ impl Commands {
     pub fn hold(&self) -> Hold<'_> {
         self.held.fetch_add(1, Ordering::Relaxed);
         Hold { commands: self }
+    }
+
+    /// Open a native Metal graph-batching scope: dispatches coalesce into ONE single
+    /// `MTLCommandBuffer` (up to [`METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`], env-overridable via
+    /// `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`) with zero mid-step commits while preserving
+    /// `MTLResidencySet` residency and fail-closed safety.
+    ///
+    /// Nested scopes are reference-counted; the coalesced command buffer commits once when the
+    /// outermost scope closes via [`Self::end_graph_batch_scope`].
+    pub fn begin_graph_batch_scope(&self) -> usize {
+        self.graph_batch_depth.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Close a native Metal graph-batching scope opened by [`Self::begin_graph_batch_scope`].
+    ///
+    /// When the outermost scope closes (`depth 1 -> 0`), flushes and commits the coalesced
+    /// `MTLCommandBuffer` once and restores normal per-buffer batching. Unmatched calls saturate
+    /// cleanly at `0` without underflowing.
+    pub fn end_graph_batch_scope(&self) -> Result<usize, MetalKernelError> {
+        let mut prev = self.graph_batch_depth.load(Ordering::Acquire);
+        loop {
+            if prev == 0 {
+                return Ok(0);
+            }
+            let next = prev - 1;
+            match self.graph_batch_depth.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if next == 0 {
+                        self.flush()?;
+                    }
+                    return Ok(next);
+                }
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    /// Open an RAII [`MetalGraphBatchGuard`] that holds dispatches in one coalesced
+    /// `MTLCommandBuffer` and commits cleanly on drop (or explicit [`MetalGraphBatchGuard::finish`]).
+    pub fn graph_batch_guard(&self) -> MetalGraphBatchGuard<'_> {
+        self.begin_graph_batch_scope();
+        MetalGraphBatchGuard {
+            commands: self,
+            active: true,
+        }
+    }
+
+    /// True while inside one or more active graph-batch scopes.
+    pub fn is_graph_batch_active(&self) -> bool {
+        self.graph_batch_depth.load(Ordering::Acquire) > 0
+    }
+
+    /// Current nesting depth of active graph-batch scopes.
+    pub fn graph_batch_depth(&self) -> usize {
+        self.graph_batch_depth.load(Ordering::Acquire)
+    }
+
+    /// Configured per-command-buffer dispatch cap while a graph-batch scope is active.
+    pub fn graph_compute_per_buffer(&self) -> usize {
+        self.graph_compute_per_buffer
     }
 
     fn commit_swap_locked(
@@ -578,8 +675,145 @@ impl Drop for Hold<'_> {
     }
 }
 
+/// RAII guard for a coalesced Metal command-graph batch scope.
+///
+/// While alive, compute and blit dispatches coalesce into one single `MTLCommandBuffer` (up to
+/// `METAL_GRAPH_MAX_COMPUTE_PER_BUFFER`, default 4096) instead of flushing every 50 encoders.
+/// Dropping the guard (or calling [`Self::finish`]) commits the coalesced buffer cleanly and
+/// restores normal batching even if an intermediate operation returns an error or unwinds.
+#[must_use = "the Metal graph batch scope commits and restores normal batching on drop"]
+pub struct MetalGraphBatchGuard<'a> {
+    commands: &'a Commands,
+    active: bool,
+}
+
+impl MetalGraphBatchGuard<'_> {
+    /// Explicitly close the graph-batch scope and propagate any command-buffer commit error.
+    pub fn finish(mut self) -> Result<(), MetalKernelError> {
+        if self.active {
+            self.active = false;
+            self.commands.end_graph_batch_scope()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MetalGraphBatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.commands.end_graph_batch_scope();
+        }
+    }
+}
+
 impl Drop for Commands {
     fn drop(&mut self) {
         let _ = self.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_graph_compute_per_buffer_defaults_and_overrides() {
+        assert_eq!(
+            parse_graph_compute_per_buffer(None),
+            METAL_GRAPH_MAX_COMPUTE_PER_BUFFER
+        );
+        assert_eq!(
+            parse_graph_compute_per_buffer(Some("")),
+            METAL_GRAPH_MAX_COMPUTE_PER_BUFFER
+        );
+        assert_eq!(
+            parse_graph_compute_per_buffer(Some("0")),
+            METAL_GRAPH_MAX_COMPUTE_PER_BUFFER
+        );
+        assert_eq!(
+            parse_graph_compute_per_buffer(Some("bad")),
+            METAL_GRAPH_MAX_COMPUTE_PER_BUFFER
+        );
+        assert_eq!(parse_graph_compute_per_buffer(Some("1024")), 1024);
+        assert_eq!(parse_graph_compute_per_buffer(Some(" 2048 ")), 2048);
+    }
+
+    #[test]
+    fn graph_batch_scope_coalesces_dispatches_into_single_command_buffer() {
+        let Some(dev) = Device::system_default() else {
+            return;
+        };
+        let queue = dev.new_command_queue().expect("command queue");
+        let residency = ResidencySet::new(&dev);
+        let commands = Commands::new(queue, &residency).expect("commands");
+        assert!(!commands.is_graph_batch_active());
+        assert_eq!(commands.graph_batch_depth(), 0);
+        assert_eq!(
+            commands.graph_compute_per_buffer(),
+            parse_graph_compute_per_buffer(
+                std::env::var("METAL_GRAPH_MAX_COMPUTE_PER_BUFFER")
+                    .ok()
+                    .as_deref()
+            )
+        );
+
+        let (disp0, comm0) = commands.totals();
+        {
+            let guard = commands.graph_batch_guard();
+            assert!(commands.is_graph_batch_active());
+            assert_eq!(commands.graph_batch_depth(), 1);
+
+            // Nested scope must NOT commit on inner exit.
+            {
+                let _inner = commands.graph_batch_guard();
+                assert_eq!(commands.graph_batch_depth(), 2);
+                for _ in 0..100 {
+                    let _enc = commands.command_encoder().expect("encoder");
+                }
+            }
+            assert_eq!(commands.graph_batch_depth(), 1);
+            assert_eq!(
+                commands.totals().1,
+                comm0,
+                "inner nested scope must not commit command buffer early"
+            );
+
+            // Total 250 encoders (> 5x DEFAULT_METAL_COMPUTE_PER_BUFFER=50) in ONE CB.
+            for _ in 0..150 {
+                let _enc = commands.command_encoder().expect("encoder");
+            }
+            let (disp_mid, comm_mid) = commands.totals();
+            assert_eq!(disp_mid - disp0, 250);
+            assert_eq!(
+                comm_mid, comm0,
+                "graph batch scope must hold all 250 dispatches in one command buffer"
+            );
+            guard.finish().expect("finish graph batch");
+        }
+
+        assert!(!commands.is_graph_batch_active());
+        assert_eq!(commands.graph_batch_depth(), 0);
+        let (_, comm_after) = commands.totals();
+        assert_eq!(
+            comm_after - comm0,
+            1,
+            "closing outermost graph batch scope must commit exactly 1 coalesced command buffer"
+        );
+
+        // Unmatched end_graph_batch_scope saturates safely at 0.
+        assert_eq!(commands.end_graph_batch_scope().expect("noop end"), 0);
+        assert_eq!(commands.graph_batch_depth(), 0);
+
+        // Normal batching (DEFAULT_METAL_COMPUTE_PER_BUFFER = 50) is restored after scope exit.
+        for _ in 0..120 {
+            let _enc = commands.command_encoder().expect("encoder");
+        }
+        let (_, comm_normal) = commands.totals();
+        assert!(
+            comm_normal > comm_after,
+            "normal command-buffer batching must resume after graph batch scope closes"
+        );
+        commands.wait_until_completed().expect("drain");
     }
 }

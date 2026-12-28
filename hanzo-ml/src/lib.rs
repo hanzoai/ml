@@ -61,6 +61,7 @@ pub mod cuda_backend;
 mod custom_op;
 mod device;
 pub mod display;
+pub(crate) mod dsl_graph_guard;
 mod dtype;
 pub mod dummy_cuda_backend;
 pub mod dummy_dtype;
@@ -105,6 +106,7 @@ pub(crate) use utils::{ml_env_os, ml_env_var};
 pub mod act;
 pub mod autograd_live;
 pub mod dflash2_qsa;
+mod dflash2_qsa_dispatch;
 pub mod moe;
 pub mod moe_grouped;
 pub mod nullspace;
@@ -114,11 +116,14 @@ pub mod ttt;
 mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
+#[cfg(feature = "vulkan")]
+mod vulkan_dsl_qsa;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
 pub mod zen;
 pub mod zen6;
 pub mod zen7;
+pub mod zen8;
 
 #[cfg(feature = "cudnn")]
 pub use cuda_backend::cudnn;
@@ -152,7 +157,7 @@ pub use dummy_cuda_backend as cuda;
 pub use cuda::{CudaDevice, CudaStorage};
 
 #[cfg(feature = "metal")]
-pub use metal_backend::{MetalDevice, MetalError, MetalStorage};
+pub use metal_backend::{MetalDevice, MetalError, MetalGraphBatchGuard, MetalStorage};
 
 #[cfg(not(feature = "metal"))]
 pub use dummy_metal_backend::{MetalDevice, MetalError, MetalStorage};
@@ -180,7 +185,7 @@ pub use wgpu_backend as wgpu_be;
 #[cfg(not(feature = "wgpu"))]
 pub use dummy_wgpu_backend as wgpu_be;
 
-pub use wgpu_be::{WgpuDevice, WgpuStorage};
+pub use wgpu_be::{WgpuAdapterInfo, WgpuDevice, WgpuStorage};
 
 #[cfg(feature = "mkl")]
 extern crate intel_mkl_src;

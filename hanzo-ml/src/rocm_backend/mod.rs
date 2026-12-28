@@ -12,6 +12,7 @@ use rocm_rs::rocblas::{self, level3::GemmStridedBatchedType, types::Operation};
 
 mod device;
 pub mod dsl;
+mod dsl_qsa;
 mod error;
 #[cfg(feature = "rocm-miopen")]
 mod miopen;

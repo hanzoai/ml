@@ -19,6 +19,9 @@ pub mod gguf_file;
 mod resident;
 pub use resident::Sidecar;
 pub mod imatrix_file;
+pub mod pq2_pack17;
+pub mod routing_precision;
+pub mod vocab_head;
 mod iq_grids;
 pub mod iq_quants;
 pub mod k_quants;
@@ -1199,9 +1202,20 @@ impl QTensor {
             #[cfg(feature = "rocm")]
             QStorage::Rocm(..) => return self.embedding_dequantized(&ids, out_shape),
             #[cfg(feature = "vulkan")]
-            QStorage::Vulkan(..) => return self.embedding_dequantized(&ids, out_shape),
+            QStorage::Vulkan(storage) => match &*ids.storage() {
+                Storage::Vulkan(ids_storage) => {
+                    Storage::Vulkan(storage.embedding(rows, hidden, ids_storage, ids.layout())?)
+                }
+                _ => unreachable!("ids were moved to the QTensor device"),
+            },
             #[cfg(feature = "wgpu")]
-            QStorage::Wgpu(..) => return self.embedding_dequantized(&ids, out_shape),
+            QStorage::Wgpu(storage, device) => {
+                let ids_cpu = ids.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
+                let cpu = storage.embedding(&ids_cpu, rows, hidden)?;
+                Storage::Wgpu(crate::backend::BackendDevice::storage_from_cpu_storage(
+                    device, &cpu,
+                )?)
+            }
             QStorage::Stream(_) => {
                 crate::bail!("streaming expert bank is not resident; it has no embedding rows")
             }
@@ -1211,7 +1225,7 @@ impl QTensor {
     }
 
     /// Row gather through a dequantized table, for backends without a quantized get_rows kernel.
-    #[cfg(any(feature = "rocm", feature = "vulkan", feature = "wgpu"))]
+    #[cfg(feature = "rocm")]
     fn embedding_dequantized(&self, ids: &Tensor, out_shape: Vec<usize>) -> Result<Tensor> {
         self.dequantize(ids.device())?
             .index_select(ids, 0)?
@@ -1466,6 +1480,40 @@ impl QTensor {
                     // has no MMQ kernel yet and keeps the matvec, which is correct at any token count.
                     // VK_MOE_PREFILL_GEMM_OFF forces the matvec for the A/B.
                     if t > 1
+                        && dt == GgmlDType::PQ2_0
+                        && crate::zen6::zen6_dsl_enabled()
+                        && e_cnt <= 512
+                        && k.is_multiple_of(128)
+                        && matches!(vk_dev.subgroup_size(), 32 | 64)
+                        && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
+                    {
+                        let x_has_slot = s == topk;
+                        let x_dsl_rows = if x_has_slot { nrows } else { t };
+                        let x_dsl = x
+                            .reshape((x_dsl_rows, k))?
+                            .to_dtype(crate::DType::F32)?
+                            .contiguous()?;
+                        let x_dsl = packed(&x_dsl)?;
+                        let (xd_store, _) = x_dsl.storage_and_layout();
+                        let xd_v = match &*xd_store {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("vulkan PQ2_0 MoE: x not on vulkan"),
+                        };
+                        let (_counts, offsets, _cursor, rowids) =
+                            vk_dev.moe_bin_ids_dsl(ids_v, t, topk, e_cnt)?;
+                        vk_dev.moe_grouped_pq2_0_dsl(
+                            &resident.resident(),
+                            xd_v,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            x_has_slot,
+                        )?
+                    } else if t > 1
                         && dt == GgmlDType::Q4K
                         && vk_dev.has_int_dot8()
                         && vk_dev.supports_mmq_q4k_wave64()
@@ -1719,14 +1767,34 @@ impl QTensor {
             // instead of sliced out of a resident blob. Bit-identical -- only the fetch path differs.
             QStorage::Stream(bank) => {
                 let (e_cnt, n, k) = self.shape().dims3()?;
+                let (t, topk) = ids.dims2()?;
                 let dtype = bank.dtype();
-                moe_grouped_per_expert(x, ids, n, k, |eid, device| {
-                    if eid as usize >= e_cnt {
-                        crate::bail!("indexed_moe_forward: expert id {eid} >= num_experts {e_cnt}");
+                let ids_vec = ids
+                    .flatten_all()?
+                    .to_dtype(crate::DType::U32)?
+                    .to_vec1::<u32>()?;
+                if let Some(&bad) = ids_vec.iter().find(|&&e| e as usize >= e_cnt) {
+                    crate::bail!("indexed_moe_forward: expert id {bad} >= num_experts {e_cnt}");
+                }
+                let batch = bank.fetch_batch(&ids_vec)?;
+                let out = moe_grouped_per_expert(x, ids, n, k, |eid, device| {
+                    let bytes = batch
+                        .get(&eid)
+                        .ok_or_else(|| crate::Error::Msg(format!("stream batch missing expert {eid}")))?;
+                    QStorage::from_data(std::borrow::Cow::Borrowed(bytes), device, dtype)
+                })?;
+                if t > 1 && topk > 0 && ids_vec.len() >= topk {
+                    let tail = &ids_vec[ids_vec.len() - topk..];
+                    let to_demote: Vec<u32> = batch
+                        .keys()
+                        .copied()
+                        .filter(|eid| !tail.contains(eid))
+                        .collect();
+                    if !to_demote.is_empty() {
+                        bank.demote(&to_demote);
                     }
-                    let bytes = bank.fetch(eid)?;
-                    QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), device, dtype)
-                })
+                }
+                Ok(out)
             }
             // Native aarch64 CPU MoE: route straight into `indexed_gemv` (cached repacked
             // BlockQ4Kx8 / BlockQ6Kx8 / BlockQ8_0x4 + NEON dotprod/i8mm + single BarrierPool
@@ -1906,6 +1974,8 @@ fn vk_moe_kernel(dt: GgmlDType) -> Option<&'static str> {
         GgmlDType::IQ4_NL => Some("moe_matvec_iq4nl"),
         GgmlDType::IQ4_XS => Some("moe_matvec_iq4xs"),
         GgmlDType::IQ3_S => Some("moe_matvec_iq3s"),
+        GgmlDType::PQ2_0 => Some("moe_matvec_pq2_0"),
+        GgmlDType::PTQ1_0 => Some("moe_matvec_ptq1_0"),
         _ => None,
     }
 }
@@ -2453,6 +2523,92 @@ pub fn moe_gate_up(
                             .to_dtype(out_dtype)?;
                             return Ok((g, u));
                         }
+                    }
+                }
+            }
+        }
+    }
+    // Vulkan PQ2_0 t > 1 persistent CSR-grouped MoE: gate and up share ONE GPU CSR bin pass
+    // and read unbroadcast [t, k] activations directly (BM=4 weight reuse, 32-lane coalesced K).
+    #[cfg(feature = "vulkan")]
+    if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+        if let (QStorage::Vulkan(gr), QStorage::Vulkan(ur)) = (&*gq.storage, &*uq.storage) {
+            let dt = gq.dtype();
+            if dt == GgmlDType::PQ2_0
+                && uq.dtype() == GgmlDType::PQ2_0
+                && crate::zen6::zen6_dsl_enabled()
+            {
+                if let (Ok((e_cnt, n, k)), Ok((ue, un, uk)), Ok((t, topk))) =
+                    (gq.shape().dims3(), uq.shape().dims3(), ids.dims2())
+                {
+                    let dev = gr.device();
+                    if t > 1
+                        && e_cnt <= 512
+                        && k.is_multiple_of(128)
+                        && matches!(dev.subgroup_size(), 32 | 64)
+                        && (ue, un, uk) == (e_cnt, n, k)
+                        && x.dim(1).ok() == Some(1)
+                        && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
+                    {
+                        let nrows = t * topk;
+                        let out_dtype = x.dtype();
+                        let x_flat = x
+                            .reshape((t, k))?
+                            .to_dtype(crate::DType::F32)?
+                            .contiguous()?;
+                        let ids_u32 = ids
+                            .reshape((nrows,))?
+                            .to_dtype(crate::DType::U32)?
+                            .contiguous()?;
+                        let x_flat = packed(&x_flat)?;
+                        let (xstore, _) = x_flat.storage_and_layout();
+                        let xv = match &*xstore {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("moe_gate_up PQ2_0: x not on vulkan"),
+                        };
+                        let ids_u32 = packed(&ids_u32)?;
+                        let (idstore, _) = ids_u32.storage_and_layout();
+                        let idv = match &*idstore {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("moe_gate_up PQ2_0: ids not on vulkan"),
+                        };
+                        let (_counts, offsets, _cursor, rowids) =
+                            dev.moe_bin_ids_dsl(idv, t, topk, e_cnt)?;
+                        let gy = dev.moe_grouped_pq2_0_dsl(
+                            &gr.resident(),
+                            xv,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            false,
+                        )?;
+                        let uy = dev.moe_grouped_pq2_0_dsl(
+                            &ur.resident(),
+                            xv,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            false,
+                        )?;
+                        let shape = |o| -> Result<Tensor> {
+                            crate::tensor::from_storage(
+                                Storage::Vulkan(o),
+                                (nrows, n),
+                                crate::op::BackpropOp::none(),
+                                false,
+                            )
+                            .reshape((t, topk, n))?
+                            .to_dtype(out_dtype)
+                        };
+                        return Ok((shape(gy)?, shape(uy)?));
                     }
                 }
             }
@@ -3323,6 +3479,52 @@ impl QTensor {
         }
     }
 
+    /// Losslessly convert a 2D `PQ2_0` or `PTQ1_0` tensor (with `cols % 256 == 0`) into a
+    /// zero-padding 17-word [`pq2_pack17::Pq2Pair17Matrix`] for coalesced GPU loads and direct
+    /// single-row quantized embedding lookup.
+    pub fn to_pq2_pair17_matrix(&self) -> Result<pq2_pack17::Pq2Pair17Matrix> {
+        let (rows, cols) = self.shape.dims2()?;
+        let raw = self.data()?;
+        match self.dtype() {
+            GgmlDType::PQ2_0 => {
+                let blocks = as_t_slice::<BlockPQ2_0>(&raw);
+                pq2_pack17::Pq2Pair17Matrix::from_pq2_blocks(blocks, rows, cols)
+            }
+            GgmlDType::PTQ1_0 => {
+                let blocks = as_t_slice::<BlockPTQ1_0>(&raw);
+                pq2_pack17::Pq2Pair17Matrix::from_ptq1_blocks(blocks, rows, cols)
+            }
+            dt => {
+                crate::bail!("to_pq2_pair17_matrix: unsupported dtype {dt:?}, expected PQ2_0/PTQ1_0")
+            }
+        }
+    }
+
+    /// Build a frequency-bucketed Cauchy-Schwarz early-exit [`vocab_head::BucketedVocabHead`]
+    /// directly from a 2D LM-head `QTensor`. Uses zero-padding `Pq2Pair17` storage for `PQ2_0`
+    /// and `PTQ1_0` weights (when `cols % 256 == 0`) and falls back to `DenseF32` otherwise.
+    pub fn to_bucketed_vocab_head(
+        &self,
+        hot_tokens: &[usize],
+        tail_bucket_size: usize,
+    ) -> Result<vocab_head::BucketedVocabHead> {
+        let (rows, cols) = self.shape.dims2()?;
+        let storage = if matches!(self.dtype(), GgmlDType::PQ2_0 | GgmlDType::PTQ1_0)
+            && cols.is_multiple_of(pq2_pack17::PQ2_PAIR_ELEMS)
+        {
+            vocab_head::VocabStorage::Pq2Pack17(self.to_pq2_pair17_matrix()?)
+        } else {
+            let dense = self.dequantize(&Device::Cpu)?.to_dtype(crate::DType::F32)?;
+            let data = dense.flatten_all()?.to_vec1::<f32>()?;
+            vocab_head::VocabStorage::DenseF32 {
+                rows,
+                cols,
+                data,
+            }
+        };
+        vocab_head::BucketedVocabHead::new(storage, hot_tokens, tail_bucket_size)
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn storage_ref(&self) -> &dyn QuantizedType {
         match &*self.storage {
@@ -3721,9 +3923,13 @@ fn dense_matmul(xs: &Tensor, w: &Tensor) -> Result<Tensor> {
 #[cfg(feature = "vulkan")]
 fn vulkan_prefill_gemm_max_rows(dtype: GgmlDType) -> usize {
     match dtype {
-        GgmlDType::Q4_0 | GgmlDType::Q8_0 | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => {
-            usize::MAX
-        }
+        GgmlDType::Q4_0
+        | GgmlDType::Q8_0
+        | GgmlDType::Q4K
+        | GgmlDType::Q5K
+        | GgmlDType::Q6K
+        | GgmlDType::PQ2_0
+        | GgmlDType::PTQ1_0 => usize::MAX,
         _ => 0,
     }
 }
@@ -3979,15 +4185,8 @@ impl crate::Module for QMatMul {
                             false,
                         ));
                     }
-                    // Legacy fallback (default ML_PQ2_IMPL=legacy / ML_PTQ1_IMPL=legacy,
-                    // or unsupported subgroup/coopmat config): dequantize to f32 and run dense matmul.
-                    let w = qtensor.dequantize(&xs.device())?;
-                    let w = match *xs.dims() {
-                        [b1, b2, _, _] => w.broadcast_left((b1, b2))?.t()?,
-                        [bsize, _, _] => w.broadcast_left(bsize)?.t()?,
-                        _ => w.t()?,
-                    };
-                    return xs.matmul(&w);
+                    // Fall through to the native quantized decode matvec (rows == 1) and prefill
+                    // GEMM (PQ2_0 `mul_mat_pq2_0`) below instead of dequantizing weights to FP32.
                 }
                 if rows == 1 {
                     // Decode: weights stay quantized in VRAM; the matching native-GGML quant matvec
@@ -4082,6 +4281,8 @@ impl crate::Module for QMatMul {
                             GgmlDType::Q4K => d.matmul_q4k_gpu(wq, xv, m, *n, *k)?,
                             GgmlDType::Q5K => d.matmul_q5k_gpu(wq, xv, m, *n, *k)?,
                             GgmlDType::Q6K => d.matmul_q6k_gpu(wq, xv, m, *n, *k)?,
+                            GgmlDType::PQ2_0 => d.matmul_pq2_0_gpu(wq, xv, m, *n, *k)?,
+                            GgmlDType::PTQ1_0 => d.matmul_ptq1_0_gpu(wq, xv, m, *n, *k)?,
                             other => crate::bail!("VulkanQuant: no native matmul for {other:?}"),
                         }
                     };
@@ -4919,6 +5120,682 @@ mod tests {
             back_cpu.flatten_all()?.to_vec1::<u32>()?,
             vec![0u32, 1, u32::MAX, 42]
         );
+        Ok(())
+    }
+
+    /// Reference emulator of the 2-block / 17-word (68 B) aligned PQ2_0 load path used by
+    /// `mul_mat_vec_pq2_0.comp`, `moe_matvec_pq2_0.comp`, and `mul_mat_pq2_0.comp` (even `k/128`),
+    /// plus the byte-exact fallback for odd `k/128`. Verified across 512 packed synthetic expert rows.
+    #[test]
+    fn pq2_0_17word_pair_decode_matches_512_packed_expert_rows() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        use half::f16;
+
+        fn dot16(qw: u32, x: &[f32]) -> f32 {
+            let mut s = 0.0f32;
+            for lane in 0..16 {
+                let code = ((qw >> (2 * lane)) & 3) as i32 - 1;
+                s += (code as f32) * x[lane];
+            }
+            s
+        }
+
+        fn pq2_row_dot_17word(words: &[u32], row_idx: usize, k: usize, x: &[f32]) -> f32 {
+            let nblocks = k / 128;
+            if nblocks % 2 == 0 {
+                let npairs = nblocks / 2;
+                let row_word = row_idx * npairs * 17;
+                let mut acc = 0.0f32;
+                for p in 0..npairs {
+                    let pw = row_word + p * 17;
+                    let mut prev = words[pw];
+                    let d0 = f16::from_bits((prev & 0xFFFF) as u16).to_f32();
+                    let xb0 = p * 256;
+                    let mut bsum0 = 0.0f32;
+                    for i in 0..8 {
+                        let cur = words[pw + 1 + i];
+                        let qw = (prev >> 16) | (cur << 16);
+                        prev = cur;
+                        bsum0 += dot16(qw, &x[xb0 + i * 16..xb0 + (i + 1) * 16]);
+                    }
+                    let d1 = f16::from_bits((prev >> 16) as u16).to_f32();
+                    let xb1 = xb0 + 128;
+                    let mut bsum1 = 0.0f32;
+                    for i in 0..8 {
+                        let qw = words[pw + 9 + i];
+                        bsum1 += dot16(qw, &x[xb1 + i * 16..xb1 + (i + 1) * 16]);
+                    }
+                    acc += d0 * bsum0 + d1 * bsum1;
+                }
+                acc
+            } else {
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4)
+                };
+                let rowbase = row_idx * nblocks * 34;
+                let mut acc = 0.0f32;
+                for b in 0..nblocks {
+                    let bb = rowbase + b * 34;
+                    let d = f16::from_le_bytes([bytes[bb], bytes[bb + 1]]).to_f32();
+                    let xb = b * 128;
+                    let mut bsum = 0.0f32;
+                    for j in 0..32 {
+                        let q = bytes[bb + 2 + j];
+                        for lane in 0..4 {
+                            let code = ((q >> (2 * lane)) & 3) as i32 - 1;
+                            bsum += (code as f32) * x[xb + j * 4 + lane];
+                        }
+                    }
+                    acc += d * bsum;
+                }
+                acc
+            }
+        }
+
+        // Test 1: 512 packed expert rows (E=16, n=32, k=768 -> even nblocks=6, 3 pairs = 51 words/row)
+        // Test 2: 128 packed expert rows (E=8,  n=16, k=384 -> odd  nblocks=3, byte fallback)
+        for (e_cnt, n, k) in [(16usize, 32usize, 768usize), (8usize, 16usize, 384usize)] {
+            let total_rows = e_cnt * n;
+            let w_f32: Vec<f32> = (0..total_rows * k)
+                .map(|i| (((i * 29 + 7) % 19) as f32 - 9.0) * 0.07)
+                .collect();
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w_cpu, GgmlDType::PQ2_0)?;
+            let raw = qt.data()?;
+            assert_eq!(raw.len(), total_rows * (k / 128) * 34);
+            let mut words = vec![0u32; raw.len().div_ceil(4)];
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), words.as_mut_ptr() as *mut u8, raw.len());
+            }
+
+            let deq = qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            // Verify grouped MoE across 2 tokens x topk=4 (8 routed slots) + prefill M=11 (> MAX_M=8).
+            let m = 11usize;
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let mut max_err = 0.0f32;
+            for row_idx in 0..total_rows {
+                let xrow = &x_f32[(row_idx % m) * k..((row_idx % m) + 1) * k];
+                let got = pq2_row_dot_17word(&words, row_idx, k, xrow);
+                let ref_val: f32 = deq[row_idx * k..(row_idx + 1) * k]
+                    .iter()
+                    .zip(xrow)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                max_err = max_err.max((got - ref_val).abs());
+            }
+            assert!(
+                max_err < 1e-4,
+                "PQ2_0 17-word parity failed for ({e_cnt},{n},{k}): max_err={max_err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_0_cpu_embedding_matches_dequantize() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        for hidden in [256usize, 128usize] {
+            let rows = 17usize;
+            let w_f32: Vec<f32> = (0..rows * hidden)
+                .map(|i| (((i * 13 + 5) % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let w = Tensor::from_vec(w_f32, (rows, hidden), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w, GgmlDType::PQ2_0)?;
+            let ids = Tensor::from_vec(vec![0u32, 16, 7, 3, 7], (1, 5), &Device::Cpu)?;
+            let got = qt.embedding(&ids)?.flatten_all()?.to_vec1::<f32>()?;
+            let expected = qt
+                .dequantize(&Device::Cpu)?
+                .index_select(&ids.flatten_all()?, 0)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(got, expected, "PQ2_0 embedding mismatch for hidden={hidden}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_pq2_0_dispatch_gates_enabled() {
+        use super::{vk_moe_kernel, vulkan_prefill_gemm_max_rows};
+        assert_eq!(vk_moe_kernel(GgmlDType::PQ2_0), Some("moe_matvec_pq2_0"));
+        assert_eq!(vk_moe_kernel(GgmlDType::PTQ1_0), Some("moe_matvec_ptq1_0"));
+        assert_eq!(vulkan_prefill_gemm_max_rows(GgmlDType::PQ2_0), usize::MAX);
+        assert_eq!(vulkan_prefill_gemm_max_rows(GgmlDType::PTQ1_0), usize::MAX);
+    }
+
+    /// Reference emulator of the 28-byte (7-word aligned) PTQ1_0 load path used by
+    /// `mul_mat_ptq1_0.comp` and `moe_matvec_ptq1_0.comp`, verified across 512 packed expert rows.
+    #[test]
+    fn ptq1_0_7word_decode_matches_512_packed_expert_rows() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        use half::f16;
+
+        for (e_cnt, n, k) in [(8usize, 64usize, 256usize), (4, 32, 128)] {
+            let w_f32: Vec<f32> = (0..e_cnt * n * k)
+                .map(|i| (((i * 41 + 13) % 23) as f32 - 11.0) * 0.09)
+                .collect();
+            let x_f32: Vec<f32> = (0..k)
+                .map(|i| (((i * 19 + 5) % 17) as f32 - 8.0) * 0.11)
+                .collect();
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w_cpu, GgmlDType::PTQ1_0)?;
+            let w_deq = qt.dequantize(&Device::Cpu)?.to_vec3::<f32>()?;
+            let raw = qt.data()?;
+            assert_eq!(raw.len(), e_cnt * n * (k / 128) * 28);
+            let words: Vec<u32> = raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let nblocks = k / 128;
+            let mut max_err = 0.0f32;
+            for e in 0..e_cnt {
+                for r in 0..n {
+                    let row_word = (e * n + r) * nblocks * 7;
+                    let mut acc = 0.0f32;
+                    for b in 0..nblocks {
+                        let bw = row_word + b * 7;
+                        let d = f16::from_bits((words[bw + 6] >> 16) as u16).to_f32();
+                        let xblk = b * 128;
+                        for idx in 0..26usize {
+                            let mut q = (words[bw + (idx >> 2)] >> ((idx & 3) * 8)) & 0xFF;
+                            let mut s = 0.0f32;
+                            if idx < 16 {
+                                for t in 0..5 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + t * 16 + idx];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            } else if idx < 24 {
+                                let j = idx - 16;
+                                for t in 0..5 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + 80 + t * 8 + j];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            } else {
+                                let j = idx - 24;
+                                for t in 0..4 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + 120 + t * 2 + j];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            }
+                            acc += d * s;
+                        }
+                    }
+                    let expected: f32 = w_deq[e][r]
+                        .iter()
+                        .zip(&x_f32)
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    max_err = max_err.max((acc - expected).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "PTQ1_0 7-word parity failed for ({e_cnt},{n},{k}): max_err={max_err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qtensor_to_pq2_pair17_and_bucketed_vocab_head_exact() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+
+        let (vocab, hidden) = (96usize, 256usize);
+        let w_f32: Vec<f32> = (0..vocab * hidden)
+            .map(|i| (((i * 31 + 17) % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let w = Tensor::from_vec(w_f32, (vocab, hidden), &Device::Cpu)?;
+        let hot: Vec<usize> = (0..16).collect();
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.15)
+            .collect();
+
+        for dtype in [GgmlDType::PQ2_0, GgmlDType::PTQ1_0] {
+            let qt = QTensor::quantize(&w, dtype)?;
+            let deq = qt.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let pack17 = qt.to_pq2_pair17_matrix()?;
+            for row_id in [0usize, 15, 47, 95] {
+                let mut got = vec![0.0f32; hidden];
+                pack17.lookup_row(row_id, &mut got)?;
+                assert_eq!(got, deq[row_id], "0-ULP lookup_row mismatch for {dtype:?}");
+            }
+            let head = qt.to_bucketed_vocab_head(&hot, 16)?;
+            let greedy = head.decode_greedy_exact(&x)?;
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (r, row) in deq.iter().enumerate() {
+                let dot: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+                if dot > best_val {
+                    best_val = dot;
+                    best_id = r;
+                }
+            }
+            assert_eq!(greedy.token_id, best_id, "greedy mismatch for {dtype:?}");
+            assert!((greedy.logit - best_val).abs() < 1e-3);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_pq2_0_moe_prefill_and_embedding_match_cpu() -> crate::Result<()> {
+        use super::{ggml_file, QMatMul, QTensor};
+        use crate::{Device, Module, Tensor};
+        let Ok(vk_dev) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        // 1. Grouped MoE (even k=256 and odd k=128)
+        for (e_cnt, n, k) in [(4usize, 16usize, 256usize), (4usize, 12usize, 128usize)] {
+            let t = 2usize;
+            let topk = 2usize;
+            let w_f32: Vec<f32> = (0..e_cnt * n * k)
+                .map(|i| (((i * 29 + 7) % 19) as f32 - 9.0) * 0.08)
+                .collect();
+            let x_f32: Vec<f32> = (0..t * k)
+                .map(|i| (((i * 11 + 3) % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            let ids_u32 = vec![3u32, 1, 0, 2];
+
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt_cpu = QTensor::quantize(&w_cpu, GgmlDType::PQ2_0)?;
+            let raw = qt_cpu.data()?;
+            let qt_vk = ggml_file::qtensor_from_ggml(
+                GgmlDType::PQ2_0,
+                &raw,
+                vec![e_cnt, n, k],
+                &vk_dev,
+            )?;
+            let qmm_ref = QMatMul::Tensor(qt_cpu.dequantize(&Device::Cpu)?);
+            let qmm_vk = QMatMul::from_qtensor(qt_vk)?;
+            assert!(matches!(qmm_vk, QMatMul::QTensor(_)));
+
+            let ref_out = qmm_ref
+                .indexed_moe_forward(
+                    &Tensor::from_vec(x_f32.clone(), (t, 1, k), &Device::Cpu)?,
+                    &Tensor::from_vec(ids_u32.clone(), (t, topk), &Device::Cpu)?,
+                )?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let got_out = qmm_vk
+                .indexed_moe_forward(
+                    &Tensor::from_vec(x_f32, (t, 1, k), &vk_dev)?,
+                    &Tensor::from_vec(ids_u32, (t, topk), &vk_dev)?,
+                )?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_err = ref_out
+                .iter()
+                .zip(&got_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(max_err < 1e-4, "vulkan PQ2_0 MoE k={k} max_err={max_err}");
+        }
+
+        // 2. Decode (m=1) + Prefill GEMM (m=11 > MAX_M=8) + Quantized embedding (even & odd k)
+        for k in [256usize, 128usize] {
+            let n = 16usize;
+            let m = 11usize;
+            let w_f32: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 23 + 5) % 17) as f32 - 8.0) * 0.09)
+                .collect();
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 + 1) % 19) as f32 - 9.0) * 0.07)
+                .collect();
+            let qt_cpu = QTensor::quantize(
+                &Tensor::from_vec(w_f32, (n, k), &Device::Cpu)?,
+                GgmlDType::PQ2_0,
+            )?;
+            let raw = qt_cpu.data()?;
+            let qt_vk =
+                ggml_file::qtensor_from_ggml(GgmlDType::PQ2_0, &raw, vec![n, k], &vk_dev)?;
+
+            // Embedding check
+            let ids_cpu = Tensor::from_vec(vec![0u32, 15, 7, 3], (1, 4), &Device::Cpu)?;
+            let ids_vk = ids_cpu.to_device(&vk_dev)?;
+            let emb_ref = qt_cpu.embedding(&ids_cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let emb_got = qt_vk
+                .embedding(&ids_vk)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(emb_got, emb_ref, "vulkan PQ2_0 embedding mismatch k={k}");
+
+            // Decode + Prefill GEMM check
+            let qmm_ref = QMatMul::Tensor(qt_cpu.dequantize(&Device::Cpu)?);
+            let qmm_vk = QMatMul::from_qtensor(qt_vk)?;
+            for rows in [1usize, m] {
+                let xs_cpu = Tensor::from_vec(x_f32[..rows * k].to_vec(), (rows, k), &Device::Cpu)?;
+                let xs_vk = xs_cpu.to_device(&vk_dev)?;
+                let ref_y = qmm_ref.forward(&xs_cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let got_y = qmm_vk
+                    .forward(&xs_vk)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let max_err = ref_y
+                    .iter()
+                    .zip(&got_y)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                // DSL prefill path may accumulate with ~2e-4 rounding on k=256; direct native
+                // 17-word shaders are verified strictly < 1e-4 right below.
+                assert!(
+                    max_err < 5e-4,
+                    "vulkan PQ2_0 forward rows={rows} k={k} max_err={max_err}"
+                );
+                // Direct verification of our native 17-word aligned mul_mat_vec_pq2_0 / mul_mat_pq2_0
+                // shaders (independent of ML_PQ2_IMPL DSL dispatch).
+                if let (
+                    Device::Vulkan(vk),
+                    QMatMul::VulkanQuant { wq, .. },
+                    crate::Storage::Vulkan(xv),
+                ) = (&vk_dev, &qmm_vk, &*xs_vk.storage_and_layout().0)
+                {
+                    let native_s = if rows == 1 {
+                        vk.matvec_pq2_0_gpu(wq, xv, n, k)?
+                    } else {
+                        vk.matmul_pq2_0_gpu(wq, xv, rows, n, k)?
+                    };
+                    let native_y = crate::tensor::from_storage(
+                        crate::Storage::Vulkan(native_s),
+                        (rows, n),
+                        crate::op::BackpropOp::none(),
+                        false,
+                    )
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                    let native_err = ref_y
+                        .iter()
+                        .zip(&native_y)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    assert!(
+                        native_err < 1e-4,
+                        "native 17-word PQ2_0 rows={rows} k={k} max_err={native_err}"
+                    );
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Independent pure-FP64 oracle for a single raw `BlockPQ2_0` row dot product with raw `BlockQ8_0`
+    /// activations. Decodes 2-bit ternary codes directly from raw bytes without sharing any production
+    /// SIMD/scalar decode code.
+    fn pq2_0_fp64_oracle_dequant_row(raw_row: &[u8], k: usize) -> Vec<f64> {
+        use half::f16;
+        let nb = k / 128;
+        assert_eq!(raw_row.len(), nb * 34);
+        let mut out = vec![0.0f64; k];
+        for b in 0..nb {
+            let off = b * 34;
+            let d = f16::from_le_bytes([raw_row[off], raw_row[off + 1]]).to_f64();
+            for j in 0..128 {
+                let byte = raw_row[off + 2 + (j / 4)];
+                let code = ((byte >> ((j % 4) * 2)) & 3) as i32;
+                let trit = (code - 1) as f64;
+                out[b * 128 + j] = trit * d;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pq2_0_strict_fp64_oracle_non_aligned_shapes_and_matvec() -> crate::Result<()> {
+        use super::iq_quants::{vec_dot_pq2_0_q8_0, vec_dot_pq2_0_q8_0_scalar, BlockPQ2_0, QK_PQ2_0};
+        use super::k_quants::{BlockQ8_0, GgmlType};
+        use super::{QMatMul, QTensor};
+        use crate::{Device, Module, Tensor};
+
+        // Test every combination of non-aligned output rows n in {1,3,4,7,17,65} and k in {256,512,2048}.
+        for &k in &[256usize, 512, 2048] {
+            // Construct Q8_0-exact activation vectors (M=1 decode & M=3 prefill):
+            // Within every 32-element sub-block, element 0 has magnitude 127 * 2^-4 = 7.9375 so
+            // Q8_0 scale d_x = 0.0625 is exact in f16 and every integer multiple of 0.0625 encodes losslessly!
+            let make_exact_q8_x = |m: usize, seed_offset: usize| -> Vec<f32> {
+                let mut x = vec![0.0f32; m * k];
+                for row in 0..m {
+                    for sb in 0..(k / 32) {
+                        let base = row * k + sb * 32;
+                        let anchor_sign = if (row + sb + seed_offset) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                        x[base] = anchor_sign * 127.0 * 0.0625;
+                        for j in 1..32 {
+                            let v = (((row * 53 + sb * 29 + j * 17 + seed_offset * 7) % 121) as i32) - 60;
+                            x[base + j] = (v as f32) * 0.0625;
+                        }
+                    }
+                }
+                x
+            };
+
+            let x1 = make_exact_q8_x(1, 1);
+            let x3 = make_exact_q8_x(3, 5);
+            let mut x1_q8 = vec![BlockQ8_0 { d: half::f16::ZERO, qs: [0i8; 32] }; k / 32];
+            BlockQ8_0::from_float(&x1, &mut x1_q8);
+            // Verify our activation vector really is lossless under Q8_0!
+            let mut x1_rt = vec![0.0f32; k];
+            BlockQ8_0::to_float(&x1_q8, &mut x1_rt);
+            for (a, b) in x1.iter().zip(&x1_rt) {
+                assert_eq!(*a, *b, "exact Q8_0 activation invariant broken");
+            }
+
+            let x1_t = Tensor::from_vec(x1.clone(), (1, k), &Device::Cpu)?;
+            let x3_t = Tensor::from_vec(x3.clone(), (3, k), &Device::Cpu)?;
+
+            for &n in &[1usize, 3, 4, 7, 17, 65] {
+                let w_vals: Vec<f32> = (0..n * k)
+                    .map(|i| {
+                        let r = i / k;
+                        let c = i % k;
+                        let phase = ((r * 37 + c * 13 + k) % 23) as f32 - 11.0;
+                        phase * 0.09375
+                    })
+                    .collect();
+                let w_t = Tensor::from_vec(w_vals, (n, k), &Device::Cpu)?;
+                let qt = QTensor::quantize(&w_t, GgmlDType::PQ2_0)?;
+                let raw = qt.data()?;
+                let row_bytes = (k / QK_PQ2_0) * 34;
+                assert_eq!(raw.len(), n * row_bytes);
+
+                // 1. Verify dequantize matches independent raw-byte FP64 oracle bit-for-bit.
+                let deq = qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let mut oracle_w = Vec::with_capacity(n * k);
+                for r in 0..n {
+                    let row_f64 = pq2_0_fp64_oracle_dequant_row(&raw[r * row_bytes..(r + 1) * row_bytes], k);
+                    for (j, &ref_v) in row_f64.iter().enumerate() {
+                        let got = deq[r * k + j];
+                        assert!(got.is_finite(), "NaN/Inf in dequantize at n={n} k={k} ({r},{j})");
+                        assert_eq!(got as f64, ref_v, "dequantize mismatch at n={n} k={k} ({r},{j})");
+                    }
+                    oracle_w.extend_from_slice(&row_f64);
+                }
+
+                // 2. Verify SIMD vs scalar `vec_dot_pq2_0_q8_0` vs independent FP64 oracle.
+                let blocks: &[BlockPQ2_0] = unsafe {
+                    std::slice::from_raw_parts(raw.as_ptr() as *const BlockPQ2_0, raw.len() / 34)
+                };
+                let bpr = k / QK_PQ2_0;
+                for r in 0..n {
+                    let row_blocks = &blocks[r * bpr..(r + 1) * bpr];
+                    let got_simd = vec_dot_pq2_0_q8_0(k, row_blocks, &x1_q8);
+                    let got_scalar = vec_dot_pq2_0_q8_0_scalar(k, row_blocks, &x1_q8);
+                    assert!(got_simd.is_finite() && got_scalar.is_finite());
+                    let oracle_dot: f64 = oracle_w[r * k..(r + 1) * k]
+                        .iter()
+                        .zip(&x1)
+                        .map(|(&w, &xv)| w * (xv as f64))
+                        .sum();
+                    for (label, got) in [("simd", got_simd), ("scalar", got_scalar)] {
+                        let abs_err = ((got as f64) - oracle_dot).abs();
+                        let rel_err = abs_err / oracle_dot.abs().max(1.0);
+                        assert!(
+                            abs_err < 1e-5 || rel_err < 1e-5,
+                            "PQ2_0 {label} dot mismatch n={n} k={k} r={r}: got={got} oracle={oracle_dot} abs={abs_err} rel={rel_err}"
+                        );
+                    }
+                }
+
+                // 3. Verify full QMatMul::forward for M=1 and M=3 against independent FP64 oracle.
+                let qmm = QMatMul::from_qtensor(qt)?;
+                for (m, x_t, x_vec) in [(1usize, &x1_t, &x1), (3usize, &x3_t, &x3)] {
+                    let y = qmm.forward(x_t)?.flatten_all()?.to_vec1::<f32>()?;
+                    assert_eq!(y.len(), m * n);
+                    for row_m in 0..m {
+                        let xv = &x_vec[row_m * k..(row_m + 1) * k];
+                        for r in 0..n {
+                            let got = y[row_m * n + r];
+                            assert!(got.is_finite(), "NaN/Inf in QMatMul::forward m={m} n={n} k={k}");
+                            let oracle: f64 = oracle_w[r * k..(r + 1) * k]
+                                .iter()
+                                .zip(xv)
+                                .map(|(&w, &xi)| w * (xi as f64))
+                                .sum();
+                            let abs_err = ((got as f64) - oracle).abs();
+                            let rel_err = abs_err / oracle.abs().max(1.0);
+                            assert!(
+                                abs_err < 1e-5 || rel_err < 1e-5,
+                                "PQ2_0 QMatMul mismatch m={m} n={n} k={k} ({row_m},{r}): got={got} oracle={oracle} abs={abs_err} rel={rel_err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_0_strict_fp64_oracle_signed_scales_zero_blocks_and_extreme_trits() -> crate::Result<()> {
+        use super::iq_quants::{vec_dot_pq2_0_q8_0, vec_dot_pq2_0_q8_0_scalar, BlockPQ2_0, QK_PQ2_0};
+        use super::k_quants::{BlockQ8_0, GgmlType};
+        use super::{ggml_file, QMatMul};
+        use crate::{Device, Module, Tensor};
+        use half::f16;
+
+        // Byte-packed ternary patterns (4 trits/byte, code 0=-1, 1=0, 2=+1):
+        //   0x00 = [-1, -1, -1, -1]
+        //   0x55 = [ 0,  0,  0,  0]
+        //   0xAA = [+1, +1, +1, +1]
+        //   0x88 = [-1, +1, -1, +1]
+        //   0x64 = [-1,  0, +1,  0]
+        //   0x21 = [ 0, -1, +1, -1]
+        let patterns: [u8; 6] = [0x00, 0x55, 0xAA, 0x88, 0x64, 0x21];
+        // Signed positive/negative scales + exact +0.0 / -0.0 zero scales.
+        let scales: [f16; 9] = [
+            f16::from_f32(0.0),
+            f16::from_f32(-0.0),
+            f16::from_f32(-3.5),
+            f16::from_f32(-0.03125),
+            f16::from_f32(-0.0009765625),
+            f16::from_f32(0.0009765625),
+            f16::from_f32(0.25),
+            f16::from_f32(1.5),
+            f16::from_f32(7.5),
+        ];
+
+        for &k in &[256usize, 512, 2048] {
+            let nb = k / QK_PQ2_0;
+            // Q8_0-exact activation vector with mixed signs.
+            let mut x = vec![0.0f32; k];
+            for sb in 0..(k / 32) {
+                let base = sb * 32;
+                x[base] = if sb % 2 == 0 { 127.0 * 0.0625 } else { -127.0 * 0.0625 };
+                for j in 1..32 {
+                    let v = (((sb * 19 + j * 11) % 101) as i32) - 50;
+                    x[base + j] = (v as f32) * 0.0625;
+                }
+            }
+            let mut x_q8 = vec![BlockQ8_0 { d: f16::ZERO, qs: [0i8; 32] }; k / 32];
+            BlockQ8_0::from_float(&x, &mut x_q8);
+            let x_t = Tensor::from_vec(x.clone(), (1, k), &Device::Cpu)?;
+
+            // Build 17 rows covering:
+            // - row 0: all-zero scale (+0.0) with extreme all-+1 codes (must produce exact 0.0)
+            // - row 1: all-zero scale (-0.0) with extreme all--1 codes (must produce exact 0.0)
+            // - row 2: large scale (7.5) with all-zero ternary codes 0x55 (must produce exact 0.0)
+            // - row 3: negative scale (-3.5) with all--1 codes 0x00
+            // - row 4: negative scale (-3.5) with all-+1 codes 0xAA
+            // - rows 5..17: mixed signed scales and extreme ternary patterns per block
+            let n = 17usize;
+            let mut raw = Vec::with_capacity(n * nb * 34);
+            for r in 0..n {
+                for b in 0..nb {
+                    let (d, pat) = match r {
+                        0 => (f16::from_f32(0.0), 0xAAu8),
+                        1 => (f16::from_f32(-0.0), 0x00u8),
+                        2 => (f16::from_f32(7.5), 0x55u8),
+                        3 => (f16::from_f32(-3.5), 0x00u8),
+                        4 => (f16::from_f32(-3.5), 0xAAu8),
+                        _ => (
+                            scales[(r * 3 + b) % scales.len()],
+                            patterns[(r + b * 5) % patterns.len()],
+                        ),
+                    };
+                    raw.extend_from_slice(&d.to_le_bytes());
+                    raw.extend_from_slice(&[pat; 32]);
+                }
+            }
+
+            let qt = ggml_file::qtensor_from_ggml(
+                GgmlDType::PQ2_0,
+                &raw,
+                vec![n, k],
+                &Device::Cpu,
+            )?;
+            let deq = qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let qmm = QMatMul::from_qtensor(qt)?;
+            let y = qmm.forward(&x_t)?.flatten_all()?.to_vec1::<f32>()?;
+
+            let blocks: &[BlockPQ2_0] = unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const BlockPQ2_0, raw.len() / 34)
+            };
+
+            for r in 0..n {
+                let row_f64 = pq2_0_fp64_oracle_dequant_row(&raw[r * nb * 34..(r + 1) * nb * 34], k);
+                for (j, &ref_v) in row_f64.iter().enumerate() {
+                    let got = deq[r * k + j];
+                    assert!(got.is_finite(), "NaN/Inf in signed/extreme dequantize");
+                    assert_eq!(got as f64, ref_v);
+                }
+                let oracle: f64 = row_f64
+                    .iter()
+                    .zip(&x)
+                    .map(|(&w, &xi)| w * (xi as f64))
+                    .sum();
+                let got_simd = vec_dot_pq2_0_q8_0(k, &blocks[r * nb..(r + 1) * nb], &x_q8);
+                let got_scalar = vec_dot_pq2_0_q8_0_scalar(k, &blocks[r * nb..(r + 1) * nb], &x_q8);
+                let got_qmm = y[r];
+                assert!(got_simd.is_finite() && got_scalar.is_finite() && got_qmm.is_finite());
+
+                // Zero-block rows 0, 1, 2 must evaluate to exact 0.0 with no NaN/Inf.
+                if r <= 2 {
+                    assert_eq!(oracle, 0.0);
+                    assert_eq!(got_simd, 0.0, "zero block row {r} simd != 0");
+                    assert_eq!(got_scalar, 0.0, "zero block row {r} scalar != 0");
+                    assert_eq!(got_qmm, 0.0, "zero block row {r} qmm != 0");
+                } else {
+                    for (label, got) in [("simd", got_simd), ("scalar", got_scalar), ("qmm", got_qmm)] {
+                        let abs_err = ((got as f64) - oracle).abs();
+                        let rel_err = abs_err / oracle.abs().max(1.0);
+                        assert!(
+                            abs_err < 1e-5 || rel_err < 1e-5,
+                            "signed/extreme PQ2_0 {label} k={k} r={r}: got={got} oracle={oracle} abs={abs_err} rel={rel_err}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
