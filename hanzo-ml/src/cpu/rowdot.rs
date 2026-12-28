@@ -53,18 +53,42 @@ const WEIGHT_BLOCK_BYTES: usize = 80 << 10;
 /// Writes `out[i * out_stride + j] = dot(a[i * k..][..k], w[j * k..][..k])` for `i < m` and
 /// `j < n`.
 ///
+/// Panics if `a` is shorter than `m * k`, `w` shorter than `n * k`, `out_stride` is less
+/// than `n`, or `out` does not reach the last of the `m` rows.
+///
 /// # Safety
 ///
-/// `isa` must come from [`Isa::detect`]. `a` must be valid for `m * k` reads, `w` for `n * k`
-/// reads, and `out` for writes of `n` values at each of the `m` row offsets `i * out_stride`.
+/// `isa` must come from [`Isa::detect`]. `a`, `w` and `out` must be valid for their lengths;
+/// no other thread may touch the `n` values at each row offset `i * out_stride` of `out`.
 pub(crate) unsafe fn rows_dot(
     isa: Isa,
     (m, n, k): (usize, usize, usize),
-    a: *const f32,
-    w: *const f32,
-    out: *mut f32,
+    a: *const [f32],
+    w: *const [f32],
+    out: *mut [f32],
     out_stride: usize,
 ) {
+    assert!(
+        a.len() >= m * k,
+        "rows_dot: a holds {} values, needs m*k = {m}*{k}",
+        a.len()
+    );
+    assert!(
+        w.len() >= n * k,
+        "rows_dot: w holds {} values, needs n*k = {n}*{k}",
+        w.len()
+    );
+    assert!(
+        out_stride >= n,
+        "rows_dot: out_stride {out_stride} is less than n = {n}"
+    );
+    let need = m.checked_sub(1).map_or(0, |last| last * out_stride + n);
+    assert!(
+        out.len() >= need,
+        "rows_dot: out holds {} values, needs {need}",
+        out.len()
+    );
+    let (a, w, out) = (a.cast::<f32>(), w.cast::<f32>(), out.cast::<f32>());
     let block = (INPUT_BLOCK_BYTES / (k.max(1) * size_of::<f32>())).max(8);
     let mut first = 0;
     while first < m {
@@ -300,9 +324,9 @@ mod tests {
                 rows_dot(
                     isa,
                     (m, n, k),
-                    a.as_ptr(),
-                    w.as_ptr(),
-                    got.as_mut_ptr(),
+                    a.as_slice(),
+                    w.as_slice(),
+                    got.as_mut_slice(),
                     stride,
                 )
             };
@@ -319,6 +343,48 @@ mod tests {
                     .all(|v| v.is_nan()));
             }
         }
+    }
+
+    /// Calls `rows_dot` for a 2 x 4 x 3 product with the given buffer lengths.
+    fn lengths(a: usize, w: usize, out: usize, out_stride: usize) {
+        let (a, w) = (vec![0f32; a], vec![0f32; w]);
+        let mut out = vec![0f32; out];
+        // SAFETY: the pointers are valid for their lengths. Every caller passes one that is
+        // too short, which is refused before any kernel runs.
+        unsafe {
+            rows_dot(
+                Isa::Avx2,
+                (2, 4, 3),
+                a.as_slice(),
+                w.as_slice(),
+                out.as_mut_slice(),
+                out_stride,
+            )
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "rows_dot: a holds 5 values")]
+    fn short_input_is_refused() {
+        lengths(5, 12, 8, 4)
+    }
+
+    #[test]
+    #[should_panic(expected = "rows_dot: w holds 11 values")]
+    fn short_weights_are_refused() {
+        lengths(6, 11, 8, 4)
+    }
+
+    #[test]
+    #[should_panic(expected = "rows_dot: out_stride 3 is less than n = 4")]
+    fn narrow_stride_is_refused() {
+        lengths(6, 12, 8, 3)
+    }
+
+    #[test]
+    #[should_panic(expected = "rows_dot: out holds 7 values, needs 8")]
+    fn short_output_is_refused() {
+        lengths(6, 12, 7, 4)
     }
 
     #[test]

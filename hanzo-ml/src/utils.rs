@@ -260,7 +260,8 @@ impl BarrierPool {
     /// thread (the caller and the pool's workers), and returns when all calls are done.
     ///
     /// A call made from inside a callback (on a worker or on the submitting thread) runs
-    /// all of its calls inline on that thread, one after the other.
+    /// all of its calls inline on that thread, one after the other. So calls of `f` must not
+    /// wait for one another (barrier, channel, flag): nested, such a wait never returns.
     pub fn execute<F: Fn(usize) + Sync>(&self, f: F) {
         let n = self.threads.len();
         if n == 0 {
