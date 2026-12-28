@@ -14,7 +14,7 @@ pub fn call_random_uniform(
     min: f32,
     max: f32,
     length: usize,
-    seed: &Buffer,
+    seed: u64,
     buffer: &Buffer,
 ) -> Result<(), MetalKernelError> {
     if min >= max {
@@ -32,10 +32,7 @@ pub fn call_random_uniform(
     encoder.set_compute_pipeline_state(&pipeline);
     debug_group!(encoder, "rand_uniform {name} elems={length}");
 
-    set_params!(
-        encoder,
-        (length, min, max, Output::new(seed), Output::new(buffer))
-    );
+    set_params!(encoder, (length, min, max, seed, Output::new(buffer)));
 
     encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
     Ok(())
@@ -50,7 +47,7 @@ pub fn call_random_normal(
     mean: f32,
     stddev: f32,
     length: usize,
-    seed: &Buffer,
+    seed: u64,
     buffer: &Buffer,
 ) -> Result<(), MetalKernelError> {
     let pipeline = kernels.load_pipeline(device, Source::Random, name)?;
@@ -63,10 +60,7 @@ pub fn call_random_normal(
     encoder.set_compute_pipeline_state(&pipeline);
     debug_group!(encoder, "rand_normal {name} elems={length}");
 
-    set_params!(
-        encoder,
-        (length, mean, stddev, Output::new(seed), Output::new(buffer))
-    );
+    set_params!(encoder, (length, mean, stddev, seed, Output::new(buffer)));
 
     encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
     Ok(())

@@ -8,16 +8,15 @@ use hanzo_metal_kernels::{
     metal::{Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
 };
-use objc2_foundation::NSRange;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_foundation::NSString;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_metal::MTLCommandQueue;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 mod device;
+use device::draw_seed;
 pub use device::{DeviceId, MetalDevice};
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
@@ -2148,17 +2147,7 @@ impl BackendDevice for MetalDevice {
         command_queue.setLabel(Some(&NSString::from_str("hanzo-ml-metal")));
         let kernels = Arc::new(Kernels::new());
         let residency_set = Arc::new(ResidencySet::new(&device));
-        let seed_buf = device
-            .new_buffer_with_data(
-                [299792458u64].as_ptr() as *const c_void,
-                std::mem::size_of::<u64>(),
-                RESOURCE_OPTIONS,
-            )
-            .map_err(MetalError::from)?;
-        #[cfg(feature = "metal-debug-labels")]
-        seed_buf.set_label("rng_seed");
-        residency_set.insert(&seed_buf);
-        let seed = Arc::new(Mutex::new(seed_buf));
+        let seed = Arc::new(Mutex::new(299792458));
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
         Ok(Self {
             id: DeviceId::new(),
@@ -2416,7 +2405,7 @@ impl BackendDevice for MetalDevice {
             min as f32,
             max as f32,
             shape.elem_count(),
-            &self.seed.lock().unwrap(),
+            draw_seed(&mut self.seed.lock().unwrap()),
             &buffer,
         )
         .map_err(MetalError::from)?;
@@ -2456,7 +2445,7 @@ impl BackendDevice for MetalDevice {
             mean as f32,
             stddev as f32,
             shape.elem_count(),
-            &self.seed.lock().unwrap(),
+            draw_seed(&mut self.seed.lock().unwrap()),
             &buffer,
         )
         .map_err(MetalError::from)?;
@@ -2471,14 +2460,7 @@ impl BackendDevice for MetalDevice {
 
     fn set_seed(&self, seed: u64) -> Result<()> {
         *self.seed_value.write().unwrap() = seed;
-
-        let seed_buffer = self.seed.try_lock().map_err(MetalError::from)?;
-        let contents = seed_buffer.data();
-        unsafe {
-            std::ptr::copy_nonoverlapping([seed].as_ptr(), contents as *mut u64, 1);
-        }
-        seed_buffer.did_modify_range(NSRange::new(0, 8));
-
+        *self.seed.lock().map_err(MetalError::from)? = seed;
         Ok(())
     }
 

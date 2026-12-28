@@ -64,7 +64,8 @@ pub struct MetalDevice {
     /// Heavily used by [`hanzo_metal_kernels`]
     pub(crate) kernels: Arc<Kernels>,
     /// Seed for random number generation.
-    pub(crate) seed: Arc<Mutex<Buffer>>,
+    /// Where the random numbers stand. Each draw takes its seed here, before it is encoded.
+    pub(crate) seed: Arc<Mutex<u64>>,
     /// Last seed value set on this device.
     pub(crate) seed_value: Arc<RwLock<u64>>,
     /// Residency set registered on the command queue.
@@ -534,7 +535,10 @@ mod tests {
         assert!(buf_size(logits) >= logits && buf_size(logits) < logits + logits / 8);
         for size in (PAGE + 1..1 << 22).step_by(4099) {
             let got = buf_size(size);
-            assert!(got >= size && got - size <= (size / 8).max(PAGE), "{size} -> {got}");
+            assert!(
+                got >= size && got - size <= (size / 8).max(PAGE),
+                "{size} -> {got}"
+            );
         }
     }
 
@@ -544,6 +548,14 @@ mod tests {
         // a 2-byte buffer. This must not be rounded down to 1.
         assert_eq!(buf_size(2), 2);
     }
+}
+
+/// The seed of one draw, and `state` moved on to the next one (SplitMix64).
+pub(crate) fn draw_seed(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let z = (*state ^ (*state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// The smallest free buffer that holds `size` bytes and is at most twice what a new one would be:
