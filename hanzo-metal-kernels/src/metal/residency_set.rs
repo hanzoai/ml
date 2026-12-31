@@ -1,6 +1,7 @@
 use super::{Buffer, Device};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLAllocation, MTLDevice as _, MTLResidencySet, MTLResidencySetDescriptor};
+use std::sync::Mutex;
 
 /// Keeps Metal buffers resident in GPU memory, removing the need for `useResource` calls.
 ///
@@ -8,6 +9,10 @@ use objc2_metal::{MTLAllocation, MTLDevice as _, MTLResidencySet, MTLResidencySe
 /// register every buffer at allocation time and unregister at free time.
 pub struct ResidencySet {
     raw: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    /// Serializes `addAllocation` / `removeAllocation` / `commit` calls across threads
+    /// (including Metal command-buffer completion handler threads). Leaf lock: never
+    /// acquires any other lock while held.
+    lock: Mutex<()>,
 }
 
 unsafe impl Send for ResidencySet {}
@@ -21,7 +26,10 @@ impl ResidencySet {
             .newResidencySetWithDescriptor_error(&descriptor)
             .ok()
             .inspect(|set| set.requestResidency());
-        ResidencySet { raw }
+        ResidencySet {
+            raw,
+            lock: Mutex::new(()),
+        }
     }
 
     pub fn raw(&self) -> Option<&ProtocolObject<dyn MTLResidencySet>> {
@@ -35,6 +43,7 @@ impl ResidencySet {
     /// Adds multiple buffers in a single commit.
     pub fn insert_batch<'a>(&self, bufs: impl IntoIterator<Item = &'a Buffer>) {
         if let Some(set) = &self.raw {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut any = false;
             for buf in bufs {
                 set.addAllocation(as_allocation(buf));
@@ -49,6 +58,7 @@ impl ResidencySet {
     /// Removes multiple buffers in a single commit.
     pub fn remove_batch<'a>(&self, bufs: impl IntoIterator<Item = &'a Buffer>) {
         if let Some(set) = &self.raw {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut any = false;
             for buf in bufs {
                 set.removeAllocation(as_allocation(buf));

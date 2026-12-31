@@ -3,6 +3,7 @@
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
+use crate::metal_pool::MetalBufferCache;
 use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
 use hanzo_metal_kernels::{
     metal::{Buffer, Commands, Device, ResidencySet},
@@ -2165,8 +2166,7 @@ impl BackendDevice for MetalDevice {
             id: DeviceId::new(),
             device,
             commands: Arc::new(commands),
-            buffers: Arc::new(RwLock::new(HashMap::new())),
-            private_buffers: Arc::new(RwLock::new(HashMap::new())),
+            buffer_cache: Arc::new(Mutex::new(MetalBufferCache::from_env())),
             kernels,
             seed,
             seed_value: Arc::new(RwLock::new(299792458)),

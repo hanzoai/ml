@@ -753,6 +753,10 @@ impl Device {
     /// Return memory the backend holds idle for reuse. A burst of work with large temporaries
     /// (a prefill) calls it when done; it may synchronize the device, so not inside a forward.
     pub fn trim(&self) {
+        #[cfg(feature = "metal")]
+        if let Self::Metal(d) = self {
+            let _ = d.clear_buffer_cache();
+        }
         #[cfg(feature = "rocm")]
         if let Self::Rocm(d) = self {
             d.trim();
@@ -761,6 +765,16 @@ impl Device {
         #[cfg(feature = "vulkan")]
         if let Self::Vulkan(d) = self {
             let _ = d.trim();
+        }
+    }
+
+    /// Synchronize pending GPU work (on Metal) and release all unreferenced cached
+    /// buffers back to the OS. No-op on CPU/CUDA and other backends without a Metal
+    /// buffer cache.
+    pub fn clear_buffer_cache(&self) -> Result<()> {
+        match self {
+            Self::Metal(d) => d.clear_buffer_cache(),
+            _ => Ok(()),
         }
     }
 

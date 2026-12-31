@@ -6,7 +6,7 @@ use crate::MetalKernelError;
 use block2::RcBlock;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -196,10 +196,31 @@ impl Drop for BlitCommandsGuard<'_> {
     }
 }
 
+type RetireBatch = (Arc<ResidencySet>, Vec<Arc<Buffer>>);
+type RetireSlot = Arc<Mutex<Option<Vec<RetireBatch>>>>;
+
+fn release_retire_batches(batches: Vec<RetireBatch>) {
+    for (residency_set, buffers) in batches {
+        if !buffers.is_empty() {
+            residency_set.remove_batch(buffers.iter().map(|b| b.as_ref()));
+            drop(buffers);
+        }
+    }
+}
+
+fn drain_retire_slot(slot: &RetireSlot) {
+    let batches = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(batches) = batches {
+        release_retire_batches(batches);
+    }
+}
+
 struct EntryState {
     current: CommandBuffer,
     in_flight: Vec<CommandBuffer>,
     current_encoder: Option<ComputeCommandEncoder>,
+    /// Already-committed command buffers paired with their deferred retire slots.
+    in_flight_retire: VecDeque<(CommandBuffer, RetireSlot)>,
 }
 
 impl EntryState {
@@ -208,12 +229,20 @@ impl EntryState {
             current: cb,
             in_flight: vec![],
             current_encoder: None,
+            in_flight_retire: VecDeque::new(),
         }
     }
 }
 
 pub struct Commands {
     state: Mutex<EntryState>,
+    /// Leaf lock holding evicted pool buffers waiting for the current command buffer to
+    /// commit and complete before being unregistered from `MTLResidencySet` and dropped.
+    ///
+    /// Kept separate from `state` so `retire_buffers` can NEVER deadlock when invoked while
+    /// the same thread already holds `CommandsGuard` (`state`) — e.g. `MetalStorage::binary`
+    /// allocating an output buffer while holding an active compute encoder.
+    pending_retire: Mutex<Vec<RetireBatch>>,
     compute_count: AtomicUsize,
     command_queue: CommandQueue,
     /// The maximum amount of [compute command encoder](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder?language=objc)
@@ -273,6 +302,7 @@ impl Commands {
 
         Ok(Self {
             state: Mutex::new(EntryState::new(cb)),
+            pending_retire: Mutex::new(Vec::new()),
             compute_count: AtomicUsize::new(0),
             command_queue,
             compute_per_buffer,
@@ -378,37 +408,150 @@ impl Commands {
         })
     }
 
+    /// Prune finished (`Completed` / `Error`) command buffers from `state.in_flight` and
+    /// `state.in_flight_retire` (pushing completed retire slots into `ready_slots` to be
+    /// drained outside `self.state`), and return `true` iff no GPU work is uncommitted or
+    /// in-flight.
+    fn is_gpu_idle_locked(
+        &self,
+        state: &mut EntryState,
+        ready_slots: &mut Vec<RetireSlot>,
+    ) -> bool {
+        state.in_flight.retain(|c| {
+            !matches!(
+                c.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        });
+        while let Some((cb, _)) = state.in_flight_retire.front() {
+            if matches!(
+                cb.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) {
+                if let Some((_, slot)) = state.in_flight_retire.pop_front() {
+                    ready_slots.push(slot);
+                }
+            } else {
+                break;
+            }
+        }
+        self.compute_count.load(Ordering::Acquire) == 0
+            && state.current_encoder.is_none()
+            && state.in_flight.is_empty()
+            && state.in_flight_retire.is_empty()
+    }
+
+    /// Safely retire evicted pool buffers, unregistering them from `residency_set` and
+    /// dropping them only once no uncommitted or in-flight GPU command buffer can reference them.
+    ///
+    /// Lock discipline (deadlock-free even if the caller holds `CommandsGuard`):
+    /// - Uses non-blocking `self.state.try_lock()` and [`Self::is_gpu_idle_locked`] to check
+    ///   whether the GPU queue is completely idle.
+    /// - If idle, drains `pending_retire` + `buffers` and releases them immediately outside locks.
+    /// - Otherwise (including when `self.state` is held by this thread's `CommandsGuard` or
+    ///   another thread), parks `buffers` into the leaf `pending_retire` queue so the next
+    ///   `commit_swap_locked` attaches a Metal completion handler to `current` before committing
+    ///   (and `flush_and_wait` / `flush_and_wait_current` drains synchronously upon completion).
+    pub fn retire_buffers(&self, buffers: Vec<Arc<Buffer>>, residency_set: &Arc<ResidencySet>) {
+        if buffers.is_empty() {
+            return;
+        }
+        let mut ready_batches = Vec::new();
+        let mut ready_slots = Vec::new();
+
+        if let Ok(mut state) = self.state.try_lock() {
+            let gpu_idle = self.is_gpu_idle_locked(&mut state, &mut ready_slots);
+            let mut pending = self
+                .pending_retire
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if gpu_idle {
+                ready_batches.append(&mut pending);
+                ready_batches.push((Arc::clone(residency_set), buffers));
+            } else {
+                pending.push((Arc::clone(residency_set), buffers));
+            }
+        } else {
+            self.pending_retire
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((Arc::clone(residency_set), buffers));
+        }
+
+        for slot in ready_slots {
+            drain_retire_slot(&slot);
+        }
+        release_retire_batches(ready_batches);
+    }
+
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
         self.flush_and_wait()
     }
 
     pub fn flush_and_wait(&self) -> Result<(), MetalKernelError> {
+        // Clone `in_flight` rather than taking it so concurrent callers (e.g. `retire_buffers`
+        // or another `flush_and_wait`) continue to see these CBs as in-flight while we wait
+        // outside `self.state` and never prematurely unmap/drop buffers still used by the GPU.
         let to_wait = {
             let mut state = self.state.lock()?;
             if self.compute_count.load(Ordering::Acquire) > 0 {
                 self.commit_swap_locked(&mut state, 0)?;
             }
-            std::mem::take(&mut state.in_flight)
+            state.in_flight.clone()
         };
 
         // Wait only on the last CB. Metal executes CBs in queue order, so all earlier
         // CBs are guaranteed complete when the last one is. Calling waitUntilCompleted on
         // each CB individually pays OS notification latency (~1-2ms) N times unnecessarily.
+        let mut wait_err: Option<MetalKernelError> = None;
         if let Some(last) = to_wait.last() {
-            Self::ensure_completed(last)?;
+            if let Err(e) = Self::ensure_completed(last) {
+                wait_err = Some(e);
+            }
         }
-        // Check earlier CBs for errors (no need to block — they're already done).
-        for cb in &to_wait[..to_wait.len().saturating_sub(1)] {
-            if cb.status() == MTLCommandBufferStatus::Error {
-                let msg = cb
-                    .error()
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown error".to_string());
-                return Err(MetalKernelError::CommandBufferError(msg));
+        // Check earlier CBs for errors before pruning (no need to block — they're already done).
+        if wait_err.is_none() {
+            for cb in &to_wait[..to_wait.len().saturating_sub(1)] {
+                if cb.status() == MTLCommandBufferStatus::Error {
+                    let msg = cb
+                        .error()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_string());
+                    wait_err = Some(MetalKernelError::CommandBufferError(msg));
+                    break;
+                }
             }
         }
 
-        self.prev_ce_outputs.lock()?.clear();
+        // Prune finished CBs and synchronously drain retired batches whose CBs have completed.
+        let (ready_batches, ready_slots) = {
+            let mut state = self.state.lock()?;
+            let mut ready_slots = Vec::new();
+            let gpu_idle = self.is_gpu_idle_locked(&mut state, &mut ready_slots);
+            let ready_batches = if gpu_idle {
+                self.prev_ce_outputs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                std::mem::take(
+                    &mut *self
+                        .pending_retire
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                Vec::new()
+            };
+            (ready_batches, ready_slots)
+        };
+        for slot in ready_slots {
+            drain_retire_slot(&slot);
+        }
+        release_retire_batches(ready_batches);
+
+        if let Some(err) = wait_err {
+            return Err(err);
+        }
 
         if self.profile {
             self.prof.report_and_reset("flush");
@@ -418,8 +561,8 @@ impl Commands {
     }
 
     /// Commit the current command buffer and wait on THAT buffer -- the correct wait for a CPU readback.
-    /// [`Self::flush_and_wait`] takes the whole in-flight set, so a concurrent call on another thread can
-    /// drain the buffer holding this caller's work and return before that work has actually run.
+    /// [`Self::flush_and_wait`] waits on all in-flight buffers at entry, whereas this commits and
+    /// waits specifically on the caller's command buffer.
     pub fn flush_and_wait_current(&self) -> Result<(), MetalKernelError> {
         let cb = {
             let mut state = self.state.lock()?;
@@ -427,12 +570,29 @@ impl Commands {
             state.in_flight.last().cloned()
         };
         if let Some(cb) = cb {
-            Self::ensure_completed(&cb)?;
+            let wait_res = Self::ensure_completed(&cb);
             // The queue is FIFO, so everything committed before `cb` has completed as well.
-            let mut state = self.state.lock()?;
-            state
-                .in_flight
-                .retain(|c| c.status() != MTLCommandBufferStatus::Completed);
+            let (ready_batches, ready_slots) = {
+                let mut state = self.state.lock()?;
+                let mut ready_slots = Vec::new();
+                let gpu_idle = self.is_gpu_idle_locked(&mut state, &mut ready_slots);
+                let ready_batches = if gpu_idle {
+                    std::mem::take(
+                        &mut *self
+                            .pending_retire
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    )
+                } else {
+                    Vec::new()
+                };
+                (ready_batches, ready_slots)
+            };
+            for slot in ready_slots {
+                drain_retire_slot(&slot);
+            }
+            release_retire_batches(ready_batches);
+            wait_res?;
         }
         if self.profile {
             self.prof.report_and_reset("token");
@@ -550,8 +710,31 @@ impl Commands {
             self.end_encoding(enc);
         }
 
+        let mut attached_retire: Option<RetireSlot> = None;
         match state.current.status() {
             MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued => {
+                let pending = std::mem::take(
+                    &mut *self
+                        .pending_retire
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                if !pending.is_empty() {
+                    let slot: RetireSlot = Arc::new(Mutex::new(Some(pending)));
+                    let slot_for_cb = Arc::clone(&slot);
+                    let block = RcBlock::new(
+                        move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                            drain_retire_slot(&slot_for_cb);
+                        },
+                    );
+                    unsafe {
+                        state
+                            .current
+                            .as_ref()
+                            .addCompletedHandler(RcBlock::as_ptr(&block));
+                    }
+                    attached_retire = Some(slot);
+                }
                 if self.profile {
                     let prof = Arc::clone(&self.prof);
                     let block =
@@ -584,6 +767,21 @@ impl Commands {
         }
         let new_cb = create_command_buffer(&self.command_queue)?;
         let old_cb = std::mem::replace(&mut state.current, new_cb);
+        if let Some(slot) = attached_retire {
+            state.in_flight_retire.push_back((old_cb.clone(), slot));
+        }
+        // Reclaim completed and already-drained tracking entries without dropping buffers under lock.
+        while let Some((cb, slot)) = state.in_flight_retire.front() {
+            if matches!(
+                cb.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) && slot.try_lock().map(|g| g.is_none()).unwrap_or(false)
+            {
+                state.in_flight_retire.pop_front();
+            } else {
+                break;
+            }
+        }
         state.in_flight.push(old_cb);
         self.compute_count.store(reset_to, Ordering::Release);
 
@@ -710,6 +908,41 @@ impl Drop for MetalGraphBatchGuard<'_> {
 impl Drop for Commands {
     fn drop(&mut self) {
         let _ = self.flush();
+        let (in_flight_wait, ready_batches, ready_slots) = {
+            let mut state = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let in_flight = std::mem::take(&mut state.in_flight);
+            let ready_batches = std::mem::take(
+                &mut *self
+                    .pending_retire
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let in_flight_wait = if !ready_batches.is_empty() {
+                in_flight.last().cloned()
+            } else {
+                None
+            };
+            let mut ready_slots = Vec::new();
+            while let Some((cb, slot)) = state.in_flight_retire.pop_front() {
+                if matches!(
+                    cb.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                ) {
+                    ready_slots.push(slot);
+                }
+            }
+            (in_flight_wait, ready_batches, ready_slots)
+        };
+        if let Some(last) = in_flight_wait {
+            let _ = Self::ensure_completed(&last);
+        }
+        for slot in ready_slots {
+            drain_retire_slot(&slot);
+        }
+        release_retire_batches(ready_batches);
     }
 }
 
@@ -815,5 +1048,153 @@ mod tests {
             "normal command-buffer batching must resume after graph batch scope closes"
         );
         commands.wait_until_completed().expect("drain");
+    }
+
+    #[test]
+    fn retire_buffers_defers_while_in_flight_and_releases_on_completion() {
+        let Some(dev) = Device::system_default() else {
+            return;
+        };
+        let queue = dev.new_command_queue().expect("command queue");
+        let residency = Arc::new(ResidencySet::new(&dev));
+        let commands = Commands::new(queue, &residency).expect("commands");
+
+        // Case 1: GPU idle -> immediate release.
+        let b1 = Arc::new(
+            dev.new_buffer(4096, crate::metal::MTLResourceOptions::StorageModeShared)
+                .expect("buf1"),
+        );
+        residency.insert(&b1);
+        let weak1 = Arc::downgrade(&b1);
+        commands.retire_buffers(vec![b1], &residency);
+        assert!(
+            weak1.upgrade().is_none(),
+            "idle GPU must release retired buffer immediately"
+        );
+
+        // Case 2: Active CommandsGuard held on the SAME thread (re-entrancy like MetalStorage::binary)
+        // must never deadlock and must defer retirement until the CB completes.
+        let b2 = Arc::new(
+            dev.new_buffer(4096, crate::metal::MTLResourceOptions::StorageModeShared)
+                .expect("buf2"),
+        );
+        residency.insert(&b2);
+        let weak2 = Arc::downgrade(&b2);
+        {
+            let _enc = commands.command_encoder().expect("encoder");
+            // Calling retire_buffers WHILE holding `_enc` (which holds `self.state`) must not deadlock!
+            commands.retire_buffers(vec![b2], &residency);
+            assert!(
+                weak2.upgrade().is_some(),
+                "retired buffer must stay alive while encoder is open"
+            );
+        }
+        assert!(
+            weak2.upgrade().is_some(),
+            "retired buffer must stay alive while uncommitted GPU work is pending"
+        );
+        commands.wait_until_completed().expect("wait");
+        assert!(
+            weak2.upgrade().is_none(),
+            "retired buffer must be synchronously released once wait_until_completed returns"
+        );
+    }
+
+    #[test]
+    fn flush_and_wait_keeps_in_flight_visible_to_concurrent_retire_buffers() {
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let Some(dev) = Device::system_default() else {
+            return;
+        };
+        let queue = dev.new_command_queue().expect("command queue");
+        let residency = Arc::new(ResidencySet::new(&dev));
+        let commands = Arc::new(Commands::new(queue, &residency).expect("commands"));
+
+        // Allocate a 16 MiB target buffer for heavy blit work so the CB stays in-flight
+        // while Thread A waits inside `flush_and_wait` and Thread B concurrently retires buffers.
+        let big = Arc::new(
+            dev.new_buffer(16 << 20, crate::metal::MTLResourceOptions::StorageModeShared)
+                .expect("big buf"),
+        );
+        residency.insert(&big);
+
+        for round in 0..4u8 {
+            // Queue 8 x 16 MiB blit fills into one coalesced command buffer.
+            {
+                let _hold = commands.hold();
+                for i in 0..8u8 {
+                    let mut blit = commands.blit_command_encoder().expect("blit");
+                    blit.fill_buffer(&big, (0, big.length()), round.wrapping_add(i));
+                }
+            }
+            // Commit the heavy CB so it is actively running on the GPU and sitting in `in_flight`.
+            commands.flush().expect("flush");
+            let in_flight_cb = commands
+                .state
+                .lock()
+                .unwrap()
+                .in_flight
+                .last()
+                .cloned()
+                .expect("committed CB must remain in state.in_flight");
+
+            let flush_done = Arc::new(AtomicBool::new(false));
+            let cmd_a = Arc::clone(&commands);
+            let done_a = Arc::clone(&flush_done);
+            let handle_a = thread::spawn(move || {
+                cmd_a.flush_and_wait().expect("flush_and_wait");
+                done_a.store(true, Ordering::Release);
+            });
+
+            // Concurrently retire buffers on Thread B while Thread A is inside `flush_and_wait`.
+            // If `in_flight_cb` is still executing on GPU when `retire_buffers` runs, `b_tmp`
+            // MUST NOT be prematurely dropped before `in_flight_cb` finishes.
+            let mut deferred_weaks = Vec::new();
+            for _ in 0..8 {
+                let b_tmp = Arc::new(
+                    dev.new_buffer(4096, crate::metal::MTLResourceOptions::StorageModeShared)
+                        .expect("tmp"),
+                );
+                residency.insert(&b_tmp);
+                let weak = Arc::downgrade(&b_tmp);
+                let cb_still_running_before = !matches!(
+                    in_flight_cb.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                );
+                commands.retire_buffers(vec![b_tmp], &residency);
+                let cb_still_running_after = !matches!(
+                    in_flight_cb.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                );
+                if cb_still_running_before && cb_still_running_after {
+                    assert!(
+                        weak.upgrade().is_some(),
+                        "retire_buffers must NEVER drop/unmap a buffer while an in-flight CB is still executing during flush_and_wait"
+                    );
+                }
+                deferred_weaks.push(weak);
+                if flush_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+
+            handle_a.join().expect("thread A panicked");
+            // After all GPU work completes and a final drain, every retired buffer is released.
+            commands.flush_and_wait().expect("final drain");
+            for weak in deferred_weaks {
+                assert!(
+                    weak.upgrade().is_none(),
+                    "all retired buffers must be released once flush_and_wait completes"
+                );
+            }
+            // Verify last blit value landed cleanly without GPU page fault / error.
+            let expected = round.wrapping_add(7);
+            let actual = unsafe { *big.contents() };
+            assert_eq!(actual, expected);
+        }
+
+        residency.remove(&big);
     }
 }
