@@ -168,11 +168,9 @@ impl MetalDevice {
     }
 
     /// Configured idle buffer-pool byte cap (`0` = caching disabled).
-    pub fn buffer_cache_cap_bytes(&self) -> usize {
-        self.buffer_cache
-            .lock()
-            .map(|c| c.max_cached_bytes())
-            .unwrap_or(0)
+    pub fn buffer_cache_cap_bytes(&self) -> Result<usize> {
+        let cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+        Ok(cache.max_cached_bytes())
     }
 
     /// Update the idle buffer-pool byte cap and safely retire any idle buffers
@@ -332,11 +330,13 @@ impl MetalDevice {
             .map_err(MetalError::from)?;
         let actual_len = new_buffer.length();
         let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
         {
+            // Insert into the pool BEFORE registering in `residency_set` so a poisoned
+            // mutex error can never leave an orphaned `MTLResidencySet` retain.
             let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
             cache.insert(PoolKind::Private, actual_len, new_buffer.clone());
         }
+        self.residency_set.insert(&new_buffer);
         Ok(new_buffer)
     }
 
@@ -382,11 +382,11 @@ impl MetalDevice {
             .map_err(MetalError::from)?;
         let actual_len = new_buffer.length();
         let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
         {
             let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
             cache.insert(PoolKind::Shared, actual_len, new_buffer.clone());
         }
+        self.residency_set.insert(&new_buffer);
         Ok(new_buffer)
     }
 
@@ -432,11 +432,11 @@ impl MetalDevice {
             .map_err(MetalError::from)?;
         let actual_len = new_buffer.length();
         let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
         {
             let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
             cache.insert(PoolKind::Shared, actual_len, new_buffer.clone());
         }
+        self.residency_set.insert(&new_buffer);
         Ok(new_buffer)
     }
 
@@ -726,7 +726,7 @@ mod tests {
         // Set cap to 4 MiB.
         let cap = 4 << 20;
         dev.set_buffer_cache_cap_bytes(cap)?;
-        assert_eq!(dev.buffer_cache_cap_bytes(), cap);
+        assert_eq!(dev.buffer_cache_cap_bytes()?, cap);
 
         // Hold 6 distinct 2 MiB buffers live simultaneously (12 MiB), then drop them all.
         let live: Vec<_> = (0..6)
@@ -852,6 +852,56 @@ mod tests {
             h.join().expect("worker thread panicked")?;
         }
         mdev.clear_buffer_cache()?;
+        assert_eq!(mdev.cached_idle_bytes()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_metal_concurrent_flush_and_wait_vs_clear_buffer_cache_no_uaf() -> Result<()> {
+        use crate::backend::BackendDevice;
+        use crate::{Device as CoreDevice, Tensor};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        let mdev = match MetalDevice::new(0) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        mdev.set_buffer_cache_cap_bytes(1 << 20)?;
+        let core_dev = CoreDevice::Metal(mdev.clone());
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Thread B hammers `clear_buffer_cache()` and buffer allocations/drops while Thread A
+        // executes heavy GPU tensor chains and waits in `wait_until_completed()`.
+        let d_b = core_dev.clone();
+        let m_b = mdev.clone();
+        let done_b = Arc::clone(&done);
+        let handle_b = thread::spawn(move || -> Result<()> {
+            while !done_b.load(Ordering::Acquire) {
+                let tmp = m_b.allocate_buffer(2 << 20)?;
+                drop(tmp);
+                d_b.clear_buffer_cache()?;
+            }
+            Ok(())
+        });
+
+        let n = 1 << 20; // 4 MiB tensors (> 1 MiB cap)
+        for round in 0..4usize {
+            let mut acc = Tensor::ones((n,), DType::F32, &core_dev)?;
+            for _ in 0..4 {
+                let step = Tensor::full((round + 1) as f32, (n,), &core_dev)?;
+                acc = (acc + step)?;
+            }
+            mdev.wait_until_completed()?;
+            let vals = acc.to_vec1::<f32>()?;
+            let expected = 1.0 + 4.0 * (round + 1) as f32;
+            assert!((vals[0] - expected).abs() < 1e-4);
+            assert!((vals[n - 1] - expected).abs() < 1e-4);
+        }
+
+        done.store(true, Ordering::Release);
+        handle_b.join().expect("thread B panicked")?;
+        core_dev.clear_buffer_cache()?;
         assert_eq!(mdev.cached_idle_bytes()?, 0);
         Ok(())
     }
