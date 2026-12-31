@@ -19,15 +19,7 @@ pub struct LogitsSampler {
 impl LogitsSampler {
     /// Build a sampler from the GRPO config (seed + sampling mode + temperature).
     pub fn from_config(cfg: &GrpoConfig) -> Self {
-        let sampling = match cfg.sampling {
-            SamplingMode::Greedy => Sampling::ArgMax,
-            SamplingMode::Temperature => Sampling::All {
-                temperature: cfg.temperature,
-            },
-        };
-        Self {
-            proc: LogitsProcessor::from_sampling(cfg.seed, sampling),
-        }
+        Self::with_seed(cfg, cfg.seed)
     }
 
     /// Build a sampler with an explicit seed (used to decorrelate per-prompt

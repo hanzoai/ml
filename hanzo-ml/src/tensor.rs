@@ -69,6 +69,39 @@ impl AsRef<Tensor> for Tensor {
 /// Tensors are reference counted with [`Arc`] so cloning them is cheap.
 pub struct Tensor(Arc<Tensor_>);
 
+/// A non-owning handle on a [`Tensor`]: it does not keep the tensor alive.
+///
+/// Tracks the [`Tensor_`] wrapper (`Weak<Tensor_>`), while the underlying buffer is separately
+/// reference-counted (`Arc<RwLock<Storage>>`). Views such as `reshape` or `t` share storage
+/// ([`Tensor::shares_storage`]) without keeping the original [`Tensor`] handle alive. Because
+/// `Tensor` permits interior mutability without automatic copy-on-write, shared resident tensors
+/// must be treated as immutable; callers needing mutable weights should copy via [`Tensor::copy`]
+/// or [`crate::Var::from_tensor`].
+#[derive(Clone)]
+pub struct WeakTensor(std::sync::Weak<Tensor_>);
+
+impl WeakTensor {
+    /// The tensor, while any strong handle still holds it.
+    pub fn upgrade(&self) -> Option<Tensor> {
+        self.0.upgrade().map(Tensor)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+impl Tensor {
+    /// True when both tensors read the same underlying storage.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.storage, &other.0.storage)
+    }
+
+    pub fn downgrade(&self) -> WeakTensor {
+        WeakTensor(Arc::downgrade(&self.0))
+    }
+}
+
 impl std::ops::Deref for Tensor {
     type Target = Tensor_;
 
@@ -1699,7 +1732,10 @@ impl Tensor {
 
     pub fn scatter_set<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<()> {
         if self.same_storage(source) {
-            crate::bail!("cannot use slice_set when self and src share their storage")
+            crate::bail!("cannot use scatter_set when self and src share their storage")
+        }
+        if self.same_storage(indexes) {
+            crate::bail!("cannot use scatter_set when self and indexes share their storage")
         }
         let dim = dim.to_index(self.shape(), "scatter-set")?;
         self.scatter_checks(indexes, source, dim)?;
@@ -1738,7 +1774,10 @@ impl Tensor {
 
     pub fn scatter_add_set<D: Dim>(&self, indexes: &Self, source: &Self, dim: D) -> Result<()> {
         if self.same_storage(source) {
-            crate::bail!("cannot use slice_set when self and src share their storage")
+            crate::bail!("cannot use scatter_add_set when self and src share their storage")
+        }
+        if self.same_storage(indexes) {
+            crate::bail!("cannot use scatter_add_set when self and indexes share their storage")
         }
         let dim = dim.to_index(self.shape(), "scatter-add-set")?;
         self.scatter_checks(indexes, source, dim)?;
@@ -2482,13 +2521,14 @@ impl Tensor {
                 }
             };
             let op = BackpropOp::new1(self, Op::ToDevice);
+            let dtype = storage.dtype();
             let tensor_ = Tensor_ {
                 id: TensorId::new(),
                 storage: Arc::new(RwLock::new(storage)),
                 layout: self.layout.clone(),
                 op,
                 is_variable: false,
-                dtype: self.dtype,
+                dtype,
                 device: device.clone(),
             };
             Ok(Tensor(Arc::new(tensor_)))

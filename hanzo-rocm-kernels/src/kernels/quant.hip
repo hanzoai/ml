@@ -15,6 +15,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Most activation rows one small-m matvec launch carries (the `_mmv` kernels). Below this the weight
+// stream dominates and one pass over it serves every row; above it the tiled int8 WMMA GEMM (qmmq)
+// amortizes better. Mirrors `MMV_ROWS` in hanzo-ml's rocm_backend.
+#define MMV_ROWS 8
+
 // Quantize activations to symmetric int8 with a per-32-block f16 scale (q8_0-style on the
 // activation side, as llama's quantize_q8_1 does; the q8_1 sum term is unused vs symmetric Q8_0
 // weights). x[M,K] f16 -> xq[M,K] int8 + xd[M, K/32] f16. One warp per (row, 32-block).
@@ -426,6 +431,8 @@ __device__ __forceinline__ void q3k_scales(const uint8_t* __restrict__ s, int8_t
 #define DW_ROCMFP4_FAST 24 // 17 B,  32 elems,  one UE4M3 half-scale + Codebook10 (ROCmFPX 101).
 #define DW_PQ2_0        25 // 34 B, 128 elems,  Prism 2-bit asymmetric ternary {-1,0,+1,+2}. val = d*((q&3)-1)
 #define DW_PTQ1_0       26 // 28 B, 128 elems,  Prism base-3 ternary {-1,0,+1}. val = d*(xi-1)
+#define DW_Q1_0         27 // 18 B, 128 elems,  binary {-1,+1}. val = d*((bit)?+1:-1)
+#define DW_Q2_0         28 // 18 B,  64 elems,  2-bit asymmetric {-1,0,+1,+2}. val = d*((q&3)-1)
 
 // Type-dispatched f32 -> output store (the only place the element type leaks): __half needs
 // __float2half, hip_bfloat16 takes float in its ctor. Keeps both cores' epilogue type-agnostic.
@@ -573,9 +580,13 @@ template <> struct qdp4a<DW_Q5_K> {
             dot1_hi = hip_dp4a(whi, u_hi[t], dot1_hi);
             dot2_hi = hip_dp4a(0x01010101, u_hi[t], dot2_hi);
         }
-        const float sumf_d = d8_lo * (dot1_lo * sc_lo) + d8_hi * (dot1_hi * sc_hi);
-        const float sumf_m = d8_lo * (dot2_lo * m_lo)  + d8_hi * (dot2_hi * m_hi);
-        return d * sumf_d - dmin * sumf_m;
+        // The fused multiply-adds are spelled out: left to `-ffp-contract`, the compiler fused a
+        // different product of `a*b + c*d` in the single-row and the batched instantiations of the
+        // dp4a core, and a batched row drifted from the same row decoded alone. These are the
+        // products the single-row kernel always fused, so its results are unchanged.
+        const float sumf_d = fmaf(d8_hi, (float)(dot1_hi * sc_hi), d8_lo * (float)(dot1_lo * sc_lo));
+        const float sumf_m = fmaf(d8_lo, (float)(dot2_lo * m_lo), d8_hi * (float)(dot2_hi * m_hi));
+        return fmaf(-sumf_m, dmin, d * sumf_d);
     }
     static __device__ __forceinline__ float block(
             const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq8, const __half* __restrict__ xd8) {
@@ -753,14 +764,22 @@ template <> struct qdp4a_traits<DW_Q5_K> { static constexpr int BYTES = 176; sta
 // THE unified dp4a decode core. Warp per output row; lane-strided over the row's super-blocks;
 // per-type `qdp4a<WTYPE>::partial` does the int8 dot of one sub-block against its pre-quantized q8_1
 // activation slice; warp-shuffle reduces. XT is only the output store type.
-template <int WTYPE, typename XT>
+//
+// SMALL-M: `m` (<= NC) activation rows share ONE pass over the weight row -- each work unit's weight
+// bytes are decoded against all m q8_1 rows (activation row c at xq + c*ncols, xd + c*ncols/32) into
+// m accumulators, so a batch-m decode step reads the weights once instead of m times (llama.cpp's
+// mul_mat_vec_q ncols_dst). Per row c the unit order, the partial math and the shuffle reduce are
+// exactly the m=1 kernel's, so y[c] is bit-identical to running row c alone: batching never changes a
+// sequence's logits. NC=1 is the decode kernel; NC=MMV_ROWS serves 2..MMV_ROWS rows.
+template <int WTYPE, typename XT, int NC>
 __device__ __forceinline__ void qmatvec_dp4a_core(
     const int nrows,
     const int ncols,                  // multiple of WELEMS (256 or 128)
+    const int m,                      // activation rows, 1..NC
     const uint8_t* __restrict__ wq,
-    const int8_t*  __restrict__ xq,   // [ncols] q8_1 int8 quants
-    const __half*  __restrict__ xd,   // [ncols/32] q8_1 f16 scales
-    XT* __restrict__ y
+    const int8_t*  __restrict__ xq,   // [m, ncols] q8_1 int8 quants
+    const __half*  __restrict__ xd,   // [m, ncols/32] q8_1 f16 scales
+    XT* __restrict__ y                // [m, nrows]
 ) {
     constexpr int WBYTES = qdp4a_traits<WTYPE>::BYTES;
     constexpr int WELEMS = qdp4a_traits<WTYPE>::ELEMS;
@@ -781,19 +800,36 @@ __device__ __forceinline__ void qmatvec_dp4a_core(
     // over sub, so this is byte-identical math (f32 reorder only) -- the one lane-coalesced core.
     constexpr int NSUB = qdp4a<WTYPE>::NSUB;
     const int nunits = nblocks * NSUB;
-    float acc = 0.0f;
+    float acc[NC];
+    #pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
+    }
     for (int u = lane; u < nunits; u += 32) {
         const int b = u / NSUB;
         const int sub = u - b * NSUB;
-        acc += qdp4a<WTYPE>::partial(
-            row_ptr + (size_t)b * WBYTES, xq + (size_t)b * WELEMS, xd + (size_t)b * WSUB32, sub);
+        const uint8_t* blk = row_ptr + (size_t)b * WBYTES;
+        // `break`, not `if (c < m)`: row c's block is then dominated by row c-1's, so the weight
+        // loads (and their unpack) of row 0 are reused by every later row instead of re-issued.
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= m) {
+                break;
+            }
+            acc[c] += qdp4a<WTYPE>::partial(blk, xq + (size_t)c * ncols + (size_t)b * WELEMS,
+                                            xd + (size_t)c * (ncols >> 5) + (size_t)b * WSUB32, sub);
+        }
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off);
-    }
-    if (lane == 0) {
-        qstore(&y[row], acc);
+    for (int c = 0; c < NC; ++c) {
+        float a = acc[c];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down(a, off);
+        }
+        if (lane == 0 && c < m) {
+            qstore(&y[(size_t)c * nrows + row], a);
+        }
     }
 }
 
@@ -802,36 +838,13 @@ __device__ __forceinline__ void qmatvec_dp4a_core(
 // ON-DEVICE), bank offset by ids[s] IN-KERNEL, output row `row` of that expert against slot s's
 // pre-quantized q8_1 activation (xq + s*ncols, xd + s*ncols/32) into y[s*n + row]. Collapses the host
 // per-expert launch loop into one well-occupied capture-clean grid + int8 dp4a.
-template <int WTYPE, typename XT>
-__device__ __forceinline__ void moe_qmatvec_dp4a_core(
-    const int n,                        // output rows per expert (weight rows)
-    const int ncols,                    // k, multiple of WELEMS (256 or 128)
-    const int nslots,                   // routed slots (= nrows)
-    const uint8_t* __restrict__ wbank,  // [E, n, k] blocks
-    const int* __restrict__ ids,        // [nslots] expert id per slot
-    const int8_t* __restrict__ xq,      // [nslots, ncols] q8_1 int8 quants
-    const __half* __restrict__ xd,      // [nslots, ncols/32] q8_1 f16 scales
-    XT* __restrict__ y                  // [nslots, n]
-) {
+template <int WTYPE>
+__device__ __forceinline__ float moe_qmatvec_wave_sum(
+    int lane, int nblocks, const uint8_t* row_ptr,
+    const int8_t* xq_row, const __half* xd_row) {
     constexpr int WBYTES = qdp4a_traits<WTYPE>::BYTES;
     constexpr int WELEMS = qdp4a_traits<WTYPE>::ELEMS;
     constexpr int WSUB32 = WELEMS / 32;
-    const int s = blockIdx.y;
-    if (s >= nslots) {
-        return;
-    }
-    const int lane = threadIdx.x & 31;
-    const int rows_per_block = blockDim.x >> 5;
-    const int row = blockIdx.x * rows_per_block + (threadIdx.x >> 5);
-    if (row >= n) {
-        return;
-    }
-    const int nblocks = ncols / WELEMS;
-    const int expert = ids[s];
-    const uint8_t* row_ptr = wbank + ((size_t)expert * n + row) * (size_t)nblocks * WBYTES;
-    const int8_t* xq_row = xq + (size_t)s * ncols;
-    const __half* xd_row = xd + (size_t)s * (ncols >> 5);
-
     // Stride lanes over (super-block x sub-unit) work items, NOT whole super-blocks. The expert
     // shapes are narrow-k (gate/up k=2048 -> 8 super-blocks, down k=768 -> 3), so whole-super-block
     // striding leaves 24/32 (gate/up) or 29/32 (down) lanes idle. NSUB sub-units per super-block
@@ -850,6 +863,40 @@ __device__ __forceinline__ void moe_qmatvec_dp4a_core(
     for (int off = 16; off > 0; off >>= 1) {
         acc += __shfl_down(acc, off);
     }
+    return acc;
+}
+
+template <int WTYPE, typename XT>
+__device__ __forceinline__ void moe_qmatvec_dp4a_core(
+    const int n,                        // output rows per expert (weight rows)
+    const int ncols,                    // k, multiple of WELEMS (256 or 128)
+    const int nslots,                   // routed slots (= nrows)
+    const uint8_t* __restrict__ wbank,  // [E, n, k] blocks
+    const int* __restrict__ ids,        // [nslots] expert id per slot
+    const int8_t* __restrict__ xq,      // [nslots, ncols] q8_1 int8 quants
+    const __half* __restrict__ xd,      // [nslots, ncols/32] q8_1 f16 scales
+    XT* __restrict__ y                  // [nslots, n]
+) {
+    constexpr int WBYTES = qdp4a_traits<WTYPE>::BYTES;
+    constexpr int WELEMS = qdp4a_traits<WTYPE>::ELEMS;
+    const int s = blockIdx.y;
+    if (s >= nslots) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const int rows_per_block = blockDim.x >> 5;
+    const int row = blockIdx.x * rows_per_block + (threadIdx.x >> 5);
+    if (row >= n) {
+        return;
+    }
+    const int nblocks = ncols / WELEMS;
+    const int expert = ids[s];
+    const uint8_t* row_ptr = wbank + ((size_t)expert * n + row) * (size_t)nblocks * WBYTES;
+    const int8_t* xq_row = xq + (size_t)s * ncols;
+    const __half* xd_row = xd + (size_t)s * (ncols >> 5);
+
+    const float acc = moe_qmatvec_wave_sum<WTYPE>(
+        lane, nblocks, row_ptr, xq_row, xd_row);
     if (lane == 0) {
         qstore(&y[(size_t)s * n + row], acc);
     }
@@ -864,12 +911,32 @@ __device__ __forceinline__ void moe_qmatvec_dp4a_core(
     extern "C" __global__ void qmatvec_dp4a_##NAME##_f16(                                            \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const int8_t* __restrict__ xq, const __half* __restrict__ xd, __half* __restrict__ y) {      \
-        qmatvec_dp4a_core<WTYPE, __half>(nrows, ncols, wq, xq, xd, y);                                \
+        qmatvec_dp4a_core<WTYPE, __half, 1>(nrows, ncols, 1, wq, xq, xd, y);                          \
     }                                                                                                \
     extern "C" __global__ void qmatvec_dp4a_##NAME##_bf16(                                           \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const int8_t* __restrict__ xq, const __half* __restrict__ xd, hip_bfloat16* __restrict__ y) {\
-        qmatvec_dp4a_core<WTYPE, hip_bfloat16>(nrows, ncols, wq, xq, xd, y);                          \
+        qmatvec_dp4a_core<WTYPE, hip_bfloat16, 1>(nrows, ncols, 1, wq, xq, xd, y);                    \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_f32(                                            \
+        const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, float* __restrict__ y) {       \
+        qmatvec_dp4a_core<WTYPE, float, 1>(nrows, ncols, 1, wq, xq, xd, y);                           \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_f16_mmv(                                        \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, __half* __restrict__ y) {      \
+        qmatvec_dp4a_core<WTYPE, __half, MMV_ROWS>(nrows, ncols, m, wq, xq, xd, y);                   \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_bf16_mmv(                                       \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, hip_bfloat16* __restrict__ y) {\
+        qmatvec_dp4a_core<WTYPE, hip_bfloat16, MMV_ROWS>(nrows, ncols, m, wq, xq, xd, y);             \
+    }                                                                                                \
+    extern "C" __global__ void qmatvec_dp4a_##NAME##_f32_mmv(                                        \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const int8_t* __restrict__ xq, const __half* __restrict__ xd, float* __restrict__ y) {       \
+        qmatvec_dp4a_core<WTYPE, float, MMV_ROWS>(nrows, ncols, m, wq, xq, xd, y);                    \
     }                                                                                                \
     extern "C" __global__ void moe_qmatvec_dp4a_##NAME##_f16(                                        \
         const int n, const int ncols, const int nslots, const uint8_t* __restrict__ wbank,           \
@@ -882,11 +949,6 @@ __device__ __forceinline__ void moe_qmatvec_dp4a_core(
         const int* __restrict__ ids, const int8_t* __restrict__ xq, const __half* __restrict__ xd,   \
         hip_bfloat16* __restrict__ y) {                                                              \
         moe_qmatvec_dp4a_core<WTYPE, hip_bfloat16>(n, ncols, nslots, wbank, ids, xq, xd, y);          \
-    }                                                                                                \
-    extern "C" __global__ void qmatvec_dp4a_##NAME##_f32(                                            \
-        const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
-        const int8_t* __restrict__ xq, const __half* __restrict__ xd, float* __restrict__ y) {       \
-        qmatvec_dp4a_core<WTYPE, float>(nrows, ncols, wq, xq, xd, y);                                 \
     }                                                                                                \
     extern "C" __global__ void moe_qmatvec_dp4a_##NAME##_f32(                                        \
         const int n, const int ncols, const int nslots, const uint8_t* __restrict__ wbank,           \
@@ -917,9 +979,13 @@ __device__ __forceinline__ float dgload(const float* p)  { return *p; }
 // nrows blocks * DGBLK threads of memory-level parallelism + a fully coalesced row sweep (thread t
 // reads w[row,t], t+DGBLK, ...), then a warp + shared reduce. Mirrors llama's RDNA nwarps>1 split-k.
 #define DGBLK 256
-template <typename T>
+// SMALL-M: `m` (<= NC) activation rows (x[c] at x + c*ncols) share the one sweep of the weight row,
+// each thread keeping NC accumulators; y[c] is reduced exactly as the m=1 kernel reduces y, so each
+// row is bit-identical to running it alone.
+template <typename T, int NC>
 __device__ __forceinline__ void dense_gemv_core(
-    const int nrows, const int ncols, const T* __restrict__ w, const T* __restrict__ x, T* __restrict__ y
+    const int nrows, const int ncols, const int m,
+    const T* __restrict__ w, const T* __restrict__ x, T* __restrict__ y
 ) {
     const int row = blockIdx.x;
     if (row >= nrows) {
@@ -927,35 +993,58 @@ __device__ __forceinline__ void dense_gemv_core(
     }
     const int t = threadIdx.x;
     const T* wr = w + (size_t)row * (size_t)ncols;
-    float acc = 0.0f;
-    for (int j = t; j < ncols; j += DGBLK) {
-        acc += dgload(wr + j) * dgload(x + j);
-    }
+    float acc[NC];
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off);
+    for (int c = 0; c < NC; ++c) {
+        acc[c] = 0.0f;
     }
-    __shared__ float warp_sums[DGBLK / 32];
-    if ((t & 31) == 0) {
-        warp_sums[t >> 5] = acc;
+    for (int j = t; j < ncols; j += DGBLK) {
+        const float wv = dgload(wr + j);
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c >= m) {
+                break;
+            }
+            acc[c] += wv * dgload(x + (size_t)c * ncols + j);
+        }
+    }
+    __shared__ float warp_sums[NC][DGBLK / 32];
+    #pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float a = acc[c];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down(a, off);
+        }
+        if ((t & 31) == 0) {
+            warp_sums[c][t >> 5] = a;
+        }
     }
     __syncthreads();
-    if (t == 0) {
+    if (t < NC && t < m) {
         float s = 0.0f;
         #pragma unroll
         for (int w_ = 0; w_ < DGBLK / 32; ++w_) {
-            s += warp_sums[w_];
+            s += warp_sums[t][w_];
         }
-        qstore(&y[row], s);
+        qstore(&y[(size_t)t * nrows + row], s);
     }
 }
 extern "C" __global__ void dense_gemv_f16(
     const int nrows, const int ncols, const __half* __restrict__ w, const __half* __restrict__ x, __half* __restrict__ y) {
-    dense_gemv_core<__half>(nrows, ncols, w, x, y);
+    dense_gemv_core<__half, 1>(nrows, ncols, 1, w, x, y);
 }
 extern "C" __global__ void dense_gemv_f32(
     const int nrows, const int ncols, const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y) {
-    dense_gemv_core<float>(nrows, ncols, w, x, y);
+    dense_gemv_core<float, 1>(nrows, ncols, 1, w, x, y);
+}
+extern "C" __global__ void dense_gemv_f16_mmv(
+    const int nrows, const int ncols, const int m, const __half* __restrict__ w, const __half* __restrict__ x, __half* __restrict__ y) {
+    dense_gemv_core<__half, MMV_ROWS>(nrows, ncols, m, w, x, y);
+}
+extern "C" __global__ void dense_gemv_f32_mmv(
+    const int nrows, const int ncols, const int m, const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y) {
+    dense_gemv_core<float, MMV_ROWS>(nrows, ncols, m, w, x, y);
 }
 
 // Q8_0 block layout (GGML): 2-byte f16 scale `d`, then 32 int8 quants. 34 bytes, 32 weights.
@@ -1936,6 +2025,8 @@ template <> struct qdw_traits<DW_ROCMFP4>      { static constexpr int BYTES = 18
 template <> struct qdw_traits<DW_ROCMFP4_FAST> { static constexpr int BYTES = 17;  static constexpr int ELEMS = 32;  static constexpr bool SYMMETRIC = true;  static constexpr int NSC = 1; };
 template <> struct qdw_traits<DW_PQ2_0>        { static constexpr int BYTES = 34;  static constexpr int ELEMS = 128; static constexpr bool SYMMETRIC = true;  static constexpr int NSC = 1; };
 template <> struct qdw_traits<DW_PTQ1_0>       { static constexpr int BYTES = 28;  static constexpr int ELEMS = 128; static constexpr bool SYMMETRIC = true;  static constexpr int NSC = 1; };
+template <> struct qdw_traits<DW_Q1_0>         { static constexpr int BYTES = 18;  static constexpr int ELEMS = 128; static constexpr bool SYMMETRIC = true;  static constexpr int NSC = 1; };
+template <> struct qdw_traits<DW_Q2_0>         { static constexpr int BYTES = 18;  static constexpr int ELEMS = 64;  static constexpr bool SYMMETRIC = true;  static constexpr int NSC = 1; };
 
 // Per-type decode. `partial<XT>(blk, xb, lane)` returns lane L's partial dot over its owned
 // positions { e*32 + L } of ONE block, mirroring the CPU `to_float` for that type bit-for-bit.
@@ -2532,6 +2623,40 @@ template <> struct qdec<DW_PTQ1_0> {
     }
 };
 
+template <> struct qdec<DW_Q1_0> {
+    template <typename XT>
+    static __device__ __forceinline__ float partial(const uint8_t* __restrict__ blk, const XT* __restrict__ xb, int lane) {
+        const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const uint8_t* qs = blk + 2;
+        float s = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int p = e * 32 + lane;
+            const int q = ((qs[p >> 3] >> (p & 7)) & 1) ? 1 : -1;
+            s += ((float)q * d) * (float)xb[p];
+        }
+        return s;
+    }
+};
+
+template <> struct qdec<DW_Q2_0> {
+    template <typename XT>
+    static __device__ __forceinline__ float partial(const uint8_t* __restrict__ blk, const XT* __restrict__ xb, int lane) {
+        const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const uint8_t* qs = blk + 2;
+        float s = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int p = e * 32 + lane;
+            const int q = (int)((qs[p >> 2] >> ((p & 3) * 2)) & 3) - 1;
+            s += ((float)q * d) * (float)xb[p];
+        }
+        return s;
+    }
+};
+
 // ----------------------------------------------------------------------------------------------
 // int8-dp4a DECODE for the IQ codebook quants (IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M). The int8-SIMD twin
 // of the scalar `qdec<DW_IQ*>` above: instead of decoding each grid coordinate to f32 and doing float
@@ -2888,6 +3013,74 @@ template <> struct qdp4a<DW_PTQ1_0> {
     }
 };
 
+template <> struct qdp4a<DW_Q1_0> {
+    static constexpr int NSUB = 4;
+    static __device__ __forceinline__ float partial(
+            const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq8, const __half* __restrict__ xd8, int e) {
+        const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const float d8 = __half2float(xd8[e]);
+        const uint8_t* b = blk + 2 + e * 4;
+        const int* u = reinterpret_cast<const int*>(xq8) + e * 8;
+        int idot = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t byte = b[i];
+            const int w0 = (byte & 0x01) ? 1 : -1;
+            const int w1 = (byte & 0x02) ? 1 : -1;
+            const int w2 = (byte & 0x04) ? 1 : -1;
+            const int w3 = (byte & 0x08) ? 1 : -1;
+            const int w4 = (byte & 0x10) ? 1 : -1;
+            const int w5 = (byte & 0x20) ? 1 : -1;
+            const int w6 = (byte & 0x40) ? 1 : -1;
+            const int w7 = (byte & 0x80) ? 1 : -1;
+            const int wp0 = (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
+            const int wp1 = (w4 & 0xFF) | ((w5 & 0xFF) << 8) | ((w6 & 0xFF) << 16) | ((w7 & 0xFF) << 24);
+            idot = hip_dp4a(wp0, u[2 * i], idot);
+            idot = hip_dp4a(wp1, u[2 * i + 1], idot);
+        }
+        return d * d8 * (float)idot;
+    }
+    static __device__ __forceinline__ float block(
+            const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq8, const __half* __restrict__ xd8) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < NSUB; ++e) s += partial(blk, xq8, xd8, e);
+        return s;
+    }
+};
+
+template <> struct qdp4a<DW_Q2_0> {
+    static constexpr int NSUB = 2;
+    static __device__ __forceinline__ float partial(
+            const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq8, const __half* __restrict__ xd8, int e) {
+        const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(d_bits));
+        const float d8 = __half2float(xd8[e]);
+        const uint8_t* b = blk + 2 + e * 8;
+        const int* u = reinterpret_cast<const int*>(xq8) + e * 8;
+        int idot = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t byte = b[i];
+            const int w0 = (int)( byte       & 3) - 1;
+            const int w1 = (int)((byte >> 2) & 3) - 1;
+            const int w2 = (int)((byte >> 4) & 3) - 1;
+            const int w3 = (int)((byte >> 6) & 3) - 1;
+            const int wp = (w0 & 0xFF) | ((w1 & 0xFF) << 8) | ((w2 & 0xFF) << 16) | ((w3 & 0xFF) << 24);
+            idot = hip_dp4a(wp, u[i], idot);
+        }
+        return d * d8 * (float)idot;
+    }
+    static __device__ __forceinline__ float block(
+            const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq8, const __half* __restrict__ xd8) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < NSUB; ++e) s += partial(blk, xq8, xd8, e);
+        return s;
+    }
+};
+
 // IQ + Prism dp4a byte strides & block sizes (= on-disk super-block bytes; mirror qdw_traits).
 template <> struct qdp4a_traits<DW_IQ2_XXS> { static constexpr int BYTES = 66;  static constexpr int ELEMS = 256; };
 template <> struct qdp4a_traits<DW_IQ2_XS>  { static constexpr int BYTES = 74;  static constexpr int ELEMS = 256; };
@@ -2898,6 +3091,8 @@ template <> struct qdp4a_traits<DW_IQ1_S>   { static constexpr int BYTES = 50;  
 template <> struct qdp4a_traits<DW_IQ1_M>   { static constexpr int BYTES = 56;  static constexpr int ELEMS = 256; };
 template <> struct qdp4a_traits<DW_PQ2_0>   { static constexpr int BYTES = 34;  static constexpr int ELEMS = 128; };
 template <> struct qdp4a_traits<DW_PTQ1_0>  { static constexpr int BYTES = 28;  static constexpr int ELEMS = 128; };
+template <> struct qdp4a_traits<DW_Q1_0>    { static constexpr int BYTES = 18;  static constexpr int ELEMS = 128; };
+template <> struct qdp4a_traits<DW_Q2_0>    { static constexpr int BYTES = 18;  static constexpr int ELEMS = 64;  };
 
 // IQ + Prism dp4a entry points (decode + MoE, f16/bf16/f32) via the SAME launcher generator as the K-quants.
 DEFINE_QMATVEC_DP4A(iq2xxs, DW_IQ2_XXS)
@@ -2909,6 +3104,8 @@ DEFINE_QMATVEC_DP4A(iq1_s,  DW_IQ1_S)
 DEFINE_QMATVEC_DP4A(iq1_m,  DW_IQ1_M)
 DEFINE_QMATVEC_DP4A(pq2_0,  DW_PQ2_0)
 DEFINE_QMATVEC_DP4A(ptq1_0, DW_PTQ1_0)
+DEFINE_QMATVEC_DP4A(q1_0,   DW_Q1_0)
+DEFINE_QMATVEC_DP4A(q2_0,   DW_Q2_0)
 
 #undef DEFINE_QMATVEC_DP4A
 
@@ -2934,13 +3131,20 @@ __device__ __forceinline__ float qdec_block_full(const uint8_t* __restrict__ blk
 // read-peak). Each lane fully decodes its blocks via `qdec_block_full`; a final warp-shuffle reduces
 // the per-lane partials. Bit-faithful for every WTYPE (Q8_0/Q4_0/Q4_K/Q6_K/IQ4_XS/TQ2_0): only the
 // block-iteration pattern changed, the per-type decode + warp reduce are preserved.
+//
+// SMALL-M: `m` activation rows (x[c] at x + c*ncols) walk the same weight row in turn; the row the
+// warp just streamed is cache-hot, so DRAM sees the weight once per launch. Row c runs exactly the m=1
+// loop, so y[c] is bit-identical to row c alone. The rows stay a runtime loop (not an unrolled
+// accumulator set like the dp4a core) because `qdec_block_full` is already a 32-way unrolled decode
+// per type: replicating it per row would multiply the code of every scalar type.
 template <int WTYPE, typename XT>
 __device__ __forceinline__ void qmatvec_core(
     const int nrows,
     const int ncols,                  // multiple of ELEMS
+    const int m,                      // activation rows
     const uint8_t* __restrict__ wq,
-    const XT* __restrict__ x,
-    XT* __restrict__ y
+    const XT* __restrict__ x,         // [m, ncols]
+    XT* __restrict__ y                // [m, nrows]
 ) {
     constexpr int WBYTES = qdw_traits<WTYPE>::BYTES;
     constexpr int ELEMS  = qdw_traits<WTYPE>::ELEMS;
@@ -2953,17 +3157,20 @@ __device__ __forceinline__ void qmatvec_core(
     const int nblocks = ncols / ELEMS;
     const uint8_t* row_ptr = wq + (size_t)row * (size_t)nblocks * WBYTES;
 
-    float acc = 0.0f;
-    for (int b = lane; b < nblocks; b += 32) {
-        acc += qdec_block_full<WTYPE, XT>(row_ptr + (size_t)b * WBYTES, x + (size_t)b * ELEMS);
-    }
-    // Warp reduction (wave32).
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off);
-    }
-    if (lane == 0) {
-        qstore(&y[row], acc);
+    for (int c = 0; c < m; ++c) {
+        const XT* xc = x + (size_t)c * ncols;
+        float acc = 0.0f;
+        for (int b = lane; b < nblocks; b += 32) {
+            acc += qdec_block_full<WTYPE, XT>(row_ptr + (size_t)b * WBYTES, xc + (size_t)b * ELEMS);
+        }
+        // Warp reduction (wave32).
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down(acc, off);
+        }
+        if (lane == 0) {
+            qstore(&y[(size_t)c * nrows + row], acc);
+        }
     }
 }
 
@@ -3018,17 +3225,32 @@ __device__ __forceinline__ void qdequant_core(
     extern "C" __global__ void qmatvecu_##NAME##_f16(                                                \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const __half* __restrict__ x, __half* __restrict__ y) {                                      \
-        qmatvec_core<WTYPE, __half>(nrows, ncols, wq, x, y);                                          \
+        qmatvec_core<WTYPE, __half>(nrows, ncols, 1, wq, x, y);                                       \
     }                                                                                                \
     extern "C" __global__ void qmatvecu_##NAME##_bf16(                                               \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const hip_bfloat16* __restrict__ x, hip_bfloat16* __restrict__ y) {                          \
-        qmatvec_core<WTYPE, hip_bfloat16>(nrows, ncols, wq, x, y);                                    \
+        qmatvec_core<WTYPE, hip_bfloat16>(nrows, ncols, 1, wq, x, y);                                 \
     }                                                                                                \
     extern "C" __global__ void qmatvecu_##NAME##_f32(                                                \
         const int nrows, const int ncols, const uint8_t* __restrict__ wq,                            \
         const float* __restrict__ x, float* __restrict__ y) {                                        \
-        qmatvec_core<WTYPE, float>(nrows, ncols, wq, x, y);                                           \
+        qmatvec_core<WTYPE, float>(nrows, ncols, 1, wq, x, y);                                        \
+    }                                                                                                \
+    extern "C" __global__ void qmatvecu_##NAME##_f16_mmv(                                            \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const __half* __restrict__ x, __half* __restrict__ y) {                                      \
+        qmatvec_core<WTYPE, __half>(nrows, ncols, m, wq, x, y);                                       \
+    }                                                                                                \
+    extern "C" __global__ void qmatvecu_##NAME##_bf16_mmv(                                           \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const hip_bfloat16* __restrict__ x, hip_bfloat16* __restrict__ y) {                          \
+        qmatvec_core<WTYPE, hip_bfloat16>(nrows, ncols, m, wq, x, y);                                 \
+    }                                                                                                \
+    extern "C" __global__ void qmatvecu_##NAME##_f32_mmv(                                            \
+        const int nrows, const int ncols, const int m, const uint8_t* __restrict__ wq,               \
+        const float* __restrict__ x, float* __restrict__ y) {                                        \
+        qmatvec_core<WTYPE, float>(nrows, ncols, m, wq, x, y);                                        \
     }
 
 DEFINE_QMATVECU(q8_0,  DW_Q8_0)
@@ -3058,6 +3280,8 @@ DEFINE_QMATVECU(rocmfp4,      DW_ROCMFP4)
 DEFINE_QMATVECU(rocmfp4_fast, DW_ROCMFP4_FAST)
 DEFINE_QMATVECU(pq2_0,        DW_PQ2_0)
 DEFINE_QMATVECU(ptq1_0,       DW_PTQ1_0)
+DEFINE_QMATVECU(q1_0,         DW_Q1_0)
+DEFINE_QMATVECU(q2_0,         DW_Q2_0)
 
 
 DEFINE_QDEQUANT(q8_0, DW_Q8_0)
@@ -3143,8 +3367,53 @@ __device__ __forceinline__ void qdequant_ptq1_0_direct(
         FN<float>(nblocks, wq, out);                                                                  \
     }
 
+template <typename OT>
+__device__ __forceinline__ void qdequant_q1_0_direct(
+    const int nblocks, const uint8_t* __restrict__ wq, OT* __restrict__ out) {
+    const size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t b = tid >> 5;
+    const int lane = (int)(tid & 31);
+    if (b >= (size_t)nblocks) {
+        return;
+    }
+    const uint8_t* blk = wq + b * 18;
+    const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const uint8_t* qs = blk + 2;
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const int p = e * 32 + lane;
+        const int q = ((qs[p >> 3] >> (p & 7)) & 1) ? 1 : -1;
+        qstore(&out[b * 128 + p], (float)q * d);
+    }
+}
+
+template <typename OT>
+__device__ __forceinline__ void qdequant_q2_0_direct(
+    const int nblocks, const uint8_t* __restrict__ wq, OT* __restrict__ out) {
+    const size_t tid = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t b = tid >> 5;
+    const int lane = (int)(tid & 31);
+    if (b >= (size_t)nblocks) {
+        return;
+    }
+    const uint8_t* blk = wq + b * 18;
+    const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const uint8_t* qs = blk + 2;
+    #pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int p = e * 32 + lane;
+        const int q = (int)((qs[p >> 2] >> ((p & 3) * 2)) & 3) - 1;
+        qstore(&out[b * 64 + p], (float)q * d);
+    }
+}
+
 DEFINE_QDEQUANT_DIRECT(pq2_0, qdequant_pq2_0_direct)
 DEFINE_QDEQUANT_DIRECT(ptq1_0, qdequant_ptq1_0_direct)
+DEFINE_QDEQUANT_DIRECT(q1_0, qdequant_q1_0_direct)
+DEFINE_QDEQUANT_DIRECT(q2_0, qdequant_q2_0_direct)
+#undef DEFINE_QDEQUANT_DIRECT
 
 #undef DEFINE_QDEQUANT
 
@@ -3246,11 +3515,15 @@ DEFINE_MOE_QMATVECU(rocmfp4,      DW_ROCMFP4)
 DEFINE_MOE_QMATVECU(rocmfp4_fast, DW_ROCMFP4_FAST)
 DEFINE_MOE_QMATVECU(pq2_0,        DW_PQ2_0)
 DEFINE_MOE_QMATVECU(ptq1_0,       DW_PTQ1_0)
+DEFINE_MOE_QMATVECU(q1_0,         DW_Q1_0)
+DEFINE_MOE_QMATVECU(q2_0,         DW_Q2_0)
 
 #undef DEFINE_MOE_QMATVECU
 #undef DEFINE_QMATVECU
 #undef DW_Q8_0
 #undef DW_Q4_0
+static constexpr int MOE_Q4_K_WEIGHT = DW_Q4_K;
+
 #undef DW_Q4_K
 #undef DW_Q6_K
 #undef DW_IQ4_XS
@@ -3271,8 +3544,157 @@ DEFINE_MOE_QMATVECU(ptq1_0,       DW_PTQ1_0)
 #undef DW_TQ1_0
 #undef DW_IQ1_S
 #undef DW_IQ1_M
+#undef DW_MXFP4
+#undef DW_ROCMFP4
+#undef DW_ROCMFP4_FAST
 #undef DW_PQ2_0
 #undef DW_PTQ1_0
+#undef DW_Q1_0
+#undef DW_Q2_0
+
+__device__ __forceinline__ float qload(__half v)        { return __half2float(v); }
+__device__ __forceinline__ float qload(hip_bfloat16 v)  { return (float)v; }
+__device__ __forceinline__ float qload(float v)         { return v; }
+
+template <typename InT, typename OutT, int E>
+__device__ __forceinline__ void hadamard_fwht_rocm_e(
+    const InT* __restrict__ x,
+    const float* __restrict__ signs,
+    OutT* __restrict__ y,
+    int block_size,
+    int width,
+    int has_signs,
+    int is_inverse,
+    int64_t total_blocks,
+    float* smem
+) {
+    const int tid = (int)threadIdx.x;
+    const int threads = block_size / E;
+    if (tid >= threads) {
+        return;
+    }
+    const float inv_sqrt_b = rsqrtf((float)block_size);
+    const int blocks_per_row = width / block_size;
+
+    for (int64_t blk = (int64_t)blockIdx.x; blk < total_blocks; blk += (int64_t)gridDim.x) {
+        const size_t blk_base = (size_t)blk * (size_t)block_size;
+        const int row_col_base = (int)(blk % blocks_per_row) * block_size;
+
+        float v[E];
+        #pragma unroll
+        for (int r = 0; r < E; ++r) {
+            const int pos = (r << 8) + tid;
+            float val = qload(x[blk_base + (size_t)pos]);
+            if (!is_inverse && has_signs) {
+                val *= signs[row_col_base + pos];
+            }
+            v[r] = val;
+        }
+
+        constexpr int CHUNK_E = (E > 16) ? 16 : E;
+        for (int r0 = 0; r0 < E; r0 += CHUNK_E) {
+            #pragma unroll
+            for (int r = 0; r < CHUNK_E; ++r) {
+                smem[(r << 8) + tid] = v[r0 + r];
+            }
+            __syncthreads();
+            for (int stride = 1; stride < threads; stride <<= 1) {
+                float nv[CHUNK_E];
+                #pragma unroll
+                for (int r = 0; r < CHUNK_E; ++r) {
+                    const int pos = (r << 8) + tid;
+                    const float partner = smem[pos ^ stride];
+                    nv[r] = (pos & stride) ? (partner - v[r0 + r]) : (v[r0 + r] + partner);
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int r = 0; r < CHUNK_E; ++r) {
+                    v[r0 + r] = nv[r];
+                    smem[(r << 8) + tid] = nv[r];
+                }
+                __syncthreads();
+            }
+        }
+
+        for (int sr = 1; sr < E; sr <<= 1) {
+            for (int base = 0; base < E; base += 2 * sr) {
+                for (int off = 0; off < sr; ++off) {
+                    const float a = v[base + off];
+                    const float b = v[base + off + sr];
+                    v[base + off] = a + b;
+                    v[base + off + sr] = a - b;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < E; ++r) {
+            const int pos = (r << 8) + tid;
+            float val = v[r] * inv_sqrt_b;
+            if (is_inverse && has_signs) {
+                val *= signs[row_col_base + pos];
+            }
+            qstore(&y[blk_base + (size_t)pos], val);
+        }
+    }
+}
+
+template <typename InT, typename OutT>
+__device__ __forceinline__ void hadamard_fwht_rocm_dispatch(
+    const InT* __restrict__ x,
+    const float* __restrict__ signs,
+    OutT* __restrict__ y,
+    int block_size,
+    int width,
+    int has_signs,
+    int is_inverse,
+    int64_t total_blocks
+) {
+#ifdef __HIPCC__
+    extern __shared__ float smem[];
+#else
+    float smem[4096];
+#endif
+    if (block_size <= 256) {
+        hadamard_fwht_rocm_e<InT, OutT, 1>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks, smem);
+    } else if (block_size == 512) {
+        hadamard_fwht_rocm_e<InT, OutT, 2>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks, smem);
+    } else if (block_size == 1024) {
+        hadamard_fwht_rocm_e<InT, OutT, 4>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks, smem);
+    } else if (block_size == 2048) {
+        hadamard_fwht_rocm_e<InT, OutT, 8>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks, smem);
+    } else if (block_size == 4096) {
+        hadamard_fwht_rocm_e<InT, OutT, 16>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks, smem);
+    } else {
+        hadamard_fwht_rocm_e<InT, OutT, 32>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks, smem);
+    }
+}
+
+extern "C" __global__ void hadamard_fwht_f32_f32(
+    const float* __restrict__ x, const float* __restrict__ signs, float* __restrict__ y,
+    int block_size, int width, int has_signs, int is_inverse, int64_t total_blocks) {
+    hadamard_fwht_rocm_dispatch<float, float>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks);
+}
+extern "C" __global__ void hadamard_fwht_f16_f32(
+    const __half* __restrict__ x, const float* __restrict__ signs, float* __restrict__ y,
+    int block_size, int width, int has_signs, int is_inverse, int64_t total_blocks) {
+    hadamard_fwht_rocm_dispatch<__half, float>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks);
+}
+extern "C" __global__ void hadamard_fwht_f16_f16(
+    const __half* __restrict__ x, const float* __restrict__ signs, __half* __restrict__ y,
+    int block_size, int width, int has_signs, int is_inverse, int64_t total_blocks) {
+    hadamard_fwht_rocm_dispatch<__half, __half>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks);
+}
+extern "C" __global__ void hadamard_fwht_bf16_f32(
+    const hip_bfloat16* __restrict__ x, const float* __restrict__ signs, float* __restrict__ y,
+    int block_size, int width, int has_signs, int is_inverse, int64_t total_blocks) {
+    hadamard_fwht_rocm_dispatch<hip_bfloat16, float>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks);
+}
+extern "C" __global__ void hadamard_fwht_bf16_bf16(
+    const hip_bfloat16* __restrict__ x, const float* __restrict__ signs, hip_bfloat16* __restrict__ y,
+    int block_size, int width, int has_signs, int is_inverse, int64_t total_blocks) {
+    hadamard_fwht_rocm_dispatch<hip_bfloat16, hip_bfloat16>(x, signs, y, block_size, width, has_signs, is_inverse, total_blocks);
+}
 
 // ----------------------------------------------------------------------------------------------
 // Native Q8_0 quant GEMM (prefill path) using RDNA3 WMMA (matrix cores).
@@ -3484,6 +3906,10 @@ typedef int v4i_ld __attribute__((ext_vector_type(4)));
 #define WT_ROCMFP4      12  // 18 B,  32 elems, SYM dual codebook (LUT). q_w = KVALUES_ROCMFP4_D[nib]; scales ue4m3_half(blk[16..17])
 #define WT_IQ4_NL 13  // 18 B,  32 elems,  SYM codebook (LUT).  q_w = KVALUES[idx]; scale d
 #define WT_IQ3_S  14  // 110 B, 256 elems, SYM signed grid.     q_w = +-grid (1..15); scale d*(1+2*nib)
+#define WT_PQ2_0  15  // 34 B,  128 elems, SYM 2-bit {-1,0,1,2}. q_w = q-1;         scale d
+#define WT_PTQ1_0 16  // 28 B,  128 elems, SYM base-3 {-1,0,1}.  q_w = xi-1;        scale d
+#define WT_Q1_0   17  // 18 B,  128 elems, SYM binary {-1,+1}.   q_w = bit?1:-1;    scale d
+#define WT_Q2_0   18  // 18 B,   64 elems, SYM 2-bit {-1,0,1,2}. q_w = q-1;         scale d
 // Per-type traits: BYTES = on-disk super-block stride; SBLK_ELEMS = elems/super-block (32 or 256);
 // SYMMETRIC = no min bias; SCALE_STEP = elems per distinct weight scale (16 for Q6_K else 32).
 // Derived: SUBS = 32-blocks per super-block; NSC16 = distinct scales per 32-block (2 iff SCALE_STEP=16).
@@ -3503,6 +3929,10 @@ template <> struct wt_traits<WT_ROCMFP4_FAST> { static constexpr int BYTES = 17;
 template <> struct wt_traits<WT_ROCMFP4>      { static constexpr int BYTES = 18; static constexpr int SBLK_ELEMS = 32; static constexpr bool SYMMETRIC = true; static constexpr int SCALE_STEP = 16 ; };
 template <> struct wt_traits<WT_IQ4_NL> { static constexpr int BYTES = 18;  static constexpr int SBLK_ELEMS = 32;  static constexpr bool SYMMETRIC = true;  static constexpr int SCALE_STEP = 32; };
 template <> struct wt_traits<WT_IQ3_S>  { static constexpr int BYTES = 110; static constexpr int SBLK_ELEMS = 256; static constexpr bool SYMMETRIC = true;  static constexpr int SCALE_STEP = 32; };
+template <> struct wt_traits<WT_PQ2_0>  { static constexpr int BYTES = 34;  static constexpr int SBLK_ELEMS = 128; static constexpr bool SYMMETRIC = true;  static constexpr int SCALE_STEP = 32; };
+template <> struct wt_traits<WT_PTQ1_0> { static constexpr int BYTES = 28;  static constexpr int SBLK_ELEMS = 128; static constexpr bool SYMMETRIC = true;  static constexpr int SCALE_STEP = 32; };
+template <> struct wt_traits<WT_Q1_0>   { static constexpr int BYTES = 18;  static constexpr int SBLK_ELEMS = 128; static constexpr bool SYMMETRIC = true;  static constexpr int SCALE_STEP = 32; };
+template <> struct wt_traits<WT_Q2_0>   { static constexpr int BYTES = 18;  static constexpr int SBLK_ELEMS = 64;  static constexpr bool SYMMETRIC = true;  static constexpr int SCALE_STEP = 32; };
 
 // q4k_scale_min / KVALUES_IQ4NL_D are defined above for the decode core and reused verbatim here --
 // ONE decode source per format (the prefill decode below mirrors the same bit layout as qdec<WTYPE>).
@@ -3748,6 +4178,56 @@ __device__ __forceinline__ v4i_ld decode_w_half<WT_IQ3_S>(const uint8_t* sb, int
     v4i_ld v; __builtin_memcpy(&v, tmp, 16); return v;
 }
 
+template <>
+__device__ __forceinline__ v4i_ld decode_w_half<WT_PQ2_0>(const uint8_t* sb, int g, int half) {
+    const uint8_t* qs = sb + 2;
+    const int base_p = g * 32 + half;
+    int8_t tmp[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int p = base_p + i;
+        tmp[i] = (int8_t)((int)((qs[p >> 2] >> ((p & 3) * 2)) & 3) - 1);
+    }
+    v4i_ld v; __builtin_memcpy(&v, tmp, 16); return v;
+}
+
+template <>
+__device__ __forceinline__ v4i_ld decode_w_half<WT_PTQ1_0>(const uint8_t* sb, int g, int half) {
+    const int base_p = g * 32 + half;
+    int8_t tmp[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        tmp[i] = (int8_t)ptq1_0_w(sb, sb + 24, base_p + i);
+    }
+    v4i_ld v; __builtin_memcpy(&v, tmp, 16); return v;
+}
+
+template <>
+__device__ __forceinline__ v4i_ld decode_w_half<WT_Q1_0>(const uint8_t* sb, int g, int half) {
+    const uint8_t* qs = sb + 2;
+    const int base_p = g * 32 + half;
+    int8_t tmp[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int p = base_p + i;
+        tmp[i] = (int8_t)(((qs[p >> 3] >> (p & 7)) & 1) ? 1 : -1);
+    }
+    v4i_ld v; __builtin_memcpy(&v, tmp, 16); return v;
+}
+
+template <>
+__device__ __forceinline__ v4i_ld decode_w_half<WT_Q2_0>(const uint8_t* sb, int g, int half) {
+    const uint8_t* qs = sb + 2;
+    const int base_p = g * 32 + half;
+    int8_t tmp[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int p = base_p + i;
+        tmp[i] = (int8_t)((int)((qs[p >> 2] >> ((p & 3) * 2)) & 3) - 1);
+    }
+    v4i_ld v; __builtin_memcpy(&v, tmp, 16); return v;
+}
+
 
 // MAIN per-(32-block, 16-group) weight scale. `sub16` = the 16-group index within the super-block
 // (= g*2 + (half==16)). For SCALE_STEP=32 types both halves of a 32-sub-block return the same value
@@ -3825,6 +4305,22 @@ template <> __device__ __forceinline__ float decode_w_mainscale<WT_IQ3_S>(const 
     const int nib = (sb[106 + (g >> 1)] >> (4 * (g & 1))) & 0xF;
     return __half2float(*reinterpret_cast<const __half*>(sb)) * (float)(1 + 2 * nib);
 }
+template <> __device__ __forceinline__ float decode_w_mainscale<WT_PQ2_0>(const uint8_t* sb, int) {
+    const uint16_t d_bits = (uint16_t)sb[0] | ((uint16_t)sb[1] << 8);
+    return __half2float(__ushort_as_half(d_bits));
+}
+template <> __device__ __forceinline__ float decode_w_mainscale<WT_PTQ1_0>(const uint8_t* sb, int) {
+    const uint16_t d_bits = (uint16_t)sb[26] | ((uint16_t)sb[27] << 8);
+    return __half2float(__ushort_as_half(d_bits));
+}
+template <> __device__ __forceinline__ float decode_w_mainscale<WT_Q1_0>(const uint8_t* sb, int) {
+    const uint16_t d_bits = (uint16_t)sb[0] | ((uint16_t)sb[1] << 8);
+    return __half2float(__ushort_as_half(d_bits));
+}
+template <> __device__ __forceinline__ float decode_w_mainscale<WT_Q2_0>(const uint8_t* sb, int) {
+    const uint16_t d_bits = (uint16_t)sb[0] | ((uint16_t)sb[1] << 8);
+    return __half2float(__ushort_as_half(d_bits));
+}
 
 // SECONDARY per-32-sub-block weight scalar. ASYMMETRIC: dmin * m_g (the min bias scale). SYMMETRIC
 // SCALE_STEP=16 (Q6_K): the 2nd-16-group main scale of sub-block g (so the high half scales by it).
@@ -3869,6 +4365,10 @@ template <> __device__ __forceinline__ float decode_w_secscale<WT_ROCMFP4>(const
 }
 template <> __device__ __forceinline__ float decode_w_secscale<WT_IQ4_NL>(const uint8_t*, int) { return 0.0f; }
 template <> __device__ __forceinline__ float decode_w_secscale<WT_IQ3_S>(const uint8_t*, int) { return 0.0f; }
+template <> __device__ __forceinline__ float decode_w_secscale<WT_PQ2_0>(const uint8_t*, int) { return 0.0f; }
+template <> __device__ __forceinline__ float decode_w_secscale<WT_PTQ1_0>(const uint8_t*, int) { return 0.0f; }
+template <> __device__ __forceinline__ float decode_w_secscale<WT_Q1_0>(const uint8_t*, int) { return 0.0f; }
+template <> __device__ __forceinline__ float decode_w_secscale<WT_Q2_0>(const uint8_t*, int) { return 0.0f; }
 
 // Shared int8 tile row stride: 32 data bytes + 16 pad bytes = 48. The pad is 16-ALIGNED so the 32-byte
 // fragment loads (`__builtin_memcpy(&frag, &sXi[row*SROW], 32)`) lower to `ds_load_b128` (two 16-byte
@@ -4157,6 +4657,10 @@ DEFINE_QMMQ(rocmfp4_fast, WT_ROCMFP4_FAST)
 DEFINE_QMMQ(rocmfp4,      WT_ROCMFP4)
 DEFINE_QMMQ(iq4nl, WT_IQ4_NL)
 DEFINE_QMMQ(iq3s,  WT_IQ3_S)
+DEFINE_QMMQ(pq2_0, WT_PQ2_0)
+DEFINE_QMMQ(ptq1_0, WT_PTQ1_0)
+DEFINE_QMMQ(q1_0,  WT_Q1_0)
+DEFINE_QMMQ(q2_0,  WT_Q2_0)
 
 #undef DEFINE_QMMQ
 
@@ -4200,6 +4704,10 @@ DEFINE_MOE_QMMQ(rocmfp4_fast, WT_ROCMFP4_FAST)
 DEFINE_MOE_QMMQ(rocmfp4,      WT_ROCMFP4)
 DEFINE_MOE_QMMQ(iq4nl, WT_IQ4_NL)
 DEFINE_MOE_QMMQ(iq3s,  WT_IQ3_S)
+DEFINE_MOE_QMMQ(pq2_0, WT_PQ2_0)
+DEFINE_MOE_QMMQ(ptq1_0, WT_PTQ1_0)
+DEFINE_MOE_QMMQ(q1_0,  WT_Q1_0)
+DEFINE_MOE_QMMQ(q2_0,  WT_Q2_0)
 
 #undef DEFINE_MOE_QMMQ
 #undef DEFINE_MOE_QMMQ_NW
@@ -4223,4 +4731,177 @@ DEFINE_MOE_QMMQ(iq3s,  WT_IQ3_S)
 #undef WT_ROCMFP4
 #undef WT_IQ4_NL
 #undef WT_IQ3_S
+#undef WT_PQ2_0
+#undef WT_PTQ1_0
+#undef WT_Q1_0
+#undef WT_Q2_0
+#endif
+
+#if defined(__HIPCC__) && defined(__gfx1201__)
+// Device-side plan for the Q4_K grouped path. Chunk-local counts are turned
+// into stable expert-major slot offsets and tiles. The prefix pass reports
+// the launch size and validates expert IDs.
+constexpr int MOE_PLAN_CHUNK = 64;
+constexpr int MOE_PLAN_MAX_EXPERTS = 256;
+constexpr int MOE_PLAN_TILE = 32;
+
+extern "C" __global__ void moe_plan_count_slots(
+    const unsigned* ids, int slots, int experts, int* chunk_counts) {
+    __shared__ int counts[MOE_PLAN_MAX_EXPERTS + 1];
+    const int lane = threadIdx.x;
+    const int chunk = blockIdx.x;
+    const int stride = experts + 1;
+    for (int e = lane; e < stride; e += MOE_PLAN_CHUNK) counts[e] = 0;
+    __syncthreads();
+
+    const int slot = chunk * MOE_PLAN_CHUNK + lane;
+    if (slot < slots) {
+        const unsigned id = ids[slot];
+        // The final column counts invalid IDs. No unchecked expert indexing.
+        atomicAdd(counts + (id < static_cast<unsigned>(experts) ? id : experts), 1);
+    }
+    __syncthreads();
+    for (int e = lane; e < stride; e += MOE_PLAN_CHUNK) {
+        chunk_counts[static_cast<size_t>(chunk) * stride + e] = counts[e];
+    }
+}
+
+extern "C" __global__ void moe_plan_prefix(
+    int chunks, int experts, int tile_capacity, int* chunk_counts,
+    int* tile_expert, int* tile_pos0, int* tile_nrows, int* tile_count) {
+    // One thread scans the small histogram. Per-chunk columns become
+    // absolute destination offsets in place. -1 signals invalid metadata.
+    const int stride = experts + 1;
+    *tile_count = -1;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (chunk_counts[static_cast<size_t>(chunk) * stride + experts] != 0) return;
+    }
+    int total = 0;
+    int tiles = 0;
+    for (int expert = 0; expert < experts; ++expert) {
+        const int first = total;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            int& cell = chunk_counts[static_cast<size_t>(chunk) * stride + expert];
+            const int count = cell;
+            cell = total;
+            total += count;
+        }
+        for (int pos = first; pos < total;) {
+            if (tiles == tile_capacity) return;
+            const int n = (total - pos < MOE_PLAN_TILE) ? total - pos : MOE_PLAN_TILE;
+            tile_expert[tiles] = expert;
+            tile_pos0[tiles] = pos;
+            tile_nrows[tiles] = n;
+            ++tiles;
+            pos += n;
+        }
+    }
+    *tile_count = tiles;
+}
+
+extern "C" __global__ void moe_plan_scatter(
+    const unsigned* ids, int slots, int experts, const int* offsets,
+    const int* tile_count, int* slot_map) {
+    if (*tile_count < 0) return;
+    __shared__ unsigned chunk_ids[MOE_PLAN_CHUNK];
+    const int lane = threadIdx.x;
+    const int chunk = blockIdx.x;
+    const int slot = chunk * MOE_PLAN_CHUNK + lane;
+    chunk_ids[lane] = slot < slots ? ids[slot] : static_cast<unsigned>(experts);
+    __syncthreads();
+    if (slot >= slots) return;
+
+    const unsigned expert = chunk_ids[lane];
+    int rank = 0;
+    for (int i = 0; i < lane; ++i) rank += chunk_ids[i] == expert;
+    const int offset = offsets[static_cast<size_t>(chunk) * (experts + 1) + expert];
+    slot_map[offset + rank] = slot;
+}
+
+// One set of packed Q4_K weights and scales per lane, consumed by several slots.
+// The order of each slot's integer dots, FP32 partials and shuffles stays the same.
+extern "C" __global__ void moe_q4k_grouped_gfx1201_wave4_f16(
+    int N, int K, int ncol_tiles, const int8_t* xq, const __half* xd,
+    const uint8_t* wq, __half* y, const int* slot_map, const int* tile_expert,
+    const int* tile_pos0, const int* tile_nrows, const int* tile_count) {
+    constexpr int Slots = 4;
+    const int tile = blockIdx.x / ncol_tiles;
+    const int col = (blockIdx.x % ncol_tiles) * 4 + (threadIdx.x >> 5);
+    if (tile >= *tile_count || col >= N) return;
+
+    const int lane = threadIdx.x & 31;
+    const int blocks = K / 256;
+    const int scales = K / 32;
+    const int first = tile_pos0[tile];
+    const int rows = tile_nrows[tile];
+    const uint8_t* bank = wq + (static_cast<size_t>(tile_expert[tile]) * N + col) * blocks * 144;
+    int row = 0;
+    for (; row + Slots <= rows; row += Slots) {
+        int slot[Slots];
+        float acc[Slots] = {};
+        #pragma unroll
+        for (int r = 0; r < Slots; ++r) slot[r] = slot_map[first + row + r];
+        for (int unit = lane; unit < blocks * 4; unit += 32) {
+            const int b = unit / 4;
+            const int sub = unit % 4;
+            const uint8_t* block = bank + b * 144;
+            const uint4 header = *reinterpret_cast<const uint4*>(block);
+            const float d = __half2float(__ushort_as_half(header.x & 0xffffu));
+            const float dmin = __half2float(__ushort_as_half(header.x >> 16));
+            int sc_lo, m_lo, sc_hi, m_hi;
+            q4k_scale_min_words(header.y, header.z, header.w, 2 * sub, &sc_lo, &m_lo);
+            q4k_scale_min_words(header.y, header.z, header.w, 2 * sub + 1, &sc_hi, &m_hi);
+            const auto* packed = reinterpret_cast<const int*>(block + 16) + sub * 8;
+
+            int dot1_lo[Slots] = {}, dot2_lo[Slots] = {};
+            int dot1_hi[Slots] = {}, dot2_hi[Slots] = {};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int w = packed[i];
+                const int wlo = w & 0x0f0f0f0f;
+                const int whi = (w >> 4) & 0x0f0f0f0f;
+                #pragma unroll
+                for (int r = 0; r < Slots; ++r) {
+                    const auto* u = reinterpret_cast<const int*>(
+                        xq + static_cast<size_t>(slot[r]) * K + b * 256 + sub * 64);
+                    dot1_lo[r] = hip_dp4a(wlo, u[i], dot1_lo[r]);
+                    dot2_lo[r] = hip_dp4a(0x01010101, u[i], dot2_lo[r]);
+                    dot1_hi[r] = hip_dp4a(whi, u[i + 8], dot1_hi[r]);
+                    dot2_hi[r] = hip_dp4a(0x01010101, u[i + 8], dot2_hi[r]);
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < Slots; ++r) {
+                const auto* d8 = xd + static_cast<size_t>(slot[r]) * scales + b * 8 + 2 * sub;
+                const float lo = __half2float(d8[0]);
+                const float hi = __half2float(d8[1]);
+                const float sumf_d = lo * (dot1_lo[r] * sc_lo) + hi * (dot1_hi[r] * sc_hi);
+                const float sumf_m = lo * (dot2_lo[r] * m_lo) + hi * (dot2_hi[r] * m_hi);
+                const float partial = d * sumf_d - dmin * sumf_m;
+                acc[r] += partial;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int r = 0; r < Slots; ++r) acc[r] += __shfl_down(acc[r], off);
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < Slots; ++r) {
+                qstore(&y[static_cast<size_t>(slot[r]) * N + col], acc[r]);
+            }
+        }
+    }
+    // Reuse the scalar-slot wave for remainder rows without speculative reads.
+    for (; row < rows; ++row) {
+        const int slot = slot_map[first + row];
+        const float acc = moe_qmatvec_wave_sum<MOE_Q4_K_WEIGHT>(
+            lane, blocks, bank, xq + static_cast<size_t>(slot) * K,
+            xd + static_cast<size_t>(slot) * scales);
+        if (lane == 0) qstore(&y[static_cast<size_t>(slot) * N + col], acc);
+    }
+}
+
+
 #endif

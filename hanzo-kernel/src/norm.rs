@@ -77,8 +77,8 @@ pub fn rms_norm_blk<F: Float>(
     // incumbent. Every other backend takes the shared-mem tree (`default`), so the shipped Vulkan .spv --
     // regenerated at target=Vulkan -- is byte-identical to the one on main. `s` = the block sum-of-squares.
     let s = island! {
-        rocm => {
-            let ws = plane_sum(partial); // shuffle-reduce within each plane (warp)
+        rocm | metal => {
+            let ws = plane_sum(partial); // shuffle-reduce within each plane (warp/simdgroup)
             let nwarps = CUBE_DIM / PLANE_DIM;
             if UNIT_POS % PLANE_DIM == 0 {
                 smem[(UNIT_POS / PLANE_DIM) as usize] = ws;
@@ -153,7 +153,7 @@ pub fn add_rmsnorm_blk<F: Float>(
     let mut smem = SharedMemory::<f32>::new(nt);
     // Target-gated block reduction (see `rms_norm_blk`): warp-shuffle on ROCm, shared-mem tree elsewhere.
     let ss = island! {
-        rocm => {
+        rocm | metal => {
             let ws = plane_sum(partial);
             let nwarps = CUBE_DIM / PLANE_DIM;
             if UNIT_POS % PLANE_DIM == 0 {
@@ -197,7 +197,7 @@ pub fn add_rmsnorm_blk<F: Float>(
 }
 
 /// LayerNorm over the last dim: `out[i] = (x[i] - mean) / sqrt(var + eps) * w[i] + b[i]`, per row of `n`.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn layer_norm<F: Float>(
     x: &Array<F>,
     w: &Array<F>,
@@ -512,7 +512,7 @@ pub fn layer_norm_ref(
 /// dim) is the other knob, set by the host. Every `(rpt, block)` is a distinct compiled kernel yet
 /// bit-IDENTICAL to `rms_norm_ref`: the per-row sum-of-squares is the same left fold in the same order,
 /// so only the thread->row mapping and occupancy differ. This is the object the autotuner schedules.
-#[kernel(targets(cuda, metal, vulkan, webgpu, cpu), unchecked)]
+#[kernel(targets(cuda, rocm, metal, vulkan, webgpu, cpu), unchecked)]
 pub fn rms_norm_tuned<F: Float>(
     x: &Array<F>,
     w: &Array<F>,

@@ -102,6 +102,70 @@ impl Tensor {
                         track_grad |= tg;
                         nodes
                     }),
+                    Op::GdnScan {
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        state0,
+                        ..
+                    } => {
+                        let mut nodes = nodes;
+                        for arg in [q, k, v, g, beta, state0] {
+                            let (tg, next) = walk(arg, nodes, already_seen);
+                            track_grad |= tg;
+                            nodes = next;
+                        }
+                        nodes
+                    }
+                    Op::QsaSparseAttn {
+                        q, k_sel, v_sel, ..
+                    } => {
+                        let mut nodes = nodes;
+                        for arg in [q, k_sel, v_sel] {
+                            let (tg, next) = walk(arg, nodes, already_seen);
+                            track_grad |= tg;
+                            nodes = next;
+                        }
+                        nodes
+                    }
+                    Op::QsaIndexedSparseAttn { q, k, v, .. } => {
+                        let mut nodes = nodes;
+                        for arg in [q, k, v] {
+                            let (tg, next) = walk(arg, nodes, already_seen);
+                            track_grad |= tg;
+                            nodes = next;
+                        }
+                        nodes
+                    }
+                    Op::TttLinearStep { w, b, x, y, lr, .. } => {
+                        let mut nodes = nodes;
+                        for arg in [w, b, x, y, lr] {
+                            let (tg, next) = walk(arg, nodes, already_seen);
+                            track_grad |= tg;
+                            nodes = next;
+                        }
+                        nodes
+                    }
+                    Op::TttMlpStep {
+                        w1,
+                        b1,
+                        w2,
+                        b2,
+                        x,
+                        y,
+                        lr,
+                        ..
+                    } => {
+                        let mut nodes = nodes;
+                        for arg in [w1, b1, w2, b2, x, y, lr] {
+                            let (tg, next) = walk(arg, nodes, already_seen);
+                            track_grad |= tg;
+                            nodes = next;
+                        }
+                        nodes
+                    }
                     Op::Affine { arg, mul, .. } => {
                         if *mul == 0. {
                             nodes
@@ -424,7 +488,9 @@ impl Tensor {
                     }
                     Op::IndexSelect(arg, indexes, dim) => {
                         let sum_grad = grads.or_insert(arg)?;
-                        *sum_grad = sum_grad.index_add(indexes, &grad, *dim)?;
+                        // index_select accepts strided ids but index_add requires contiguous ones.
+                        let indexes = indexes.contiguous()?;
+                        *sum_grad = sum_grad.index_add(&indexes, &grad, *dim)?;
                     }
                     Op::Matmul(lhs, rhs) => {
                         // Skipping checks, the op went ok, we can skip
@@ -617,6 +683,197 @@ impl Tensor {
                         }
                         if let Some(arg_grad3) = arg_grad3 {
                             grads.accumulate(arg3, &arg_grad3)?
+                        }
+                    }
+                    Op::GdnScan {
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        state0,
+                        saved_states,
+                        apply_q_scale,
+                        output,
+                        backend,
+                    } => {
+                        let (d_out, d_state_final) = match output {
+                            crate::gdn::GdnScanOutput::Out => (Some(&grad), None),
+                            crate::gdn::GdnScanOutput::FinalState => (None, Some(&grad)),
+                        };
+                        let gdn_grads = backend.backward(
+                            q,
+                            k,
+                            v,
+                            g,
+                            beta,
+                            state0,
+                            saved_states,
+                            d_out,
+                            d_state_final,
+                            *apply_q_scale,
+                        )?;
+                        if q.track_op() {
+                            grads.accumulate(q, &gdn_grads.dq)?;
+                        }
+                        if k.track_op() {
+                            grads.accumulate(k, &gdn_grads.dk)?;
+                        }
+                        if v.track_op() {
+                            grads.accumulate(v, &gdn_grads.dv)?;
+                        }
+                        if g.track_op() {
+                            grads.accumulate(g, &gdn_grads.dg)?;
+                        }
+                        if beta.track_op() {
+                            grads.accumulate(beta, &gdn_grads.dbeta)?;
+                        }
+                        if state0.track_op() {
+                            grads.accumulate(state0, &gdn_grads.dstate0)?;
+                        }
+                    }
+                    Op::QsaSparseAttn {
+                        q,
+                        k_sel,
+                        v_sel,
+                        mask,
+                        out,
+                        lse,
+                        scale,
+                        backend,
+                    } => {
+                        let qsa_grads = backend.backward(
+                            q,
+                            k_sel,
+                            v_sel,
+                            mask.as_ref(),
+                            out,
+                            lse,
+                            &grad,
+                            *scale,
+                        )?;
+                        if q.track_op() {
+                            grads.accumulate(q, &qsa_grads.dq)?;
+                        }
+                        if k_sel.track_op() {
+                            grads.accumulate(k_sel, &qsa_grads.dk_sel)?;
+                        }
+                        if v_sel.track_op() {
+                            grads.accumulate(v_sel, &qsa_grads.dv_sel)?;
+                        }
+                    }
+                    Op::QsaIndexedSparseAttn {
+                        q,
+                        k,
+                        v,
+                        indices,
+                        out,
+                        lse,
+                        scale,
+                    } => {
+                        let qsa_grads = crate::qsa::qsa_indexed_bwd(
+                            q, k, v, indices, out, lse, &grad, *scale,
+                        )?;
+                        if q.track_op() {
+                            grads.accumulate(q, &qsa_grads.dq)?;
+                        }
+                        if k.track_op() {
+                            grads.accumulate(k, &qsa_grads.dk)?;
+                        }
+                        if v.track_op() {
+                            grads.accumulate(v, &qsa_grads.dv)?;
+                        }
+                    }
+                    Op::TttLinearStep {
+                        w,
+                        b,
+                        x,
+                        y,
+                        lr,
+                        weight_decay,
+                        output,
+                    } => {
+                        let (dw_next, db_next) = match output {
+                            crate::ttt::TttLinearOutput::Weight => (Some(&grad), None),
+                            crate::ttt::TttLinearOutput::Bias => (None, Some(&grad)),
+                        };
+                        let ttt_grads = crate::ttt::ttt_linear_step_bwd(
+                            w,
+                            b,
+                            x,
+                            y,
+                            lr,
+                            *weight_decay,
+                            dw_next,
+                            db_next,
+                        )?;
+                        if w.track_op() {
+                            grads.accumulate(w, &ttt_grads.dw)?;
+                        }
+                        if b.track_op() {
+                            grads.accumulate(b, &ttt_grads.db)?;
+                        }
+                        if x.track_op() {
+                            grads.accumulate(x, &ttt_grads.dx)?;
+                        }
+                        if y.track_op() {
+                            grads.accumulate(y, &ttt_grads.dy)?;
+                        }
+                        if lr.track_op() {
+                            grads.accumulate(lr, &ttt_grads.dlr)?;
+                        }
+                    }
+                    Op::TttMlpStep {
+                        w1,
+                        b1,
+                        w2,
+                        b2,
+                        x,
+                        y,
+                        lr,
+                        weight_decay,
+                        output,
+                    } => {
+                        let (dw1n, db1n, dw2n, db2n) = match output {
+                            crate::ttt::TttMlpOutput::W1 => (Some(&grad), None, None, None),
+                            crate::ttt::TttMlpOutput::B1 => (None, Some(&grad), None, None),
+                            crate::ttt::TttMlpOutput::W2 => (None, None, Some(&grad), None),
+                            crate::ttt::TttMlpOutput::B2 => (None, None, None, Some(&grad)),
+                        };
+                        let ttt_grads = crate::ttt::ttt_mlp_step_bwd(
+                            w1,
+                            b1,
+                            w2,
+                            b2,
+                            x,
+                            y,
+                            lr,
+                            *weight_decay,
+                            dw1n,
+                            db1n,
+                            dw2n,
+                            db2n,
+                        )?;
+                        if w1.track_op() {
+                            grads.accumulate(w1, &ttt_grads.dw1)?;
+                        }
+                        if b1.track_op() {
+                            grads.accumulate(b1, &ttt_grads.db1)?;
+                        }
+                        if w2.track_op() {
+                            grads.accumulate(w2, &ttt_grads.dw2)?;
+                        }
+                        if b2.track_op() {
+                            grads.accumulate(b2, &ttt_grads.db2)?;
+                        }
+                        if x.track_op() {
+                            grads.accumulate(x, &ttt_grads.dx)?;
+                        }
+                        if y.track_op() {
+                            grads.accumulate(y, &ttt_grads.dy)?;
+                        }
+                        if lr.track_op() {
+                            grads.accumulate(lr, &ttt_grads.dlr)?;
                         }
                     }
                     Op::Unary(arg, UnaryOp::Sqr) => {

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use tracing::info;
 
 #[derive(Parser)]
-#[command(name = "hanzo-train")]
+#[command(name = "hanzo-training")]
 #[command(about = "Train Hanzo ML models on zen-agentic-dataset")]
 #[command(version)]
 struct Cli {
@@ -79,8 +79,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize logging
@@ -95,9 +94,9 @@ async fn main() -> Result<()> {
             dataset,
             output,
             resume,
-        }) => train_command(config, dataset, output, &cli.device, cli.multi_gpu, resume).await,
-        Some(Commands::Validate { config }) => validate_command(config).await,
-        Some(Commands::Template { output, template }) => template_command(output, template).await,
+        }) => train_command(config, dataset, output, &cli.device, cli.multi_gpu, resume),
+        Some(Commands::Validate { config }) => validate_command(config),
+        Some(Commands::Template { output, template }) => template_command(output, template),
         None => {
             // Legacy mode - use global args
             if let Some(config) = cli.config {
@@ -109,7 +108,6 @@ async fn main() -> Result<()> {
                     cli.multi_gpu,
                     &None,
                 )
-                .await
             } else {
                 eprintln!("Error: Configuration file required");
                 std::process::exit(1);
@@ -154,7 +152,7 @@ fn apply_cli_overrides(
     Ok(())
 }
 
-async fn train_command(
+fn train_command(
     config_path: &PathBuf,
     dataset_override: &Option<PathBuf>,
     output_override: &Option<PathBuf>,
@@ -199,7 +197,7 @@ async fn train_command(
     Ok(())
 }
 
-async fn validate_command(config_path: &PathBuf) -> Result<()> {
+fn validate_command(config_path: &PathBuf) -> Result<()> {
     info!("Validating configuration: {}", config_path.display());
 
     let config = TrainingConfig::from_file(config_path)?;
@@ -253,7 +251,7 @@ async fn validate_command(config_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn template_command(output_path: &PathBuf, template: &str) -> Result<()> {
+fn template_command(output_path: &PathBuf, template: &str) -> Result<()> {
     info!("Creating {} template configuration", template);
 
     let config = match template {

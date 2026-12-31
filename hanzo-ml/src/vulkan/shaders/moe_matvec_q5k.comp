@@ -1,0 +1,95 @@
+#version 450
+// Fused MoE grouped quant matvec (Q5_K): y[s, r] = sum_k W[ids[s], r, k] * x[s, k], reading the
+// per-expert slice from a GGML Q5_K weight bank [E, n, k] in VRAM. Router gather + per-expert
+// matvec in one dispatch. One Q5_K super-block packs 256 weights into 176 bytes = 44 u32
+// (d, dmin, 12 scale bytes, 32 qh high-bit bytes, 128 qs low-nibble bytes); decode matches
+// `mul_mat_vec_q5k.comp` and CPU `BlockQ5K::to_float` bit-for-bit.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W   { uint  w[];   };  // expert bank, 44 u32/256-blk
+layout(set = 0, binding = 1) readonly buffer X   { float x[];   };  // [S, k] activations
+layout(set = 0, binding = 2) readonly buffer Ids { uint  ids[]; };  // [S] expert id per slot
+layout(set = 0, binding = 3) writeonly buffer Y  { float y[];   };  // [S, n] outputs
+layout(push_constant) uniform Pc { uint n; uint k; uint nrows; };   // k mult of 256
+
+const uint QK_K = 256u;
+const uint BLK_U32 = 44u;  // 176 bytes / 4
+const uint QH_U32 = 4u;    // u32 index where the 32 qh bytes start
+const uint QS_U32 = 12u;   // u32 index where the 128 qs bytes start
+
+uint scale_byte(uint base, uint b) {
+    uint word = w[base + 1u + (b >> 2u)];
+    return (word >> ((b & 3u) * 8u)) & 0xFFu;
+}
+
+uint get_scale_min_k4(uint base, uint j) {
+    uint sc, m;
+    if (j < 4u) {
+        sc = scale_byte(base, j) & 63u;
+        m  = scale_byte(base, j + 4u) & 63u;
+    } else {
+        uint s_j4 = scale_byte(base, j + 4u);
+        uint s_jm4 = scale_byte(base, j - 4u);
+        uint s_j = scale_byte(base, j);
+        sc = (s_j4 & 0x0Fu) | ((s_jm4 >> 6u) << 4u);
+        m  = (s_j4 >> 4u)   | ((s_j   >> 6u) << 4u);
+    }
+    return (sc << 8u) | m;
+}
+
+uint qh_byte(uint base, uint b) {
+    uint word = w[base + QH_U32 + (b >> 2u)];
+    return (word >> ((b & 3u) * 8u)) & 0xFFu;
+}
+
+uint qs_byte(uint base, uint b) {
+    uint word = w[base + QS_U32 + (b >> 2u)];
+    return (word >> ((b & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = nrows * n;
+    if (gid >= total) {
+        return;
+    }
+    uint s = gid / n;
+    uint r = gid - s * n;
+    uint expert = ids[s];
+    uint nblocks = k / QK_K;
+    uint rowbase = (expert * n + r) * nblocks * BLK_U32;
+    uint xbase = s * k;
+    float acc = 0.0;
+    for (uint blk = 0u; blk < nblocks; blk++) {
+        uint base = rowbase + blk * BLK_U32;
+        float d    = float(unpackHalf2x16(w[base]).x);
+        float dmin = float(unpackHalf2x16(w[base]).y);
+        uint xblk  = xbase + blk * QK_K;
+        for (uint ci = 0u; ci < 4u; ci++) {
+            uint is = ci * 2u;
+            uint sm1 = get_scale_min_k4(base, is);
+            uint sm2 = get_scale_min_k4(base, is + 1u);
+            float d1 = d * float(sm1 >> 8u);
+            float m1 = dmin * float(sm1 & 0xFFu);
+            float d2 = d * float(sm2 >> 8u);
+            float m2 = dmin * float(sm2 & 0xFFu);
+            uint qoff = ci * 32u;
+            uint u1 = 1u << (ci * 2u);
+            uint u2 = 2u << (ci * 2u);
+            uint xlo = xblk + ci * 64u;
+            uint xhi = xlo + 32u;
+            for (uint l = 0u; l < 32u; l++) {
+                uint qval = qs_byte(base, qoff + l);
+                uint hbit = qh_byte(base, l);
+                float addlo = ((hbit & u1) != 0u) ? 16.0 : 0.0;
+                float addhi = ((hbit & u2) != 0u) ? 16.0 : 0.0;
+                float wlo = d1 * (float(qval & 0x0Fu) + addlo) - m1;
+                float whi = d2 * (float(qval >> 4u)   + addhi) - m2;
+                acc += wlo * x[xlo + l];
+                acc += whi * x[xhi + l];
+            }
+        }
+    }
+    y[gid] = acc;
+}

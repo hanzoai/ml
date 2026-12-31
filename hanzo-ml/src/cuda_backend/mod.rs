@@ -18,6 +18,7 @@ pub mod cudnn;
 #[cfg(feature = "cutile")]
 pub mod cutile;
 mod device;
+pub mod dsl;
 mod error;
 mod utils;
 pub use device::{
@@ -356,17 +357,6 @@ impl Map1Any for FastReduce<'_> {
             stride.push(src_stride[dim_idx]);
         }
         let el_to_sum_per_block = src_el / dst_el;
-        // The reduction loop requires the shared array to be properly initialized and for
-        // this we want the number of threads to be a power of two.
-        let block_dim = usize::min(1024, el_to_sum_per_block).next_power_of_two();
-        let cfg = LaunchConfig {
-            // TODO: Maybe use grid_y if the output is too large?
-            // TODO: Specialized implementation when reducing on no or all dimensions or when
-            // reducing only aggregate a small number of elements together.
-            grid_dim: (dst_el as u32, 1, 1),
-            block_dim: (block_dim as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
         let ds =
             SlicePtrOrNull::params_from_vec(dev, [dims.as_slice(), stride.as_slice()].concat())?;
         let src = &src.slice(layout.start_offset()..);
@@ -377,15 +367,41 @@ impl Map1Any for FastReduce<'_> {
             ReduceOp::ArgMin => ("fast_argmin", true, true),
             ReduceOp::ArgMax => ("fast_argmax", true, true),
         };
+        // For small reductions (e.g. MoE topk sum with el_to_sum=8), use a one-thread-per-output
+        // kernel to avoid launching millions of blocks each doing almost nothing.
+        let use_small_reduce = el_to_sum_per_block <= 32 && !return_index && name == "fast_sum";
+        let (cfg, kernel_name_str) = if use_small_reduce {
+            let threads = 256usize;
+            let blocks = dst_el.div_ceil(threads);
+            (
+                LaunchConfig {
+                    grid_dim: (blocks as u32, 1, 1),
+                    block_dim: (threads as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                "fast_sum_small",
+            )
+        } else {
+            let block_dim = usize::min(1024, el_to_sum_per_block).next_power_of_two();
+            (
+                LaunchConfig {
+                    grid_dim: (dst_el as u32, 1, 1),
+                    block_dim: (block_dim as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                name,
+            )
+        };
         if check_empty && layout.shape().elem_count() == 0 {
             Err(crate::Error::EmptyTensor { op: "reduce" }.bt())?
         }
-        let func = dev.get_or_load_func(&kernel_name::<T>(name), &kernels::REDUCE)?;
+        let func = dev.get_or_load_func(&kernel_name::<T>(kernel_name_str), &kernels::REDUCE)?;
+        let kernel_numel = if use_small_reduce { dst_el } else { src_el };
         if return_index {
             // SAFETY: filled in by the follow up kernel.
             let out = unsafe { dev.alloc::<u32>(dst_el)? };
             let mut builder = func.builder();
-            barg!(builder, src_el);
+            barg!(builder, kernel_numel);
             barg!(builder, el_to_sum_per_block);
             barg!(builder, src_dims.len());
             ds.builder_arg(&mut builder);
@@ -398,7 +414,7 @@ impl Map1Any for FastReduce<'_> {
             // SAFETY: filled in by the follow up kernel.
             let out = unsafe { dev.alloc::<T>(dst_el)? };
             let mut builder = func.builder();
-            barg!(builder, src_el);
+            barg!(builder, kernel_numel);
             barg!(builder, el_to_sum_per_block);
             barg!(builder, src_dims.len());
             ds.builder_arg(&mut builder);
@@ -1219,9 +1235,15 @@ fn slice_src_and_dst<'a, T>(
     cudarc::driver::CudaViewMut<'a, T>,
 ) {
     let src_offset = src_l.start_offset();
-    let to_copy = dst
-        .len()
-        .saturating_sub(dst_offset)
+    // Copy exactly the number of elements the layout describes. Deriving the
+    // count from the storage lengths alone over-copies whenever `src` is a view
+    // whose storage continues past it -- anything produced by `narrow` -- and
+    // that overruns into the elements sitting after `dst_offset` in `dst`. The
+    // two storage bounds are kept as a defensive clamp.
+    let to_copy = src_l
+        .shape()
+        .elem_count()
+        .min(dst.len().saturating_sub(dst_offset))
         .min(src.len().saturating_sub(src_offset));
     let src = src.slice(src_offset..src_offset + to_copy);
     let dst = dst.slice_mut(dst_offset..dst_offset + to_copy);
@@ -1311,38 +1333,33 @@ fn gemm_config<T>(
 
     let lhs_stride = lhs_l.stride();
     let rhs_stride = rhs_l.stride();
-    let rhs_m1 = rhs_stride[rhs_stride.len() - 1];
-    let rhs_m2 = rhs_stride[rhs_stride.len() - 2];
-    let lhs_m1 = lhs_stride[lhs_stride.len() - 1];
-    let lhs_m2 = lhs_stride[lhs_stride.len() - 2];
-    // The a tensor has dims batching, k, n (rhs)
-    // We also allow for the case where the stride on the minor dimension is not as expected but
-    // there is a single element.
-    let (lda, transa) = if (rhs_m1 == 1 || n == 1) && (rhs_m2 == n || k == 1) {
-        (n as i32, cublasOperation_t::CUBLAS_OP_N)
-    } else if (rhs_m1 == k || n == 1) && (rhs_m2 == 1 || k == 1) {
-        (k as i32, cublasOperation_t::CUBLAS_OP_T)
-    } else {
-        Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?
+    // cuBLAS accepts gaps between rows (e.g. interleaved heads) if the inner axis is packed.
+    // With a single row (or column) `ld` is never stepped over, it only has to pass validation.
+    let operand = |stride: &[usize], rows: usize, cols: usize| {
+        let outer = stride[stride.len() - 2];
+        let inner = stride[stride.len() - 1];
+        let (ld, op) = if (inner == 1 || cols == 1) && (outer >= cols || rows == 1) {
+            (
+                if rows == 1 { cols } else { outer },
+                cublasOperation_t::CUBLAS_OP_N,
+            )
+        } else if (outer == 1 || rows == 1) && (inner >= rows || cols == 1) {
+            (
+                if cols == 1 { rows } else { inner },
+                cublasOperation_t::CUBLAS_OP_T,
+            )
+        } else {
+            return None;
+        };
+        Some((i32::try_from(ld).ok()?, op))
     };
-    // The b tensor has dims batching, m, k (lhs)
-    // We also allow for the case where the stride on the minor dimension is not as expected but
-    // there is a single element.
-    let (ldb, transb) = if (lhs_m1 == 1 || k == 1) && (lhs_m2 == k || m == 1) {
-        (k as i32, cublasOperation_t::CUBLAS_OP_N)
-    } else if (lhs_m1 == m || k == 1) && (lhs_m2 == 1 || m == 1) {
-        (m as i32, cublasOperation_t::CUBLAS_OP_T)
-    } else {
-        Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?
+    let unsupported = || CudaError::MatMulNonContiguous {
+        lhs_stride: lhs_l.clone(),
+        rhs_stride: rhs_l.clone(),
+        mnk: (m, n, k),
     };
+    let (lda, transa) = operand(rhs_stride, k, n).ok_or_else(unsupported)?;
+    let (ldb, transb) = operand(lhs_stride, m, k).ok_or_else(unsupported)?;
     // The setup below was copied from:
     // https://github.com/lebedov/scikit-cuda/blob/7e7300474286019c917a6c8a4bca59405c64fbce/tests/test_cublas.py#L531
     let gemm = GemmConfig {
@@ -1364,11 +1381,7 @@ fn gemm_config<T>(
         [stride, _] if lhs_l.dims()[1] == 1 => stride,
         [stride] => stride,
         [] => m * k,
-        _ => Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?,
+        _ => Err(unsupported())?,
     };
     let stride_a: usize = match rhs_stride[..rhs_stride.len() - 2] {
         [s1, stride] if s1 == stride * rhs_l.dims()[1] => stride,
@@ -1376,11 +1389,7 @@ fn gemm_config<T>(
         [stride, _] if rhs_l.dims()[1] == 1 => stride,
         [stride] => stride,
         [] => n * k,
-        _ => Err(CudaError::MatMulNonContiguous {
-            lhs_stride: lhs_l.clone(),
-            rhs_stride: rhs_l.clone(),
-            mnk: (m, n, k),
-        })?,
+        _ => Err(unsupported())?,
     };
     Ok(StridedBatchedConfig {
         batch_size: b as i32,
@@ -2651,4 +2660,53 @@ unsafe fn gemm_strided_batched_bf16(
         compute_type,
         sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cudarc::cublas::sys::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T};
+
+    #[test]
+    fn gemm_interleaved_heads() -> Result<()> {
+        let q = Layout::new((1, 3, 7, 4).into(), vec![84, 4, 12, 1], 8);
+        let kt = q.transpose(2, 3)?;
+        let cfg = gemm_config(1., 0., (3, 7, 7, 4), &q, &kt)?;
+        assert_eq!(
+            (cfg.gemm.transa, cfg.gemm.lda, cfg.stride_a),
+            (CUBLAS_OP_T, 12, 4)
+        );
+        assert_eq!(
+            (cfg.gemm.transb, cfg.gemm.ldb, cfg.stride_b),
+            (CUBLAS_OP_N, 12, 4)
+        );
+        let p = Layout::contiguous((1, 3, 7, 7));
+        let cfg = gemm_config(1., 0., (3, 7, 4, 7), &p, &q)?;
+        assert_eq!(
+            (cfg.gemm.transa, cfg.gemm.lda, cfg.stride_a),
+            (CUBLAS_OP_N, 12, 4)
+        );
+        // A padded single row is contiguous along its own axis, so `ld` is only the row length.
+        let row = Layout::new((1, 4).into(), vec![8, 1], 0);
+        let cfg = gemm_config(1., 0., (1, 1, 5, 4), &row, &Layout::contiguous((4, 5)))?;
+        assert_eq!((cfg.gemm.transb, cfg.gemm.ldb), (CUBLAS_OP_N, 4));
+        // A padded single column does step between rows, so the real stride is kept.
+        let col = Layout::new((7, 1).into(), vec![8, 1], 0);
+        let cfg = gemm_config(1., 0., (1, 7, 5, 1), &col, &Layout::contiguous((1, 5)))?;
+        assert_eq!((cfg.gemm.transb, cfg.gemm.ldb), (CUBLAS_OP_N, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn gemm_rejects_invalid_strides() -> Result<()> {
+        let rhs = Layout::contiguous((4, 5));
+        for strides in [[3, 1], [12, 2], [0, 1], [i32::MAX as usize + 1, 1]] {
+            let lhs = Layout::new((7, 4).into(), strides.to_vec(), 0);
+            assert!(gemm_config(1., 0., (1, 7, 5, 4), &lhs, &rhs).is_err());
+        }
+        // The stride between heads changes at a batch boundary.
+        let q = Layout::new((2, 3, 7, 4).into(), vec![84, 4, 12, 1], 0);
+        assert!(gemm_config(1., 0., (6, 7, 7, 4), &q, &q.transpose(2, 3)?).is_err());
+        Ok(())
+    }
 }

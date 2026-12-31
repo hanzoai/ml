@@ -132,6 +132,79 @@ impl TensorInfo {
     /// A region whose absolute address is not aligned for the dtype's block type (only possible
     /// with a pathological `general.alignment`) falls back to an owned, naturally-aligned copy on
     /// the CPU -- correctness over the no-copy fast path; the loader never reads misaligned memory.
+    /// Byte range of this tensor inside the mapping, bounds-checked in u64 before narrowing.
+    fn mmap_range(&self, mmap_len: usize, tensor_data_offset: u64) -> Result<(usize, usize)> {
+        let tensor_elems = self.shape.elem_count();
+        let block_size = self.ggml_dtype.block_size();
+        if !tensor_elems.is_multiple_of(block_size) {
+            crate::bail!(
+            "the number of elements {tensor_elems} is not divisible by the block size {block_size}"
+        )
+        }
+        let size_in_bytes = tensor_elems / block_size * self.ggml_dtype.type_size();
+        let start = tensor_data_offset
+            .checked_add(self.offset)
+            .context("gguf mmap: tensor offset overflows u64")?;
+        let end = start
+            .checked_add(size_in_bytes as u64)
+            .context("gguf mmap: tensor extent overflows u64")?;
+        if end > mmap_len as u64 {
+            crate::bail!(
+                "gguf mmap: tensor data [{start}, {end}) is out of bounds of the {mmap_len}-byte mapping"
+            )
+        }
+        Ok((start as usize, end as usize))
+    }
+
+    /// blake3 of this tensor's bytes inside the mapping.
+    pub fn digest(&self, mmap: &Arc<memmap2::Mmap>, tensor_data_offset: u64) -> Result<[u8; 32]> {
+        let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
+        Ok(*blake3::hash(&mmap[start..end]).as_bytes())
+    }
+
+    /// Like [`Self::read_mmap`], but a tensor already resident under the same identity returns
+    /// a handle onto that storage instead of a second copy (see [`crate::resident`]).
+    ///
+    /// `file` is the shard's identity (inode, size, mtime): the same file and byte range is the same
+    /// tensor, found without hashing. On a non-CPU device a miss falls back to the blake3 of
+    /// the bytes (`digest`, when already known from a `Sidecar`), which finds identical bytes in
+    /// a different file. On the CPU there is no fallback: hashing would fault the file in.
+    pub fn read_mmap_shared(
+        &self,
+        mmap: &Arc<memmap2::Mmap>,
+        tensor_data_offset: u64,
+        device: &Device,
+        file: Option<crate::resident::FileId>,
+        digest: Option<[u8; 32]>,
+    ) -> Result<QTensor> {
+        use crate::resident::Identity;
+        let (start, end) = self.mmap_range(mmap.len(), tensor_data_offset)?;
+        let fast = file.map(|file| Identity::File {
+            file,
+            offset: start as u64,
+            len: (end - start) as u64,
+        });
+        let meta = crate::resident::Meta::new(self.ggml_dtype, self.shape.dims(), device);
+        let storage = crate::resident::quantized().share(
+            fast,
+            meta,
+            || {
+                if device.is_cpu() {
+                    return Ok(None);
+                }
+                Ok(Some(Identity::Content(match digest {
+                    Some(d) => d,
+                    None => *blake3::hash(&mmap[start..end]).as_bytes(),
+                })))
+            },
+            || {
+                let t = self.read_mmap(mmap, tensor_data_offset, device)?;
+                Ok(t.storage_arc().clone())
+            },
+        )?;
+        Ok(QTensor::from_shared(storage, self.shape.clone()))
+    }
+
     pub fn read_mmap(
         &self,
         mmap: &Arc<memmap2::Mmap>,
@@ -187,11 +260,12 @@ impl TensorInfo {
                     )
                 }
             }
-            _ => super::ggml_file::qtensor_from_ggml(
+            _ => super::ggml_file::qtensor_from_ggml_ex(
                 self.ggml_dtype,
                 &mmap[start..end],
                 dims,
                 device,
+                true,
             ),
         }
     }
@@ -630,6 +704,7 @@ impl Content {
             metadata.insert(key, value);
         }
         let mut tensor_infos = HashMap::new();
+        let mut all_offsets = Vec::with_capacity(tensor_count as usize);
         for _idx in 0..tensor_count {
             let tensor_name = read_string(reader, &magic, file_size)?;
             let n_dimensions = reader.read_u32::<LittleEndian>()?;
@@ -655,6 +730,7 @@ impl Content {
             dimensions.reverse();
             let ggml_dtype_u32 = reader.read_u32::<LittleEndian>()?;
             let offset = reader.read_u64::<LittleEndian>()?;
+            all_offsets.push(offset);
             // Skip the still-unsupported integer GGML types I8=24, I16=25, I64=27 (auxiliary
             // index tensors with no `GgmlDType`): record nothing, stay aligned, don't hard-fail.
             // I32=26 IS supported (`GgmlDType::I32`) and IS requested by DeepSeek-V4's hash-routing
@@ -682,7 +758,15 @@ impl Content {
             Some(Value::I32(v)) if *v >= 0 => *v as u64,
             _ => DEFAULT_ALIGNMENT,
         };
+        let alignment = alignment.max(1);
         let tensor_data_offset = position.div_ceil(alignment) * alignment;
+        remap_legacy_q2_0_tensors(
+            &mut tensor_infos,
+            &mut all_offsets,
+            &metadata,
+            file_size.saturating_sub(tensor_data_offset),
+            alignment,
+        );
         Ok(Self {
             magic,
             metadata,
@@ -744,6 +828,83 @@ impl Content {
             None => crate::bail!("cannot find tensor info for {name}"),
         };
         tensor_info.read_stream(path, self.tensor_data_offset, name)
+    }
+}
+
+const LEGACY_PQ2_0_VERSION_CUTOFF: u64 = 7;
+
+fn remap_legacy_q2_0_tensors(
+    tensor_infos: &mut HashMap<String, TensorInfo>,
+    all_offsets: &mut [u64],
+    metadata: &HashMap<String, Value>,
+    data_end: u64,
+    alignment: u64,
+) {
+    if !tensor_infos
+        .values()
+        .any(|t| t.ggml_dtype == GgmlDType::Q2_0)
+    {
+        return;
+    }
+    all_offsets.sort_unstable();
+    let pq2_blck = super::iq_quants::QK_PQ2_0;
+    let pq2_type_bytes = GgmlDType::PQ2_0.type_size() as u64;
+    let q2_blck = super::iq_quants::QK2_0;
+    let q2_type_bytes = GgmlDType::Q2_0.type_size() as u64;
+
+    let mut legacy_file = match metadata.get("prism.hadamard.version") {
+        Some(Value::U8(v)) => (*v as u64) < LEGACY_PQ2_0_VERSION_CUTOFF,
+        Some(Value::U16(v)) => (*v as u64) < LEGACY_PQ2_0_VERSION_CUTOFF,
+        Some(Value::U32(v)) => (*v as u64) < LEGACY_PQ2_0_VERSION_CUTOFF,
+        Some(Value::U64(v)) => *v < LEGACY_PQ2_0_VERSION_CUTOFF,
+        Some(Value::I32(v)) if *v > 0 => (*v as u64) < LEGACY_PQ2_0_VERSION_CUTOFF,
+        Some(Value::I64(v)) if *v > 0 => (*v as u64) < LEGACY_PQ2_0_VERSION_CUTOFF,
+        _ => false,
+    };
+
+    for info in tensor_infos.values_mut() {
+        if info.ggml_dtype != GgmlDType::Q2_0 {
+            continue;
+        }
+        let elem_count = info.shape.elem_count();
+        let ne0 = info.shape.dims().last().copied().unwrap_or(0);
+        if elem_count == 0 || !ne0.is_multiple_of(pq2_blck) || !elem_count.is_multiple_of(pq2_blck)
+        {
+            continue;
+        }
+        let next_idx = all_offsets.partition_point(|&o| o <= info.offset);
+        let next_offset = all_offsets.get(next_idx).copied().unwrap_or(data_end);
+        let span = next_offset.saturating_sub(info.offset);
+        let pq2_bytes = ((elem_count / pq2_blck) as u64) * pq2_type_bytes;
+        let q2_bytes = ((elem_count / q2_blck) as u64) * q2_type_bytes;
+        if span >= pq2_bytes && span < q2_bytes {
+            info.ggml_dtype = GgmlDType::PQ2_0;
+            legacy_file = true;
+        }
+    }
+
+    if legacy_file {
+        for info in tensor_infos.values_mut() {
+            if info.ggml_dtype != GgmlDType::Q2_0 {
+                continue;
+            }
+            let elem_count = info.shape.elem_count();
+            let ne0 = info.shape.dims().last().copied().unwrap_or(0);
+            if elem_count == 0
+                || !ne0.is_multiple_of(pq2_blck)
+                || !elem_count.is_multiple_of(pq2_blck)
+            {
+                continue;
+            }
+            let next_idx = all_offsets.partition_point(|&o| o <= info.offset);
+            let next_offset = all_offsets.get(next_idx).copied().unwrap_or(data_end);
+            let span = next_offset.saturating_sub(info.offset);
+            let pq2_bytes = ((elem_count / pq2_blck) as u64) * pq2_type_bytes;
+            let pq2_padded = pq2_bytes.div_ceil(alignment) * alignment;
+            if span == pq2_bytes || span == pq2_padded {
+                info.ggml_dtype = GgmlDType::PQ2_0;
+            }
+        }
     }
 }
 

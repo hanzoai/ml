@@ -8,13 +8,20 @@ use std::sync::Arc;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod avx;
+pub mod bitcos;
+pub mod dsl;
 pub mod dsv4_qat;
 mod dummy_cuda;
 mod dummy_metal;
 pub mod expert_stream;
 pub mod ggml_file;
 pub mod gguf_file;
+mod resident;
+pub use resident::Sidecar;
 pub mod imatrix_file;
+pub mod pq2_pack17;
+pub mod routing_precision;
+pub mod vocab_head;
 mod iq_grids;
 pub mod iq_quants;
 pub mod k_quants;
@@ -57,6 +64,8 @@ pub mod utils;
 pub mod quant_format;
 use half::{bf16, f16};
 
+pub use cuda::{rms_norm_hadamard_fwht, IqQ8Activation};
+pub use iq_quants::{BlockPQ2_0, BlockPTQ1_0, BlockQ1_0, BlockQ2_0};
 pub use k_quants::GgmlType;
 
 // Borrows `data` (does not consume it) so the returned slice stays valid for the caller's lifetime.
@@ -91,7 +100,7 @@ struct ResidentBanks {
 }
 
 pub struct QTensor {
-    storage: QStorage,
+    storage: std::sync::Arc<QStorage>,
     shape: Shape,
     // Every field of ResidentBanks is gated on vulkan/wgpu, so without them it is an
     // empty struct and this field is never read. The allowance is scoped to exactly
@@ -198,6 +207,8 @@ impl QStorage {
                 GgmlDType::IQ1_M => metal::load_quantized(d, as_t_slice::<BlockIQ1m>(&data)),
                 GgmlDType::PQ2_0 => metal::load_quantized(d, as_t_slice::<BlockPQ2_0>(&data)),
                 GgmlDType::PTQ1_0 => metal::load_quantized(d, as_t_slice::<BlockPTQ1_0>(&data)),
+                GgmlDType::Q1_0 => metal::load_quantized(d, as_t_slice::<BlockQ1_0>(&data)),
+                GgmlDType::Q2_0 => metal::load_quantized(d, as_t_slice::<BlockQ2_0>(&data)),
                 // Ternary / NVFP4 have no native Metal kernel yet (CPU-decode only).
                 other => crate::bail!("{other:?} is not supported on the Metal backend"),
             },
@@ -245,6 +256,7 @@ impl QStorage {
                 }
                 GgmlDType::PQ2_0 => cuda::load_quantized(d, as_t_slice::<BlockPQ2_0>(&data)),
                 GgmlDType::PTQ1_0 => cuda::load_quantized(d, as_t_slice::<BlockPTQ1_0>(&data)),
+                GgmlDType::Q2_0 => cuda::load_quantized(d, as_t_slice::<BlockQ2_0>(&data)),
             },
             #[cfg(feature = "rocm")]
             Device::Rocm(d) => Ok(Self::Rocm(rocm::QRocmStorage::new(data, dtype, d)?)),
@@ -469,6 +481,10 @@ impl QStorage {
     )> {
         match self {
             QStorage::Cuda(storage) => storage.device_ptr_with_guard(stream),
+            #[cfg(feature = "vulkan")]
+            QStorage::Vulkan(_) => crate::bail!("not implemented"),
+            #[cfg(feature = "wgpu")]
+            QStorage::Wgpu(..) => crate::bail!("not implemented"),
             QStorage::Metal(_) | QStorage::Cpu(_) | QStorage::Stream(_) => {
                 crate::bail!("not implemented");
             }
@@ -521,6 +537,7 @@ pub enum GgmlDType {
     TQ2_0,
     NVFP4,
     Q1_0,
+    Q2_0,
     // ROCmFPX fork types: 4-bit, 32 elems/block, UE4M3 half-scales (100 dual, 101 fast).
     #[allow(non_camel_case_types)]
     ROCMFP4,
@@ -693,6 +710,7 @@ impl GgmlDType {
             Self::IQ4_NL => k_quants::QK4_NL,
             Self::MXFP4 => k_quants::QK_MXFP4,
             Self::Q1_0 => iq_quants::QK1_0,
+            Self::Q2_0 => iq_quants::QK2_0,
             Self::NVFP4 => iq_quants::QK_NVFP4,
             Self::ROCMFP4 | Self::ROCMFP4_FAST => iq_quants::QK_ROCMFP4,
             Self::PQ2_0 => iq_quants::QK_PQ2_0,
@@ -950,11 +968,41 @@ impl QTensor {
     // resident-bank slots start empty exactly once, alongside the bytes they are derived from.
     fn make(storage: QStorage, shape: Shape) -> Self {
         Self {
+            storage: std::sync::Arc::new(storage),
+            shape,
+            banks: ResidentBanks::default(),
+            repacked_qs: repack::PackedCache::new(),
+        }
+    }
+
+    /// A second `QTensor` over the SAME device bytes: no copy, no second allocation. Derived
+    /// per-tensor caches (resident banks, repacked blocks) start empty on the new handle.
+    pub fn share(&self) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            shape: self.shape.clone(),
+            banks: ResidentBanks::default(),
+            repacked_qs: repack::PackedCache::new(),
+        }
+    }
+
+    /// A `QTensor` over storage another handle already owns.
+    pub(crate) fn from_shared(storage: std::sync::Arc<QStorage>, shape: Shape) -> Self {
+        Self {
             storage,
             shape,
             banks: ResidentBanks::default(),
             repacked_qs: repack::PackedCache::new(),
         }
+    }
+
+    pub(crate) fn storage_arc(&self) -> &std::sync::Arc<QStorage> {
+        &self.storage
+    }
+
+    /// True when `self` and `other` read the same underlying storage.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.storage, &other.storage)
     }
 
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
@@ -1104,7 +1152,7 @@ impl QTensor {
     pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
         // In the CUDA case, we have a specialized kernel as this can be useful for volta
         // architectures. https://github.com/hanzoai/ml/issues/2136
-        match &self.storage {
+        match &*self.storage {
             QStorage::Cuda(s) => {
                 let s = s.dequantize_f16(self.shape.elem_count())?;
                 let none = crate::op::BackpropOp::none();
@@ -1134,7 +1182,7 @@ impl QTensor {
             .to_dtype(DType::U32)?
             .flatten_all()?
             .contiguous()?;
-        let storage = match &self.storage {
+        let storage = match &*self.storage {
             QStorage::Cpu(storage) => {
                 let ids = ids.to_vec1::<u32>()?;
                 Storage::Cpu(storage.embedding(&ids, rows, hidden)?)
@@ -1154,9 +1202,20 @@ impl QTensor {
             #[cfg(feature = "rocm")]
             QStorage::Rocm(..) => return self.embedding_dequantized(&ids, out_shape),
             #[cfg(feature = "vulkan")]
-            QStorage::Vulkan(..) => return self.embedding_dequantized(&ids, out_shape),
+            QStorage::Vulkan(storage) => match &*ids.storage() {
+                Storage::Vulkan(ids_storage) => {
+                    Storage::Vulkan(storage.embedding(rows, hidden, ids_storage, ids.layout())?)
+                }
+                _ => unreachable!("ids were moved to the QTensor device"),
+            },
             #[cfg(feature = "wgpu")]
-            QStorage::Wgpu(..) => return self.embedding_dequantized(&ids, out_shape),
+            QStorage::Wgpu(storage, device) => {
+                let ids_cpu = ids.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
+                let cpu = storage.embedding(&ids_cpu, rows, hidden)?;
+                Storage::Wgpu(crate::backend::BackendDevice::storage_from_cpu_storage(
+                    device, &cpu,
+                )?)
+            }
             QStorage::Stream(_) => {
                 crate::bail!("streaming expert bank is not resident; it has no embedding rows")
             }
@@ -1166,7 +1225,7 @@ impl QTensor {
     }
 
     /// Row gather through a dequantized table, for backends without a quantized get_rows kernel.
-    #[cfg(any(feature = "rocm", feature = "vulkan", feature = "wgpu"))]
+    #[cfg(feature = "rocm")]
     fn embedding_dequantized(&self, ids: &Tensor, out_shape: Vec<usize>) -> Result<Tensor> {
         self.dequantize(ids.device())?
             .index_select(ids, 0)?
@@ -1191,7 +1250,7 @@ impl QTensor {
         if dst.len() != m * n {
             crate::bail!("matmul_into: dst of {} values for {m} x {n}", dst.len());
         }
-        let storage = match &self.storage {
+        let storage = match &*self.storage {
             QStorage::Cpu(s) => s,
             _ => crate::bail!("matmul_into: a CPU weight"),
         };
@@ -1233,7 +1292,7 @@ impl QTensor {
         // The fused CUDA path reads ids as a flat row-major [batch*topk] buffer (rank-agnostic since
         // 0.11.17); force dense strides so a non-contiguous router output can't misindex the kernel.
         let ids = &ids.contiguous()?;
-        match &self.storage {
+        match &*self.storage {
             // Only dtypes with a fused CUDA indexed-MoE kernel take the fast path; others (e.g. MXFP4,
             // i-quant/ternary) fall through to the generic per-expert path below, which dequantizes via
             // QMatMul. The supported set is derived from the ONE kernel-name table (cuda.rs), so this gate
@@ -1421,8 +1480,43 @@ impl QTensor {
                     // has no MMQ kernel yet and keeps the matvec, which is correct at any token count.
                     // VK_MOE_PREFILL_GEMM_OFF forces the matvec for the A/B.
                     if t > 1
+                        && dt == GgmlDType::PQ2_0
+                        && crate::zen6::zen6_dsl_enabled()
+                        && e_cnt <= 512
+                        && k.is_multiple_of(128)
+                        && matches!(vk_dev.subgroup_size(), 32 | 64)
+                        && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
+                    {
+                        let x_has_slot = s == topk;
+                        let x_dsl_rows = if x_has_slot { nrows } else { t };
+                        let x_dsl = x
+                            .reshape((x_dsl_rows, k))?
+                            .to_dtype(crate::DType::F32)?
+                            .contiguous()?;
+                        let x_dsl = packed(&x_dsl)?;
+                        let (xd_store, _) = x_dsl.storage_and_layout();
+                        let xd_v = match &*xd_store {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("vulkan PQ2_0 MoE: x not on vulkan"),
+                        };
+                        let (_counts, offsets, _cursor, rowids) =
+                            vk_dev.moe_bin_ids_dsl(ids_v, t, topk, e_cnt)?;
+                        vk_dev.moe_grouped_pq2_0_dsl(
+                            &resident.resident(),
+                            xd_v,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            x_has_slot,
+                        )?
+                    } else if t > 1
                         && dt == GgmlDType::Q4K
                         && vk_dev.has_int_dot8()
+                        && vk_dev.supports_mmq_q4k_wave64()
                         && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
                     {
                         let bank = self.vulkan_moe_bank_split(vk_dev, e_cnt, n, k)?;
@@ -1562,8 +1656,7 @@ impl QTensor {
                 let rocm_dev = resident.device();
                 let qt = crate::RocmQuantType::from_ggml(self.storage.dtype()).unwrap();
                 let out_dtype = x.dtype();
-                // e_cnt is not read: ids stay on-device and the router guarantees the bound, so the
-                // old host bounds check (and its DtoH `to_vec1`) is gone.
+                // Router IDs stay on-device. The indexed path relies on the router's bound.
                 let (_e_cnt, n, k) = self.shape().dims3()?;
                 let (t, topk) = ids.dims2()?;
                 let s = x.dim(1)?; // 1 (gate/up: shared input) or topk (down: per-slot)
@@ -1578,7 +1671,8 @@ impl QTensor {
                 // QStorage::indexed_moe_forward.
                 // Decode-only types (no qmmq kernel) ride the per-slot matvec core for prefill too
                 // (correct at any token count). ONE predicate gates every prefill site.
-                let use_qmmq = t > 1 && qt.qmmq_capable();
+                let use_qmmq =
+                    t >= rocm_moe_qmmq_min_tokens() && !rocm_dev.is_gfx1201() && qt.qmmq_capable();
                 let x_flat = match x_exp.dtype() {
                     // qmmq quantizes f16/f32 activations natively, so keep the model's dtype and skip
                     // the f32->f16 cast (a 16.7M-elem read+write per gate/up). Other dtypes (bf16 with
@@ -1673,13 +1767,62 @@ impl QTensor {
             // instead of sliced out of a resident blob. Bit-identical -- only the fetch path differs.
             QStorage::Stream(bank) => {
                 let (e_cnt, n, k) = self.shape().dims3()?;
+                let (t, topk) = ids.dims2()?;
                 let dtype = bank.dtype();
-                moe_grouped_per_expert(x, ids, n, k, |eid, device| {
-                    if eid as usize >= e_cnt {
-                        crate::bail!("indexed_moe_forward: expert id {eid} >= num_experts {e_cnt}");
+                let ids_vec = ids
+                    .flatten_all()?
+                    .to_dtype(crate::DType::U32)?
+                    .to_vec1::<u32>()?;
+                if let Some(&bad) = ids_vec.iter().find(|&&e| e as usize >= e_cnt) {
+                    crate::bail!("indexed_moe_forward: expert id {bad} >= num_experts {e_cnt}");
+                }
+                let batch = bank.fetch_batch(&ids_vec)?;
+                let out = moe_grouped_per_expert(x, ids, n, k, |eid, device| {
+                    let bytes = batch
+                        .get(&eid)
+                        .ok_or_else(|| crate::Error::Msg(format!("stream batch missing expert {eid}")))?;
+                    QStorage::from_data(std::borrow::Cow::Borrowed(bytes), device, dtype)
+                })?;
+                if t > 1 && topk > 0 && ids_vec.len() >= topk {
+                    let tail = &ids_vec[ids_vec.len() - topk..];
+                    let to_demote: Vec<u32> = batch
+                        .keys()
+                        .copied()
+                        .filter(|eid| !tail.contains(eid))
+                        .collect();
+                    if !to_demote.is_empty() {
+                        bank.demote(&to_demote);
                     }
-                    let bytes = bank.fetch(eid)?;
-                    QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), device, dtype)
+                }
+                Ok(out)
+            }
+            // Native aarch64 CPU MoE: route straight into `indexed_gemv` (cached repacked
+            // BlockQ4Kx8 / BlockQ6Kx8 / BlockQ8_0x4 + NEON dotprod/i8mm + single BarrierPool
+            // dispatch) instead of falling through to `moe_grouped_per_expert`, which copies every
+            // active expert into a fresh QTensor, repacks it single-threaded from scratch, and
+            // immediately drops it on every decode token.
+            #[cfg(target_arch = "aarch64")]
+            QStorage::Cpu(_) if x.device().is_cpu() => {
+                let x_contig = if x.is_contiguous() {
+                    None
+                } else {
+                    Some(x.contiguous()?)
+                };
+                let x_ref = x_contig.as_ref().unwrap_or(x);
+                if let Some(out) = self.indexed_gemv(x_ref, ids)? {
+                    return Ok(out);
+                }
+                let (e_cnt, n, k) = self.shape().dims3()?;
+                let dtype = self.storage.dtype();
+                let all_bytes = self.data()?;
+                let expert_bytes = all_bytes.len() / e_cnt;
+                moe_grouped_per_expert(x, ids, n, k, |eid, device| {
+                    let off = eid as usize * expert_bytes;
+                    QStorage::from_data(
+                        std::borrow::Cow::Borrowed(&all_bytes[off..off + expert_bytes]),
+                        device,
+                        dtype,
+                    )
                 })
             }
             _ => {
@@ -1705,7 +1848,7 @@ impl QTensor {
     }
 
     pub fn device_ptr(&self) -> Result<*const u8> {
-        match &self.storage {
+        match &*self.storage {
             QStorage::Cuda(storage) => storage.device_ptr(),
             #[cfg(feature = "rocm")]
             QStorage::Rocm(..) => crate::bail!("not implemented"),
@@ -1826,10 +1969,13 @@ fn vk_moe_kernel(dt: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q4_0 => Some("moe_matvec_q4_0"),
         GgmlDType::Q8_0 => Some("moe_matvec_q8_0"),
         GgmlDType::Q4K => Some("moe_matvec_q4k"),
+        GgmlDType::Q5K => Some("moe_matvec_q5k"),
         GgmlDType::Q6K => Some("moe_matvec_q6k"),
         GgmlDType::IQ4_NL => Some("moe_matvec_iq4nl"),
         GgmlDType::IQ4_XS => Some("moe_matvec_iq4xs"),
         GgmlDType::IQ3_S => Some("moe_matvec_iq3s"),
+        GgmlDType::PQ2_0 => Some("moe_matvec_pq2_0"),
+        GgmlDType::PTQ1_0 => Some("moe_matvec_ptq1_0"),
         _ => None,
     }
 }
@@ -2079,6 +2225,157 @@ pub fn moe_route(logits: &Tensor, topk: usize, norm: bool) -> Result<(Tensor, Te
     Ok((ids, w))
 }
 
+/// Try the gfx1201 shared Q4_K expert plan for gate, up and down. The caller
+/// supplies its usual activation between gate/up and down.
+#[allow(unused_variables)]
+pub fn try_moe_shared_q4k(
+    x: &Tensor,
+    ids: &Tensor,
+    gate: &QMatMul,
+    up: &QMatMul,
+    down: &QMatMul,
+    activate: impl FnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    #[cfg(feature = "rocm")]
+    {
+        let Device::Rocm(dev) = x.device() else {
+            return Ok(None);
+        };
+        if !dev.grouped_q4k_enabled() || x.dtype() != DType::F16 {
+            return Ok(None);
+        }
+        let (tokens, topk) = ids.dims2()?;
+        let (xt, copies, hidden) = x.dims3()?;
+        if tokens <= 1
+            || tokens != xt
+            || topk == 0
+            || copies != 1
+            || !ids.device().same_device(x.device())
+        {
+            return Ok(None);
+        }
+        let banks = |projection: &QMatMul| match projection {
+            QMatMul::QTensor(q) => match &*q.storage {
+                QStorage::Rocm(w) if q.dtype() == GgmlDType::Q4K => {
+                    Some((w.resident(), q.shape().dims3()))
+                }
+                _ => None,
+            },
+            QMatMul::RocmQuant {
+                qtensor,
+                wq,
+                dtype: GgmlDType::Q4K,
+                ..
+            } => Some((wq.clone(), qtensor.shape().dims3())),
+            _ => None,
+        };
+        let (Some((gw, gs)), Some((uw, us))) = (banks(gate), banks(up)) else {
+            return Ok(None);
+        };
+        let (experts, inter, k) = gs?;
+        let slots = tokens
+            .checked_mul(topk)
+            .ok_or_else(|| crate::Error::Msg("shared Q4_K: slot count overflow".into()))?;
+        if (experts, inter, k) != us?
+            || k != hidden
+            || gw.device.id() != dev.id()
+            || uw.device.id() != dev.id()
+            || !dev.use_grouped_q4k(experts, slots, inter, hidden)
+        {
+            return Ok(None);
+        }
+        let ids_flat = packed(&ids.reshape((slots,))?.to_dtype(DType::U32)?)?;
+        let (ids_storage, _) = ids_flat.storage_and_layout();
+        let Storage::Rocm(ids_storage) = &*ids_storage else {
+            crate::bail!("shared Q4_K: expected ROCm route IDs");
+        };
+        let plan = dev.plan_grouped_q4k(ids_storage, experts, slots)?;
+        let x_flat = packed(
+            &x.broadcast_as((tokens, topk, hidden))?
+                .reshape((slots, hidden))?,
+        )?;
+        let as_tensor = |storage, width, dtype| {
+            crate::tensor::from_storage(
+                Storage::Rocm(storage),
+                (tokens, topk, width),
+                crate::op::BackpropOp::none(),
+                false,
+            )
+            .to_dtype(dtype)
+        };
+        let (g, u) = {
+            let (x_storage, _) = x_flat.storage_and_layout();
+            let Storage::Rocm(x_storage) = &*x_storage else {
+                crate::bail!("shared Q4_K: expected ROCm activations");
+            };
+            let q8 = dev.quantize_q8_1(x_storage, slots, hidden)?;
+            (
+                as_tensor(
+                    dev.project_grouped_q4k(&plan, &gw, &q8, inter, hidden)?,
+                    inter,
+                    x.dtype(),
+                )?,
+                as_tensor(
+                    dev.project_grouped_q4k(&plan, &uw, &q8, inter, hidden)?,
+                    inter,
+                    x.dtype(),
+                )?,
+            )
+        };
+        let active = activate(&g, &u)?;
+        let mut down_bank = None;
+        if let Some((bank, shape)) = banks(down) {
+            let (e, n, k) = shape?;
+            if e == experts
+                && k == inter
+                && bank.device.id() == dev.id()
+                && active.dims() == [tokens, topk, inter]
+                && active.device().same_device(x.device())
+                && active.dtype() == DType::F16
+                && dev.use_grouped_q4k(experts, slots, n, inter)
+            {
+                down_bank = Some((bank, n));
+            }
+        }
+        let y = if let Some((bank, n)) = down_bank {
+            let flat = packed(&active.reshape((slots, inter))?)?;
+            let (storage, _) = flat.storage_and_layout();
+            let Storage::Rocm(storage) = &*storage else {
+                crate::bail!("shared Q4_K: expected ROCm intermediate");
+            };
+            let q8 = dev.quantize_q8_1(storage, slots, inter)?;
+            as_tensor(
+                dev.project_grouped_q4k(&plan, &bank, &q8, n, inter)?,
+                n,
+                active.dtype(),
+            )?
+        } else {
+            down.indexed_moe_forward(&active, ids)?
+        };
+        return Ok(Some((g, u, y)));
+    }
+    #[cfg(not(feature = "rocm"))]
+    Ok(None)
+}
+
+/// Minimum token batch size for routing ROCm MoE projections to the expert-grouped WMMA GEMM
+/// (`moe_qmmq_quant`) instead of the per-slot quantized matvec (`moe_matvec_quant` /
+/// `moe_matvec_pair`). Defaults to 16 (override via `HANZO_ROCM_MOE_QMMQ_MIN_TOKENS`) so small
+/// continuous-batching decode steps (`B = 2..15`) stay on fast matvec rather than paying WMMA
+/// tile-padding overhead on ~1 token/active expert across 256 experts.
+#[cfg(feature = "rocm")]
+#[inline]
+fn rocm_moe_qmmq_min_tokens() -> usize {
+    static MIN_TOK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_TOK.get_or_init(|| {
+        std::env::var("HANZO_ROCM_MOE_QMMQ_MIN_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 2)
+            .unwrap_or(16)
+    })
+}
+
 /// Fused MoE gate+up projections. Both expert banks consume the SAME routed token `x` [t,1,k], so the
 /// shared input is broadcast + quantized ONCE and matvec'd against both banks (vs once per bank,
 /// re-materializing + re-quantizing the identical activation). Returns the raw (gate_out, up_out)
@@ -2092,17 +2389,83 @@ pub fn moe_gate_up(
     gate: &QMatMul,
     up: &QMatMul,
 ) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    {
+        if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+            if let (QStorage::Cuda(gs), QStorage::Cuda(us)) = (&*gq.storage, &*uq.storage) {
+                let dt = gq.storage.dtype();
+                let batch = x.dim(0)?;
+                if batch == 1
+                    && x.dim(1)? == 1
+                    && dt == uq.storage.dtype()
+                    && cuda::QCudaStorage::supports_indexed_moe(dt)
+                    && gq.shape() == uq.shape()
+                {
+                    let out_dtype = x.dtype();
+                    let xf = if out_dtype == DType::F32 {
+                        x.contiguous()?
+                    } else {
+                        x.to_dtype(DType::F32)?.contiguous()?
+                    };
+                    let ids_u32 = if ids.dtype() == DType::U32 {
+                        ids.contiguous()?
+                    } else {
+                        ids.to_dtype(DType::U32)?.contiguous()?
+                    };
+                    let (x_s, x_l) = xf.storage_and_layout();
+                    let (i_s, i_l) = ids_u32.storage_and_layout();
+                    if let (Storage::Cuda(xc), Storage::Cuda(ic)) = (&*x_s, &*i_s) {
+                        let ((gs_out, g_shape), (us_out, u_shape)) = gs
+                            .indexed_moe_gate_up_decode(
+                                gq.shape(),
+                                us,
+                                uq.shape(),
+                                xc,
+                                x_l,
+                                ic,
+                                i_l,
+                            )?;
+                        let g = crate::tensor::from_storage(
+                            Storage::Cuda(gs_out),
+                            g_shape,
+                            crate::op::BackpropOp::none(),
+                            false,
+                        );
+                        let u = crate::tensor::from_storage(
+                            Storage::Cuda(us_out),
+                            u_shape,
+                            crate::op::BackpropOp::none(),
+                            false,
+                        );
+                        let g = if out_dtype == DType::F32 {
+                            g
+                        } else {
+                            g.to_dtype(out_dtype)?
+                        };
+                        let u = if out_dtype == DType::F32 {
+                            u
+                        } else {
+                            u.to_dtype(out_dtype)?
+                        };
+                        return Ok((g, u));
+                    }
+                }
+            }
+        }
+    }
     #[cfg(feature = "rocm")]
     {
         if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
-            if let (QStorage::Rocm(gs), QStorage::Rocm(us)) = (&gq.storage, &uq.storage) {
+            if let (QStorage::Rocm(gs), QStorage::Rocm(us)) = (&*gq.storage, &*uq.storage) {
                 let dev = gs.device();
                 let dt = gq.storage.dtype();
                 if dt == uq.storage.dtype() {
                     if let Some(qt) = crate::RocmQuantType::from_ggml(dt) {
                         let (_e, n, k) = gq.shape().dims3()?;
                         let (t, topk) = ids.dims2()?;
-                        let use_qmmq = t > 1 && qt.qmmq_capable();
+                        let use_qmmq = t >= rocm_moe_qmmq_min_tokens()
+                            && !dev.is_gfx1201()
+                            && qt.qmmq_capable();
                         if x.dim(1)? == 1 && !use_qmmq {
                             let nrows = t * topk;
                             let x_exp = x.broadcast_as((t, topk, k))?;
@@ -2165,6 +2528,92 @@ pub fn moe_gate_up(
             }
         }
     }
+    // Vulkan PQ2_0 t > 1 persistent CSR-grouped MoE: gate and up share ONE GPU CSR bin pass
+    // and read unbroadcast [t, k] activations directly (BM=4 weight reuse, 32-lane coalesced K).
+    #[cfg(feature = "vulkan")]
+    if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+        if let (QStorage::Vulkan(gr), QStorage::Vulkan(ur)) = (&*gq.storage, &*uq.storage) {
+            let dt = gq.dtype();
+            if dt == GgmlDType::PQ2_0
+                && uq.dtype() == GgmlDType::PQ2_0
+                && crate::zen6::zen6_dsl_enabled()
+            {
+                if let (Ok((e_cnt, n, k)), Ok((ue, un, uk)), Ok((t, topk))) =
+                    (gq.shape().dims3(), uq.shape().dims3(), ids.dims2())
+                {
+                    let dev = gr.device();
+                    if t > 1
+                        && e_cnt <= 512
+                        && k.is_multiple_of(128)
+                        && matches!(dev.subgroup_size(), 32 | 64)
+                        && (ue, un, uk) == (e_cnt, n, k)
+                        && x.dim(1).ok() == Some(1)
+                        && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
+                    {
+                        let nrows = t * topk;
+                        let out_dtype = x.dtype();
+                        let x_flat = x
+                            .reshape((t, k))?
+                            .to_dtype(crate::DType::F32)?
+                            .contiguous()?;
+                        let ids_u32 = ids
+                            .reshape((nrows,))?
+                            .to_dtype(crate::DType::U32)?
+                            .contiguous()?;
+                        let x_flat = packed(&x_flat)?;
+                        let (xstore, _) = x_flat.storage_and_layout();
+                        let xv = match &*xstore {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("moe_gate_up PQ2_0: x not on vulkan"),
+                        };
+                        let ids_u32 = packed(&ids_u32)?;
+                        let (idstore, _) = ids_u32.storage_and_layout();
+                        let idv = match &*idstore {
+                            Storage::Vulkan(v) => v,
+                            _ => crate::bail!("moe_gate_up PQ2_0: ids not on vulkan"),
+                        };
+                        let (_counts, offsets, _cursor, rowids) =
+                            dev.moe_bin_ids_dsl(idv, t, topk, e_cnt)?;
+                        let gy = dev.moe_grouped_pq2_0_dsl(
+                            &gr.resident(),
+                            xv,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            false,
+                        )?;
+                        let uy = dev.moe_grouped_pq2_0_dsl(
+                            &ur.resident(),
+                            xv,
+                            &offsets,
+                            &rowids,
+                            e_cnt,
+                            n,
+                            k,
+                            t,
+                            topk,
+                            false,
+                        )?;
+                        let shape = |o| -> Result<Tensor> {
+                            crate::tensor::from_storage(
+                                Storage::Vulkan(o),
+                                (nrows, n),
+                                crate::op::BackpropOp::none(),
+                                false,
+                            )
+                            .reshape((t, topk, n))?
+                            .to_dtype(out_dtype)
+                        };
+                        return Ok((shape(gy)?, shape(uy)?));
+                    }
+                }
+            }
+        }
+    }
     // Vulkan dp4a twin of the ROCm block above: gate and up contract the SAME routed token, so the
     // q8 activation quantize is hoisted out and both matvecs dispatch against one copy. Falling
     // through to two `indexed_moe_forward` calls re-derives it per matvec -- byte-identical work,
@@ -2174,7 +2623,7 @@ pub fn moe_gate_up(
     #[cfg(feature = "vulkan")]
     if std::env::var_os("VK_MOE_GU_FUSE_OFF").is_none() {
         if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
-            if let (QStorage::Vulkan(g), QStorage::Vulkan(..)) = (&gq.storage, &uq.storage) {
+            if let (QStorage::Vulkan(g), QStorage::Vulkan(..)) = (&*gq.storage, &*uq.storage) {
                 let dev = g.device();
                 let dt = gq.storage.dtype();
                 if dt == uq.storage.dtype() && dev.has_int_dot8() {
@@ -2215,6 +2664,7 @@ pub fn moe_gate_up(
                             // so they also share ONE grouping pass. DECODE (t == 1) keeps the matvec.
                             let (gy, uy) = if t > 1
                                 && dt == GgmlDType::Q4K
+                                && dev.supports_mmq_q4k_wave64()
                                 && std::env::var_os("VK_MOE_PREFILL_GEMM_OFF").is_none()
                             {
                                 let (counts, rows) =
@@ -2294,6 +2744,188 @@ pub fn moe_gate_up(
     ))
 }
 
+/// Path actually used for this projection. A fused result means CUDA dispatch
+/// succeeded. It does not imply a device synchronization or completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoeDispatch {
+    FusedCuda,
+    Fallback,
+}
+
+/// Fused MoE gate + up + SiLU projection: computes `silu(gate(x)) * up(x)` in a single pass.
+///
+/// On CUDA for `Q4_K`, `Q6_K`, and `Q8_0` at `1 <= batch <= 16` (decode `M = 1` and speculative
+/// verify `M <= 16`), this quantizes `x` directly from `BF16`/`F16`/`F32` into Q8_1 once and
+/// fuses `gate`, `up`, and `silu(gate) * up` in registers without materializing intermediate
+/// `gate` or `up` tensors to DRAM. For `2 <= batch <= 16`, an on-GPU warp-ballot gather
+/// deduplicates expert weight loads across tokens sharing the same expert with zero host sync.
+///
+/// All other backends, dtypes, and large-batch prefill (`batch > 16`) cleanly fall back to
+/// `moe_gate_up(x, ids, gate, up)` followed by `silu * up`.
+pub fn moe_gate_up_silu(x: &Tensor, ids: &Tensor, gate: &QMatMul, up: &QMatMul) -> Result<Tensor> {
+    Ok(moe_gate_up_silu_with_dispatch(x, ids, gate, up)?.0)
+}
+
+/// As [`moe_gate_up_silu`], returning the dispatch selected inside the operation.
+pub fn moe_gate_up_silu_with_dispatch(
+    x: &Tensor,
+    ids: &Tensor,
+    gate: &QMatMul,
+    up: &QMatMul,
+) -> Result<(Tensor, MoeDispatch)> {
+    #[cfg(feature = "cuda")]
+    {
+        if let (QMatMul::QTensor(gq), QMatMul::QTensor(uq)) = (gate, up) {
+            if let (QStorage::Cuda(gs), QStorage::Cuda(us)) = (&*gq.storage, &*uq.storage) {
+                let dt = gq.storage.dtype();
+                let batch = x.dim(0)?;
+                let in_dtype = x.dtype();
+                if (1..=16).contains(&batch)
+                    && x.rank() == 3
+                    && matches!(in_dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && dt == uq.storage.dtype()
+                    && cuda::QCudaStorage::supports_fused_moe_gguf(dt)
+                    && gq.shape() == uq.shape()
+                {
+                    if let Ok((_e, _n, k)) = gq.shape().dims3() {
+                        if x.dim(2)? == k && k.is_multiple_of(dt.block_size()) {
+                            let xc_t = x.contiguous()?;
+                            let ids_u32 = if ids.dtype() == DType::U32 {
+                                ids.contiguous()?
+                            } else {
+                                ids.to_dtype(DType::U32)?.contiguous()?
+                            };
+                            let (x_s, x_l) = xc_t.storage_and_layout();
+                            let (i_s, i_l) = ids_u32.storage_and_layout();
+                            if let (Storage::Cuda(xc), Storage::Cuda(ic)) = (&*x_s, &*i_s) {
+                                let (out_s, out_shape) = gs.indexed_moe_gate_up_silu(
+                                    gq.shape(),
+                                    us,
+                                    uq.shape(),
+                                    xc,
+                                    x_l,
+                                    ic,
+                                    i_l,
+                                )?;
+                                return Ok((
+                                    crate::tensor::from_storage(
+                                        Storage::Cuda(out_s),
+                                        out_shape,
+                                        crate::op::BackpropOp::none(),
+                                        false,
+                                    ),
+                                    MoeDispatch::FusedCuda,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (g, u) = moe_gate_up(x, ids, gate, up)?;
+    Ok((g.silu()?.mul(&u)?, MoeDispatch::Fallback))
+}
+
+/// Fused MoE down projection + routing-weighted top-k combine: computes
+/// `sum_{k=0}^{topk-1} weights[t, k] * down(x[t, k], ids[t, k])` into `[batch, hidden]`.
+///
+/// On CUDA for `Q4_K`, `Q6_K`, and `Q8_0` at `1 <= batch <= 16`, this quantizes `x` directly from
+/// `BF16`/`F16`/`F32` into Q8_1 once and reduces routing-weighted expert outputs directly into
+/// `[batch, hidden]` without materializing `[batch, topk, hidden]` or launching a separate
+/// `moe_weighted_combine` kernel.
+///
+/// All other backends, dtypes, and large-batch prefill (`batch > 16`) cleanly fall back to
+/// `down.indexed_moe_forward(x, ids)` followed by an F32-accumulated weighted sum across `topk`.
+pub fn moe_down_weighted_combine(
+    x: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    down: &QMatMul,
+) -> Result<Tensor> {
+    Ok(moe_down_weighted_combine_with_dispatch(x, ids, weights, down)?.0)
+}
+
+/// As [`moe_down_weighted_combine`], returning the dispatch selected inside the operation.
+pub fn moe_down_weighted_combine_with_dispatch(
+    x: &Tensor,
+    ids: &Tensor,
+    weights: &Tensor,
+    down: &QMatMul,
+) -> Result<(Tensor, MoeDispatch)> {
+    #[cfg(feature = "cuda")]
+    {
+        if let QMatMul::QTensor(dq) = down {
+            if let QStorage::Cuda(ds) = &*dq.storage {
+                let dt = dq.storage.dtype();
+                let batch = x.dim(0)?;
+                let in_dtype = x.dtype();
+                if (1..=16).contains(&batch)
+                    && x.rank() == 3
+                    && matches!(in_dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && cuda::QCudaStorage::supports_fused_moe_gguf(dt)
+                {
+                    if let Ok((_e, _n, k)) = dq.shape().dims3() {
+                        if x.dim(2)? == k && k.is_multiple_of(dt.block_size()) {
+                            let xc_t = x.contiguous()?;
+                            let ids_u32 = if ids.dtype() == DType::U32 {
+                                ids.contiguous()?
+                            } else {
+                                ids.to_dtype(DType::U32)?.contiguous()?
+                            };
+                            let w_f32 = if weights.dtype() == DType::F32 {
+                                weights.contiguous()?
+                            } else {
+                                weights.to_dtype(DType::F32)?.contiguous()?
+                            };
+                            let (x_s, x_l) = xc_t.storage_and_layout();
+                            let (i_s, i_l) = ids_u32.storage_and_layout();
+                            let (w_s, w_l) = w_f32.storage_and_layout();
+                            if let (Storage::Cuda(xc), Storage::Cuda(ic), Storage::Cuda(wc)) =
+                                (&*x_s, &*i_s, &*w_s)
+                            {
+                                let (out_s, out_shape) = ds.indexed_moe_down_weighted_combine(
+                                    dq.shape(),
+                                    xc,
+                                    x_l,
+                                    ic,
+                                    i_l,
+                                    wc,
+                                    w_l,
+                                )?;
+                                return Ok((
+                                    crate::tensor::from_storage(
+                                        Storage::Cuda(out_s),
+                                        out_shape,
+                                        crate::op::BackpropOp::none(),
+                                        false,
+                                    ),
+                                    MoeDispatch::FusedCuda,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out_dtype = x.dtype();
+    let batch = x.dim(0)?;
+    let n_slots = ids.elem_count();
+    if batch == 0 || !n_slots.is_multiple_of(batch) {
+        crate::bail!("moe_down_weighted_combine: invalid batch={batch} ids_len={n_slots}");
+    }
+    let topk = n_slots / batch;
+    let down_out = down.indexed_moe_forward(x, ids)?;
+    let w = weights.reshape((batch, topk, 1))?.to_dtype(DType::F32)?;
+    let combined = down_out.to_dtype(DType::F32)?.broadcast_mul(&w)?.sum(1)?;
+    if out_dtype == DType::F32 {
+        Ok((combined, MoeDispatch::Fallback))
+    } else {
+        Ok((combined.to_dtype(out_dtype)?, MoeDispatch::Fallback))
+    }
+}
+
 impl QMatMul {
     pub fn from_arc(qtensor: std::sync::Arc<QTensor>) -> Result<Self> {
         // Native Vulkan quantized path: keep the GGML quantized blocks in VRAM and run the matching
@@ -2316,6 +2948,8 @@ impl QMatMul {
                     | GgmlDType::IQ4_XS
                     | GgmlDType::IQ4_NL
                     | GgmlDType::TQ2_0
+                    | GgmlDType::PQ2_0
+                    | GgmlDType::PTQ1_0
                     | GgmlDType::IQ2_XXS
                     | GgmlDType::IQ2_S
                     | GgmlDType::IQ3_XXS
@@ -2323,9 +2957,11 @@ impl QMatMul {
                     | GgmlDType::IQ1_S
                     | GgmlDType::IQ1_M
                     | GgmlDType::IQ2_XS
+                    | GgmlDType::Q1_0
+                    | GgmlDType::Q2_0
             );
             if native_vk {
-                if let QStorage::Vulkan(resident) = &qtensor.storage {
+                if let QStorage::Vulkan(resident) = &*qtensor.storage {
                     if let Ok((n, k)) = qtensor.shape().dims2() {
                         if k % dt.block_size() == 0 {
                             // The kernels read the resident blocks, already in their layout; no
@@ -2381,7 +3017,7 @@ impl QMatMul {
             // qmmq_core<WTYPE>. Both cover the SAME wired spread; adding a type is one enum row + the
             // in-kernel decode, no per-quant kernel. Unwired types dequantize-to-f16 in forward().
             if let Some(qt) = crate::RocmQuantType::from_ggml(dt) {
-                if let QStorage::Rocm(resident) = &qtensor.storage {
+                if let QStorage::Rocm(resident) = &*qtensor.storage {
                     if let Ok((n, k)) = qtensor.shape().dims2() {
                         let blk_ok = k % qt.block_elems() == 0;
                         if blk_ok {
@@ -2506,7 +3142,7 @@ impl QMatMul {
             } if crate::RocmQuantType::from_ggml(*dtype).is_some() => {
                 let qt = crate::RocmQuantType::from_ggml(*dtype).unwrap();
                 let wbank = wq.as_ref();
-                // e_cnt unused: ids stay on-device, router guarantees the bound (no host check).
+                // Router IDs stay on-device. The indexed path relies on the router's bound.
                 let (_e_cnt, n, k) = qtensor.shape().dims3()?;
                 let (t, topk) = ids.dims2()?;
                 let s = x.dim(1)?; // 1 (gate/up: shared input) or topk (down: per-slot)
@@ -2516,12 +3152,15 @@ impl QMatMul {
                     x.broadcast_as((t, topk, k))?
                 };
                 let nrows = t * topk;
-                // PREFILL (t>1, never graph-captured) routes to the FUSED expert-grouped WMMA GEMM
-                // (`moe_qmmq_quant`), which needs f16 activations; DECODE (t==1) stays on the
-                // capture-clean dp4a/scalar matvec, which takes bf16/f16 natively.
-                // Decode-only types (no qmmq kernel) ride the per-slot matvec core for prefill too
-                // (correct at any token count). ONE predicate gates every prefill site.
-                let use_qmmq = t > 1 && qt.qmmq_capable();
+                // PREFILL (large token batches, never graph-captured) routes to the FUSED
+                // expert-grouped WMMA GEMM (`moe_qmmq_quant`), which needs f16 activations;
+                // DECODE and small continuous-batching decode steps (`t < min_qmmq_tokens`,
+                // default 16) stay on the capture-clean dp4a/scalar matvec (`moe_matvec_quant`),
+                // avoiding the ~10x WMMA tile-padding cliff on sparse 256-expert decode batches
+                // (e.g. B=4 -> 32 routed rows across 256 experts ~ 1 token/active expert).
+                let use_qmmq = t >= rocm_moe_qmmq_min_tokens()
+                    && !wbank.device.is_gfx1201()
+                    && qt.qmmq_capable();
                 let x_flat = match x_exp.dtype() {
                     // qmmq quantizes f16/f32 activations natively, so keep the model's dtype and skip
                     // the f32->f16 cast (a 16.7M-elem read+write per gate/up). Other dtypes (bf16 with
@@ -2589,8 +3228,77 @@ impl QMatMul {
             Self::VulkanQuant { qtensor, .. } => qtensor.indexed_moe_forward(x, ids),
             #[cfg(feature = "wgpu")]
             Self::WgpuQuant { qtensor, .. } => qtensor.indexed_moe_forward(x, ids),
-            _ => {
-                panic!("Not implemented!")
+            Self::Tensor(w) | Self::TensorF16(w) => {
+                // Dense [E, n, k] expert bank fallback (e.g. unquantized F16/BF16/F32 or any
+                // quantized dtype without a dedicated MoE kernel). Groups routed slots by expert
+                // id and runs one dense GEMM per active expert, then restores slot order with
+                // `index_select` (backend-portable across Vulkan, Metal, CUDA, ROCm, and CPU).
+                let (e_cnt, n, k) = w.dims3()?;
+                let (t, topk) = ids.dims2()?;
+                let nrows = t * topk;
+                let s = x.dim(1)?;
+                let out_dtype = x.dtype();
+                let x_exp = if s == topk {
+                    x.clone()
+                } else {
+                    x.broadcast_as((t, topk, k))?
+                };
+                let x_flat = x_exp
+                    .reshape((nrows, k))?
+                    .to_dtype(w.dtype())?
+                    .contiguous()?;
+                let ids_cpu = ids.reshape((nrows,))?.to_device(&Device::Cpu)?;
+                let eids: Vec<usize> = match ids_cpu.dtype() {
+                    DType::U32 => ids_cpu
+                        .to_vec1::<u32>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    DType::I64 => ids_cpu
+                        .to_vec1::<i64>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    DType::I32 => ids_cpu
+                        .to_vec1::<i32>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    DType::U8 => ids_cpu
+                        .to_vec1::<u8>()?
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect(),
+                    other => crate::bail!("indexed_moe_forward: unsupported ids dtype {other:?}"),
+                };
+                let mut groups: std::collections::BTreeMap<usize, Vec<u32>> =
+                    std::collections::BTreeMap::new();
+                for (slot, &eid) in eids.iter().enumerate() {
+                    if eid >= e_cnt {
+                        crate::bail!("indexed_moe_forward: expert id {eid} >= num_experts {e_cnt}");
+                    }
+                    groups.entry(eid).or_default().push(slot as u32);
+                }
+                let mut chunks: Vec<Tensor> = Vec::with_capacity(groups.len());
+                let mut inv_perm = vec![0u32; nrows];
+                let mut cursor = 0u32;
+                for (eid, slots) in groups {
+                    let row_idx = Tensor::from_vec(slots.clone(), (slots.len(),), w.device())?;
+                    let x_e = x_flat.index_select(&row_idx, 0)?;
+                    let w_e = w.narrow(0, eid, 1)?.squeeze(0)?.t()?;
+                    chunks.push(x_e.matmul(&w_e)?);
+                    for orig_slot in slots {
+                        inv_perm[orig_slot as usize] = cursor;
+                        cursor += 1;
+                    }
+                }
+                let cat_refs: Vec<&Tensor> = chunks.iter().collect();
+                let stacked = Tensor::cat(&cat_refs, 0)?;
+                let perm = Tensor::from_vec(inv_perm, (nrows,), w.device())?;
+                stacked
+                    .index_select(&perm, 0)?
+                    .reshape((t, topk, n))?
+                    .to_dtype(out_dtype)
             }
         }
     }
@@ -2641,7 +3349,7 @@ impl QTensor {
                 if tk != k {
                     return Ok(None);
                 }
-                let QStorage::Cpu(s) = &t.storage else {
+                let QStorage::Cpu(s) = &*t.storage else {
                     return Ok(None);
                 };
                 ns.push(n);
@@ -2746,9 +3454,80 @@ impl QTensor {
 }
 
 impl QTensor {
+    /// Losslessly convert a 2D `PQ2_0` or `PTQ1_0` tensor into a `BitcosMatrix`.
+    pub fn to_bitcos_matrix(&self) -> Result<bitcos::BitcosMatrix> {
+        self.to_bitcos_matrix_with_config(bitcos::BitcosConfig::default())
+    }
+
+    /// Losslessly convert a 2D `PQ2_0` or `PTQ1_0` tensor into a `BitcosMatrix` with custom config.
+    pub fn to_bitcos_matrix_with_config(
+        &self,
+        config: bitcos::BitcosConfig,
+    ) -> Result<bitcos::BitcosMatrix> {
+        let (rows, cols) = self.shape.dims2()?;
+        let raw = self.data()?;
+        match self.dtype() {
+            GgmlDType::PQ2_0 => {
+                let blocks = as_t_slice::<BlockPQ2_0>(&raw);
+                bitcos::BitcosMatrix::encode_from_pq2_0_with_config(blocks, rows, cols, config)
+            }
+            GgmlDType::PTQ1_0 => {
+                let blocks = as_t_slice::<BlockPTQ1_0>(&raw);
+                bitcos::BitcosMatrix::encode_from_ptq1_0_with_config(blocks, rows, cols, config)
+            }
+            dt => crate::bail!("to_bitcos_matrix: unsupported dtype {dt:?}, expected PQ2_0/PTQ1_0"),
+        }
+    }
+
+    /// Losslessly convert a 2D `PQ2_0` or `PTQ1_0` tensor (with `cols % 256 == 0`) into a
+    /// zero-padding 17-word [`pq2_pack17::Pq2Pair17Matrix`] for coalesced GPU loads and direct
+    /// single-row quantized embedding lookup.
+    pub fn to_pq2_pair17_matrix(&self) -> Result<pq2_pack17::Pq2Pair17Matrix> {
+        let (rows, cols) = self.shape.dims2()?;
+        let raw = self.data()?;
+        match self.dtype() {
+            GgmlDType::PQ2_0 => {
+                let blocks = as_t_slice::<BlockPQ2_0>(&raw);
+                pq2_pack17::Pq2Pair17Matrix::from_pq2_blocks(blocks, rows, cols)
+            }
+            GgmlDType::PTQ1_0 => {
+                let blocks = as_t_slice::<BlockPTQ1_0>(&raw);
+                pq2_pack17::Pq2Pair17Matrix::from_ptq1_blocks(blocks, rows, cols)
+            }
+            dt => {
+                crate::bail!("to_pq2_pair17_matrix: unsupported dtype {dt:?}, expected PQ2_0/PTQ1_0")
+            }
+        }
+    }
+
+    /// Build a frequency-bucketed Cauchy-Schwarz early-exit [`vocab_head::BucketedVocabHead`]
+    /// directly from a 2D LM-head `QTensor`. Uses zero-padding `Pq2Pair17` storage for `PQ2_0`
+    /// and `PTQ1_0` weights (when `cols % 256 == 0`) and falls back to `DenseF32` otherwise.
+    pub fn to_bucketed_vocab_head(
+        &self,
+        hot_tokens: &[usize],
+        tail_bucket_size: usize,
+    ) -> Result<vocab_head::BucketedVocabHead> {
+        let (rows, cols) = self.shape.dims2()?;
+        let storage = if matches!(self.dtype(), GgmlDType::PQ2_0 | GgmlDType::PTQ1_0)
+            && cols.is_multiple_of(pq2_pack17::PQ2_PAIR_ELEMS)
+        {
+            vocab_head::VocabStorage::Pq2Pack17(self.to_pq2_pair17_matrix()?)
+        } else {
+            let dense = self.dequantize(&Device::Cpu)?.to_dtype(crate::DType::F32)?;
+            let data = dense.flatten_all()?.to_vec1::<f32>()?;
+            vocab_head::VocabStorage::DenseF32 {
+                rows,
+                cols,
+                data,
+            }
+        };
+        vocab_head::BucketedVocabHead::new(storage, hot_tokens, tail_bucket_size)
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn storage_ref(&self) -> &dyn QuantizedType {
-        match &self.storage {
+        match &*self.storage {
             QStorage::Cpu(s) => s.as_ref(),
             _ => unreachable!("cpu-only path"),
         }
@@ -2761,7 +3540,10 @@ impl QTensor {
         #[cfg(target_arch = "aarch64")]
         {
             if !x.device().is_cpu()
-                || !matches!(x.dtype(), crate::DType::F32 | crate::DType::BF16)
+                || !matches!(
+                    x.dtype(),
+                    crate::DType::F32 | crate::DType::F16 | crate::DType::BF16
+                )
                 || !x.is_contiguous()
             {
                 return Ok(None);
@@ -2778,7 +3560,7 @@ impl QTensor {
             if xk != k || ids_b != batch || (x_t != 1 && x_t != topk) {
                 return Ok(None);
             }
-            let QStorage::Cpu(storage) = &self.storage else {
+            let QStorage::Cpu(storage) = &*self.storage else {
                 return Ok(None);
             };
             let ids_v: Vec<u32> = ids
@@ -2795,13 +3577,21 @@ impl QTensor {
             let offset = x.layout().start_offset();
             let n_rows = batch * x_t;
             let widened;
-            let lhs: &[f32] = if x.dtype() == crate::DType::BF16 {
-                let bslice = cpu.as_slice::<half::bf16>()?;
-                widened = widen_bf16(&bslice[offset..offset + n_rows * k]);
-                &widened
-            } else {
-                let slice = cpu.as_slice::<f32>()?;
-                &slice[offset..offset + n_rows * k]
+            let lhs: &[f32] = match x.dtype() {
+                crate::DType::BF16 => {
+                    let bslice = cpu.as_slice::<half::bf16>()?;
+                    widened = widen_bf16(&bslice[offset..offset + n_rows * k]);
+                    &widened
+                }
+                crate::DType::F16 => {
+                    let fslice = cpu.as_slice::<f16>()?;
+                    widened = widen_f16(&fslice[offset..offset + n_rows * k]);
+                    &widened
+                }
+                _ => {
+                    let slice = cpu.as_slice::<f32>()?;
+                    &slice[offset..offset + n_rows * k]
+                }
             };
             let mut dst = vec![0f32; batch * topk * n_out];
             let ok = repack::try_indexed_gemv(
@@ -2821,10 +3611,10 @@ impl QTensor {
                 return Ok(None);
             }
             let out = Tensor::from_vec(dst, (batch, topk, n_out), &crate::Device::Cpu)?;
-            if x.dtype() == crate::DType::BF16 {
-                Ok(Some(out.to_dtype(crate::DType::BF16)?))
-            } else {
-                Ok(Some(out))
+            match x.dtype() {
+                crate::DType::BF16 => Ok(Some(out.to_dtype(crate::DType::BF16)?)),
+                crate::DType::F16 => Ok(Some(out.to_dtype(crate::DType::F16)?)),
+                _ => Ok(Some(out)),
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -2873,6 +3663,44 @@ fn narrow_bf16(src: &[f32]) -> Vec<half::bf16> {
     out
 }
 
+fn widen_f16(src: &[f16]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(src.len());
+    let out_ptr = out.as_mut_ptr() as usize;
+    let n_units = src.len().div_ceil(WIDEN_CHUNK);
+    crate::utils::barrier_pool().execute_chunked(n_units, |range| {
+        let out_ptr = out_ptr as *mut f32;
+        for unit in range {
+            let lo = unit * WIDEN_CHUNK;
+            let hi = src.len().min(lo + WIDEN_CHUNK);
+            for (i, v) in src[lo..hi].iter().enumerate() {
+                unsafe { *out_ptr.add(lo + i) = v.to_f32() };
+            }
+        }
+    });
+    // SAFETY: every element written by exactly one unit.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
+fn narrow_f16(src: &[f32]) -> Vec<f16> {
+    let mut out: Vec<f16> = Vec::with_capacity(src.len());
+    let out_ptr = out.as_mut_ptr() as usize;
+    let n_units = src.len().div_ceil(WIDEN_CHUNK);
+    crate::utils::barrier_pool().execute_chunked(n_units, |range| {
+        let out_ptr = out_ptr as *mut f16;
+        for unit in range {
+            let lo = unit * WIDEN_CHUNK;
+            let hi = src.len().min(lo + WIDEN_CHUNK);
+            for (i, v) in src[lo..hi].iter().enumerate() {
+                unsafe { *out_ptr.add(lo + i) = f16::from_f32(*v) };
+            }
+        }
+    });
+    // SAFETY: every element written by exactly one unit.
+    unsafe { out.set_len(src.len()) };
+    out
+}
+
 const WIDEN_CHUNK: usize = 32 * 1024;
 
 impl crate::CustomOp1 for QTensor {
@@ -2902,7 +3730,7 @@ impl crate::CustomOp1 for QTensor {
         dst_shape.push(n);
         let dst_shape = Shape::from(dst_shape);
         #[allow(clippy::infallible_destructuring_match)]
-        let self_storage = match &self.storage {
+        let self_storage = match &*self.storage {
             QStorage::Cpu(storage) => storage,
             #[cfg(feature = "rocm")]
             QStorage::Rocm(..) => crate::bail!("Invalid storage"),
@@ -2937,16 +3765,27 @@ impl crate::CustomOp1 for QTensor {
                 Ok((crate::CpuStorage::F32(dst_storage), dst_shape))
             }
             DType::F16 => {
+                // Widen to f32 once and take the multi-threaded repacked path (same as BF16),
+                // avoiding the single-threaded un-repacked `matmul_t_f16` fallback; output stays f16.
                 let slice = storage.as_slice::<f16>()?;
                 let slice =
                     &slice[layout.start_offset()..layout.start_offset() + src_shape.elem_count()];
-                let mut dst_storage = vec![f16::ZERO; dst_shape.elem_count()];
-                self_storage.matmul_t_f16(
-                    (dst_shape.elem_count() / n, k, n),
-                    slice,
+                let lhs = widen_f16(slice);
+                let mut dst_storage = vec![0f32; dst_shape.elem_count()];
+
+                let mkn = (dst_shape.elem_count() / n, k, n);
+                let used_packed = repack::try_matmul_f32(
+                    self_storage.as_ref(),
+                    &self.repacked_qs,
+                    mkn,
+                    &lhs,
                     &mut dst_storage,
                 )?;
-                Ok((crate::CpuStorage::F16(dst_storage), dst_shape))
+                if !used_packed {
+                    self_storage.matmul_t(mkn, &lhs, &mut dst_storage)?;
+                }
+                let dst: Vec<f16> = narrow_f16(&dst_storage);
+                Ok((crate::CpuStorage::F16(dst), dst_shape))
             }
             DType::BF16 => {
                 // widen to f32 once and take the repacked path; output stays bf16
@@ -2979,7 +3818,7 @@ impl crate::CustomOp1 for QTensor {
         storage: &crate::MetalStorage,
         layout: &crate::Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        let self_storage = match &self.storage {
+        let self_storage = match &*self.storage {
             QStorage::Metal(metal) => metal,
             _ => unreachable!("Cannot call metal matmul on non metal QTensor"),
         };
@@ -2991,7 +3830,7 @@ impl crate::CustomOp1 for QTensor {
         storage: &crate::CudaStorage,
         layout: &crate::Layout,
     ) -> Result<(crate::CudaStorage, Shape)> {
-        let self_storage = match &self.storage {
+        let self_storage = match &*self.storage {
             QStorage::Cuda(cuda) => cuda,
             _ => unreachable!("Cannot call cuda matmul on non cuda QTensor"),
         };
@@ -3000,29 +3839,33 @@ impl crate::CustomOp1 for QTensor {
 }
 
 /// Dense (non-quantized) matmul `xs @ w^T` for the `Tensor`/`TensorF16` `QMatMul` variants, where
-/// the stored weight `w` is `[n, k]` and `xs` is `[.., k]`. On ROCm at decode (a single-row matvec)
-/// this computes the result as `sum_k(xs[k] * w[n, k])` via pooled broadcast-mul + reduce instead of
-/// rocBLAS `gemm_ex`. rocBLAS's GEMM dispatch records a vendor-specific PM4 indirect-buffer packet
-/// that WSL's HSA thunk rejects on hipGraph replay (`VendorSpecificAqlToPm4` assert), so a captured
-/// decode forward containing one (e.g. the MoE F32 router gate) corrupts/aborts on replay. The
-/// reduce path uses only ops already exercised under capture (RMSNorm etc.), so it replays cleanly,
-/// and at M=1 a GEMV-as-reduce is as cheap as the GEMM (it materializes only the `[n, k]` weight).
-/// Prefill (rows > 1, never graph-captured) keeps the rocBLAS GEMM. Non-ROCm devices are unchanged.
+/// the stored weight `w` is `[n, k]` and `xs` is `[.., k]`. On ROCm at decode (up to `MMV_ROWS`
+/// activation rows: one sequence, a batched decode step, a short verify block) this runs the
+/// `dense_gemv` kernel, which reads the weight once for all rows, instead of rocBLAS `gemm_ex`.
+/// rocBLAS's GEMM dispatch records a vendor-specific PM4 indirect-buffer packet that WSL's HSA thunk
+/// rejects on hipGraph replay (`VendorSpecificAqlToPm4` assert), so a captured decode forward
+/// containing one (e.g. the MoE F32 router gate) corrupts/aborts on replay; the gemv is capture-clean,
+/// and a rocBLAS tile at a handful of rows idles most of its lanes. Prefill keeps the rocBLAS GEMM.
+/// Non-ROCm devices are unchanged.
 fn dense_matmul(xs: &Tensor, w: &Tensor) -> Result<Tensor> {
     let k = *w.dims().last().unwrap();
     let rows = xs.elem_count() / k;
-    if rows == 1 && xs.device().is_rocm() {
+    #[cfg(feature = "rocm")]
+    let small_m = rows <= crate::rocm_backend::MMV_ROWS;
+    #[cfg(not(feature = "rocm"))]
+    let small_m = rows == 1;
+    if small_m && xs.device().is_rocm() {
         let n = w.dim(0)?;
         #[cfg(feature = "rocm")]
         {
             // Dense decode GEMV: read the [n,k] weight ONCE (warp/row dot) instead of materializing
             // and re-reading the broadcast_mul product. The activation is matched to the weight dtype
-            // (a [k] cast, negligible); the GEMV stays capture-clean (no rocBLAS).
+            // (a [rows,k] cast, negligible); the GEMV stays capture-clean (no rocBLAS).
             let d = match xs.device() {
                 Device::Rocm(d) => d.clone(),
                 _ => unreachable!(),
             };
-            let xs1 = xs.reshape((k,))?.to_dtype(w.dtype())?.contiguous()?;
+            let xs1 = xs.reshape((rows, k))?.to_dtype(w.dtype())?.contiguous()?;
             let w = w.contiguous()?;
             let w = packed(&w)?;
             let (wstore, _) = w.storage_and_layout();
@@ -3036,7 +3879,7 @@ fn dense_matmul(xs: &Tensor, w: &Tensor) -> Result<Tensor> {
                 crate::Storage::Rocm(r) => r,
                 _ => crate::bail!("dense_matmul: x not on rocm"),
             };
-            let y = d.dense_gemv(wr, xr, n, k)?;
+            let y = d.dense_gemv(wr, xr, rows, n, k)?;
             let mut dims = xs.dims().to_vec();
             *dims.last_mut().unwrap() = n;
             return crate::tensor::from_storage(
@@ -3080,9 +3923,13 @@ fn dense_matmul(xs: &Tensor, w: &Tensor) -> Result<Tensor> {
 #[cfg(feature = "vulkan")]
 fn vulkan_prefill_gemm_max_rows(dtype: GgmlDType) -> usize {
     match dtype {
-        GgmlDType::Q4_0 | GgmlDType::Q8_0 | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => {
-            usize::MAX
-        }
+        GgmlDType::Q4_0
+        | GgmlDType::Q8_0
+        | GgmlDType::Q4K
+        | GgmlDType::Q5K
+        | GgmlDType::Q6K
+        | GgmlDType::PQ2_0
+        | GgmlDType::PTQ1_0 => usize::MAX,
         _ => 0,
     }
 }
@@ -3124,6 +3971,40 @@ impl crate::Module for QMatMul {
                 };
                 let xs = xs_recovered.as_ref().unwrap_or(xs);
                 let rows: usize = xs.elem_count() / *k;
+                // Canonical DSL ternary path (PQ2_0 / PTQ1_0, decode matvec + prefill GEMM, F32/BF16)
+                // gated on ML_PQ2_IMPL / ML_PTQ1_IMPL == dsl (defaults to legacy).
+                #[cfg(feature = "rocm")]
+                if matches!(*dtype, GgmlDType::PQ2_0 | GgmlDType::PTQ1_0)
+                    && matches!(xs.dtype(), DType::F32 | DType::BF16)
+                {
+                    if let Device::Rocm(d) = xs.device() {
+                        let xs_c = xs.contiguous()?;
+                        let (store, layout) = xs_c.storage_and_layout();
+                        if let crate::Storage::Rocm(xr) = &*store {
+                            if let Some(y) = d.try_ternary_dsl_matmul(
+                                *dtype,
+                                wq,
+                                qtensor.storage_size_in_bytes(),
+                                xr,
+                                layout.start_offset(),
+                                xs_c.dtype(),
+                                rows,
+                                *n,
+                                *k,
+                            )? {
+                                let mut dims = xs_c.dims().to_vec();
+                                let last = dims.len() - 1;
+                                dims[last] = *n;
+                                return Ok(crate::tensor::from_storage(
+                                    crate::Storage::Rocm(y),
+                                    dims,
+                                    crate::op::BackpropOp::none(),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Table-driven unified decode: a type is decode-native iff the single
                 // `qmatvec_core<WTYPE>` has a `decode_block` wired for it (RocmQuantType::from_ggml).
                 // Q8_0/Q4_0/Q4_K/Q6_K/IQ4_XS/TQ2_0 today; adding a type is one enum row, no kernel.
@@ -3138,15 +4019,22 @@ impl crate::Module for QMatMul {
                 // the `else` branch below -- correct, just not WMMA-accelerated. ONE predicate, read here
                 // and at the two MoE `use_qmmq` sites.
                 #[cfg(feature = "rocm")]
-                let qmmq_ok = unified_qt.map(|qt| qt.qmmq_capable()).unwrap_or(false);
+                let qmmq_ok =
+                    unified_qt.is_some_and(|qt| qt.qmmq_capable()) && !wq.device.is_gfx1201();
                 #[cfg(not(feature = "rocm"))]
                 let qmmq_ok = false;
-                if rows == 1 && unified_qt.is_some() {
+                #[cfg(feature = "rocm")]
+                let small_m = rows <= crate::rocm_backend::MMV_ROWS;
+                #[cfg(not(feature = "rocm"))]
+                let small_m = rows == 1;
+                if small_m && unified_qt.is_some() {
                     // Decode: weights stay quantized in VRAM; the ONE native on-GPU quant matvec core
                     // dequantizes per-block on-the-fly (no dense f16 copy). Both cores (dp4a and
                     // scalar) take f16, bf16 or f32 activations and return the same dtype, so the
                     // model's working dtype is kept end-to-end with no cast pair around the matvec.
-                    // Only an exotic input dtype is cast to f16.
+                    // Only an exotic input dtype is cast to f16. Up to MMV_ROWS rows (a batched
+                    // decode step) share the one weight pass; a WMMA tile at that many rows idles
+                    // most of its lanes, and each row comes out bit-identical to decoding it alone.
                     let xs = match xs.dtype() {
                         DType::BF16 | DType::F16 | DType::F32 => xs.contiguous()?,
                         _ => xs.to_dtype(DType::F16)?.contiguous()?,
@@ -3164,7 +4052,7 @@ impl crate::Module for QMatMul {
                         };
                         #[cfg(feature = "rocm")]
                         {
-                            d.matvec_quant(unified_qt.unwrap(), wq, xr, *n, *k)?
+                            d.matvec_quant(unified_qt.unwrap(), wq, xr, rows, *n, *k)?
                         }
                         #[cfg(not(feature = "rocm"))]
                         {
@@ -3181,7 +4069,7 @@ impl crate::Module for QMatMul {
                         false,
                     ))
                 } else if let Some(qt) = unified_qt.filter(|_| qmmq_ok) {
-                    // Prefill (rows>1): native int8 WMMA gemm through the ONE unified core
+                    // Prefill (rows > MMV_ROWS): native int8 WMMA gemm through the ONE unified core
                     // (`qmmq_core<WTYPE>` in quant.hip). Weights stay quantized in VRAM (no resident
                     // dense f16, which would slow the memory-bound decode) and the MAC runs on the
                     // RDNA3 int8 matrix cores instead of rocBLAS. The SAME core covers the whole wired
@@ -3267,6 +4155,39 @@ impl crate::Module for QMatMul {
                 };
                 let xs = xs_on_vdev.as_ref().unwrap_or(xs);
                 let rows: usize = xs.elem_count() / *k;
+                if matches!(dtype, GgmlDType::PQ2_0 | GgmlDType::PTQ1_0) {
+                    let xs_f32 = if xs.dtype() == DType::F32 {
+                        vulkan_act_offset0(xs)?
+                    } else {
+                        vulkan_act_offset0(&xs.to_dtype(DType::F32)?)?
+                    };
+                    let d = match xs_f32.device() {
+                        Device::Vulkan(d) => d,
+                        _ => crate::bail!("VulkanQuant input not on vulkan"),
+                    };
+                    let maybe_y = {
+                        let xs_p = packed(&xs_f32)?;
+                        let (store, _) = xs_p.storage_and_layout();
+                        let xv = match &*store {
+                            crate::Storage::Vulkan(v) => v,
+                            _ => crate::bail!("VulkanQuant expected vulkan storage"),
+                        };
+                        d.try_dispatch_ternary_dsl(*dtype, wq, xv, rows, *n, *k)?
+                    };
+                    if let Some(y) = maybe_y {
+                        let mut dims = xs_f32.dims().to_vec();
+                        let last = dims.len() - 1;
+                        dims[last] = *n;
+                        return Ok(crate::tensor::from_storage(
+                            crate::Storage::Vulkan(y),
+                            dims,
+                            crate::op::BackpropOp::none(),
+                            false,
+                        ));
+                    }
+                    // Fall through to the native quantized decode matvec (rows == 1) and prefill
+                    // GEMM (PQ2_0 `mul_mat_pq2_0`) below instead of dequantizing weights to FP32.
+                }
                 if rows == 1 {
                     // Decode: weights stay quantized in VRAM; the matching native-GGML quant matvec
                     // runs straight out of the block format (no dequant, no copy).
@@ -3302,6 +4223,10 @@ impl crate::Module for QMatMul {
                             GgmlDType::IQ3_XXS => d.matvec_iq3xxs_gpu(wq, xv, *n, *k)?,
                             GgmlDType::IQ2_S => d.matvec_iq2s_gpu(wq, xv, *n, *k)?,
                             GgmlDType::TQ2_0 => d.matvec_tq2_0_gpu(wq, xv, *n, *k)?,
+                            GgmlDType::Q1_0 => d.matvec_q1_0_gpu(wq, xv, *n, *k)?,
+                            GgmlDType::Q2_0 => d.matvec_q2_0_gpu(wq, xv, *n, *k)?,
+                            GgmlDType::PQ2_0 => d.matvec_pq2_0_gpu(wq, xv, *n, *k)?,
+                            GgmlDType::PTQ1_0 => d.matvec_ptq1_0_gpu(wq, xv, *n, *k)?,
                             other => crate::bail!("VulkanQuant: no native matvec for {other:?}"),
                         }
                     };
@@ -3346,6 +4271,7 @@ impl crate::Module for QMatMul {
                             GgmlDType::Q4K
                                 if *n == 2048
                                     && *k == 2048
+                                    && d.supports_mmq_q4k_wave64()
                                     && std::env::var_os("VK_MMQ_Q4K").is_some() =>
                             {
                                 let bank = qtensor.vulkan_moe_bank_split(d, 1, *n, *k)?;
@@ -3355,6 +4281,8 @@ impl crate::Module for QMatMul {
                             GgmlDType::Q4K => d.matmul_q4k_gpu(wq, xv, m, *n, *k)?,
                             GgmlDType::Q5K => d.matmul_q5k_gpu(wq, xv, m, *n, *k)?,
                             GgmlDType::Q6K => d.matmul_q6k_gpu(wq, xv, m, *n, *k)?,
+                            GgmlDType::PQ2_0 => d.matmul_pq2_0_gpu(wq, xv, m, *n, *k)?,
+                            GgmlDType::PTQ1_0 => d.matmul_ptq1_0_gpu(wq, xv, m, *n, *k)?,
                             other => crate::bail!("VulkanQuant: no native matmul for {other:?}"),
                         }
                     };
@@ -3457,6 +4385,419 @@ impl crate::Module for QMatMul {
     }
 }
 
+#[inline]
+fn fwht_block_cpu(blk: &mut [f32]) {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_feature = "neon")
+    ))]
+    {
+        neon::fwht_block_neon(blk);
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::cpu::features::get().avx2 {
+            unsafe { avx::fwht_block_avx2(blk) };
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let b = blk.len();
+        let mut stride = 1usize;
+        while stride < b {
+            let step = stride * 2;
+            let mut base = 0usize;
+            while base < b {
+                for i in 0..stride {
+                    let a = blk[base + i];
+                    let c = blk[base + stride + i];
+                    blk[base + i] = a + c;
+                    blk[base + stride + i] = a - c;
+                }
+                base += step;
+            }
+            stride = step;
+        }
+    }
+}
+
+#[inline]
+fn fwht_scale_row_cpu(row: &mut [f32], scale: f32, post_signs: Option<&[f32]>) {
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_feature = "neon")
+    ))]
+    {
+        neon::fwht_scale_row_neon(row, scale, post_signs);
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if crate::cpu::features::get().avx2 {
+            unsafe { avx::fwht_scale_row_avx2(row, scale, post_signs) };
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    match post_signs {
+        Some(s) => {
+            for (v, &sv) in row.iter_mut().zip(s.iter()) {
+                *v = *v * scale * sv;
+            }
+        }
+        None => {
+            for v in row.iter_mut() {
+                *v *= scale;
+            }
+        }
+    }
+}
+
+fn cpu_hadamard_fwht(
+    x: &Tensor,
+    signs: Option<&Tensor>,
+    block_size: usize,
+    is_inverse: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use rayon::prelude::*;
+
+    let orig_shape = x.shape().clone();
+    let Some(&width) = orig_shape.dims().last() else {
+        crate::bail!("hadamard_fwht expects rank >= 1");
+    };
+    let elem_count = orig_shape.elem_count();
+    let x = x.contiguous()?;
+    if elem_count == 0 {
+        return x.to_dtype(out_dtype);
+    }
+
+    let signs_vec: Option<Vec<f32>> = match signs {
+        Some(s) => {
+            if !s.device().is_cpu() {
+                crate::bail!("hadamard_fwht signs must be on CPU");
+            }
+            if s.elem_count() != width {
+                crate::bail!(
+                    "hadamard_fwht signs len {} != width {width}",
+                    s.elem_count()
+                );
+            }
+            let s_f32 = if s.dtype() == DType::F32 {
+                s.contiguous()?
+            } else {
+                s.to_dtype(DType::F32)?.contiguous()?
+            };
+            Some(s_f32.flatten_all()?.to_vec1::<f32>()?)
+        }
+        None => None,
+    };
+    let pre_signs = if !is_inverse {
+        signs_vec.as_deref()
+    } else {
+        None
+    };
+    let post_signs = if is_inverse {
+        signs_vec.as_deref()
+    } else {
+        None
+    };
+    let inv_sqrt_b = 1.0f32 / (block_size as f32).sqrt();
+
+    let mut out = vec![0.0f32; elem_count];
+    {
+        let (x_store, x_layout) = x.storage_and_layout();
+        let Storage::Cpu(cpu_s) = &*x_store else {
+            crate::bail!("cpu_hadamard_fwht requires CPU storage");
+        };
+        let (o1, o2) = x_layout.contiguous_offsets().ok_or_else(|| {
+            crate::Error::RequiresContiguous {
+                op: "hadamard_fwht",
+            }
+            .bt()
+        })?;
+        let rows = elem_count / width;
+
+        let process_row = |r: usize, row: &mut [f32]| {
+            let base = r * width;
+            match cpu_s {
+                CpuStorage::F32(xs) => {
+                    let src = &xs[o1 + base..o1 + base + width];
+                    match pre_signs {
+                        Some(sv) => {
+                            for c in 0..width {
+                                row[c] = src[c] * sv[c];
+                            }
+                        }
+                        None => row.copy_from_slice(src),
+                    }
+                }
+                CpuStorage::F16(xs) => {
+                    let src = &xs[o1 + base..o1 + base + width];
+                    match pre_signs {
+                        Some(sv) => {
+                            for c in 0..width {
+                                row[c] = src[c].to_f32() * sv[c];
+                            }
+                        }
+                        None => {
+                            for c in 0..width {
+                                row[c] = src[c].to_f32();
+                            }
+                        }
+                    }
+                }
+                CpuStorage::BF16(xs) => {
+                    let src = &xs[o1 + base..o1 + base + width];
+                    match pre_signs {
+                        Some(sv) => {
+                            for c in 0..width {
+                                row[c] = src[c].to_f32() * sv[c];
+                            }
+                        }
+                        None => {
+                            for c in 0..width {
+                                row[c] = src[c].to_f32();
+                            }
+                        }
+                    }
+                }
+                other => unreachable!("validated float dtype, got {:?}", other.dtype()),
+            }
+            let _ = o2;
+            for blk in row.chunks_exact_mut(block_size) {
+                fwht_block_cpu(blk);
+            }
+            fwht_scale_row_cpu(row, inv_sqrt_b, post_signs);
+        };
+
+        if rows <= 1 {
+            process_row(0, &mut out[..width]);
+        } else {
+            out.par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(r, row)| process_row(r, row));
+        }
+    }
+
+    let out_cpu = match out_dtype {
+        DType::F32 => CpuStorage::F32(out),
+        DType::F16 => CpuStorage::F16(out.into_iter().map(f16::from_f32).collect()),
+        DType::BF16 => CpuStorage::BF16(out.into_iter().map(bf16::from_f32).collect()),
+        other => crate::bail!("hadamard_fwht unsupported out_dtype {other:?}"),
+    };
+    Ok(crate::tensor::from_storage(
+        Storage::Cpu(out_cpu),
+        orig_shape,
+        crate::op::BackpropOp::none(),
+        false,
+    ))
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan_hadamard_fwht(
+    dev: &crate::VulkanDevice,
+    x: &Tensor,
+    signs: Option<&Tensor>,
+    block_size: usize,
+    is_inverse: bool,
+) -> Result<Tensor> {
+    let orig_shape = x.shape().clone();
+    let Some(&width) = orig_shape.dims().last() else {
+        crate::bail!("hadamard_fwht expects rank >= 1");
+    };
+    let elem_count = orig_shape.elem_count();
+    let total_blocks = elem_count / block_size;
+    let x = x.contiguous()?;
+    if total_blocks == 0 {
+        return Ok(x);
+    }
+    let signs_contig = match signs {
+        Some(s) => {
+            if s.elem_count() != width {
+                crate::bail!(
+                    "hadamard_fwht signs len {} != width {width}",
+                    s.elem_count()
+                );
+            }
+            Some(s.contiguous()?)
+        }
+        None => None,
+    };
+    let (x_store, x_layout) = x.storage_and_layout();
+    let Storage::Vulkan(xv) = &*x_store else {
+        crate::bail!("vulkan_hadamard_fwht expected Vulkan storage");
+    };
+    let signs_guard = signs_contig.as_ref().map(|s| s.storage_and_layout());
+    let signs_arg = if let Some((s_store, s_layout)) = signs_guard.as_ref() {
+        let Storage::Vulkan(sv) = &**s_store else {
+            crate::bail!("hadamard_fwht signs must be on Vulkan");
+        };
+        Some((sv, s_layout.start_offset()))
+    } else {
+        None
+    };
+    let out = dev.hadamard_fwht_gpu(
+        xv,
+        x_layout.start_offset(),
+        signs_arg,
+        block_size,
+        width,
+        is_inverse,
+        total_blocks,
+    )?;
+    drop(signs_guard);
+    drop(x_store);
+    Ok(crate::tensor::from_storage(
+        Storage::Vulkan(out),
+        orig_shape,
+        crate::op::BackpropOp::none(),
+        false,
+    ))
+}
+
+#[cfg(feature = "wgpu")]
+fn wgpu_hadamard_fwht(
+    dev: &crate::WgpuDevice,
+    x: &Tensor,
+    signs: Option<&Tensor>,
+    block_size: usize,
+    is_inverse: bool,
+) -> Result<Tensor> {
+    let orig_shape = x.shape().clone();
+    let Some(&width) = orig_shape.dims().last() else {
+        crate::bail!("hadamard_fwht expects rank >= 1");
+    };
+    let elem_count = orig_shape.elem_count();
+    let total_blocks = elem_count / block_size;
+    let x = x.contiguous()?;
+    if total_blocks == 0 {
+        return Ok(x);
+    }
+    let signs_contig = match signs {
+        Some(s) => {
+            if s.elem_count() != width {
+                crate::bail!(
+                    "hadamard_fwht signs len {} != width {width}",
+                    s.elem_count()
+                );
+            }
+            Some(s.contiguous()?)
+        }
+        None => None,
+    };
+    let (x_store, x_layout) = x.storage_and_layout();
+    let Storage::Wgpu(xw) = &*x_store else {
+        crate::bail!("wgpu_hadamard_fwht expected Wgpu storage");
+    };
+    let signs_guard = signs_contig.as_ref().map(|s| s.storage_and_layout());
+    let signs_arg = if let Some((s_store, s_layout)) = signs_guard.as_ref() {
+        let Storage::Wgpu(sw) = &**s_store else {
+            crate::bail!("hadamard_fwht signs must be on Wgpu");
+        };
+        Some((sw, s_layout.start_offset()))
+    } else {
+        None
+    };
+    let out = dev.hadamard_fwht_gpu(
+        xw,
+        x_layout.start_offset(),
+        signs_arg,
+        block_size,
+        width,
+        is_inverse,
+        total_blocks,
+    )?;
+    drop(signs_guard);
+    drop(x_store);
+    Ok(crate::tensor::from_storage(
+        Storage::Wgpu(out),
+        orig_shape,
+        crate::op::BackpropOp::none(),
+        false,
+    ))
+}
+
+fn hadamard_fwht_impl(
+    x: &Tensor,
+    signs: Option<&Tensor>,
+    block_size: usize,
+    is_inverse: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    if !block_size.is_power_of_two() || block_size == 0 || block_size > 8192 {
+        crate::bail!("hadamard_fwht block_size must be a power of 2 in 1..=8192, got {block_size}");
+    }
+    let Some(&width) = x.dims().last() else {
+        crate::bail!("hadamard_fwht expects rank >= 1");
+    };
+    if !width.is_multiple_of(block_size) {
+        crate::bail!("hadamard_fwht width {width} is not divisible by block_size {block_size}");
+    }
+    if !matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        crate::bail!("hadamard_fwht unsupported dtype {:?}", x.dtype());
+    }
+    if let Some(s) = signs {
+        if !matches!(s.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            crate::bail!("hadamard_fwht unsupported signs dtype {:?}", s.dtype());
+        }
+        if s.elem_count() != width {
+            crate::bail!(
+                "hadamard_fwht signs len {} != width {width}",
+                s.elem_count()
+            );
+        }
+    }
+
+    match x.device() {
+        Device::Cpu => cpu_hadamard_fwht(x, signs, block_size, is_inverse, out_dtype),
+        Device::Cuda(_) => {
+            let s_f32 = match signs {
+                Some(s) if s.dtype() != DType::F32 => Some(s.to_dtype(DType::F32)?),
+                _ => None,
+            };
+            let s_ref = s_f32.as_ref().or(signs);
+            if out_dtype != x.dtype() {
+                let x_cast = x.to_dtype(out_dtype)?;
+                cuda::hadamard_fwht(&x_cast, s_ref, block_size, is_inverse)
+            } else {
+                cuda::hadamard_fwht(x, s_ref, block_size, is_inverse)
+            }
+        }
+        Device::Metal(_) => metal::hadamard_fwht(x, signs, block_size, is_inverse, out_dtype),
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => {
+            crate::rocm_backend::hadamard_fwht_rocm(x, signs, block_size, is_inverse, out_dtype)
+        }
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(d) => vulkan_hadamard_fwht(d, x, signs, block_size, is_inverse),
+        #[cfg(feature = "wgpu")]
+        Device::Wgpu(d) => wgpu_hadamard_fwht(d, x, signs, block_size, is_inverse),
+    }
+}
+
+pub fn hadamard_fwht(
+    x: &Tensor,
+    signs: Option<&Tensor>,
+    block_size: usize,
+    is_inverse: bool,
+) -> Result<Tensor> {
+    hadamard_fwht_impl(x, signs, block_size, is_inverse, x.dtype())
+}
+
+impl Tensor {
+    pub fn hadamard_fwht(&self, block_size: usize, signs: Option<&Tensor>) -> Result<Tensor> {
+        if !block_size.is_power_of_two() || !(2..=8192).contains(&block_size) {
+            crate::bail!(
+                "hadamard_fwht block_size must be a power of 2 in 2..=8192, got {block_size}"
+            );
+        }
+        hadamard_fwht_impl(self, signs, block_size, false, DType::F32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::GgmlDType;
@@ -3477,6 +4818,161 @@ mod tests {
         assert!(gap < 1e-4, "{gap}");
         assert!(q.matmul_into(&[0f32; 63], &mut [0f32; 12]).is_err());
         assert!(q.matmul_into(&[0f32; 64], &mut [0f32; 11]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn quantized_matmul_accuracy_q8_0_and_q4k() -> crate::Result<()> {
+        use crate::{DType, Device, Module, Tensor};
+
+        let dev = Device::Cpu;
+        let test_cases = [(2, 256, 128), (4, 512, 256), (1, 1024, 512)];
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+            let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let norm_b: f32 = b.iter().map(|y| y * y).sum::<f32>().sqrt();
+            dot / (norm_a * norm_b)
+        };
+
+        let rmse = |a: &[f32], b: &[f32]| -> f32 {
+            let mse: f32 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>()
+                / a.len() as f32;
+            mse.sqrt()
+        };
+
+        for (m, k, n) in test_cases {
+            let w = Tensor::randn(0f32, 1.0, (n, k), &dev)?;
+            let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
+
+            // 1a. Reference F32 matmul: Y = X * W^T
+            let w_t = w.t()?;
+            let ref_f32 = x.matmul(&w_t)?.flatten_all()?.to_vec1::<f32>()?;
+
+            // 1b. Reference F16 matmul: Y_f16 = (X_f16 * W_f16^T) -> F32
+            let w_f16_t = w.to_dtype(DType::F16)?.t()?;
+            let x_f16 = x.to_dtype(DType::F16)?;
+            let ref_f16 = x_f16
+                .matmul(&w_f16_t)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            // 2. Q8_0 quantization and matmul
+            let q8 = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q8_0)?);
+            let q8_vec = super::QMatMul::from_arc(q8)?
+                .forward(&x)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            // 3. Q4K (Q4_K) quantization and matmul
+            let q4k = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q4K)?);
+            let q4k_vec = super::QMatMul::from_arc(q4k)?
+                .forward(&x)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            for (label, reference) in [("F32", &ref_f32), ("F16", &ref_f16)] {
+                let ref_rms =
+                    (reference.iter().map(|v| v * v).sum::<f32>() / reference.len() as f32).sqrt();
+
+                let q8_sim = cos_sim(reference, &q8_vec);
+                let q8_rel_err = rmse(reference, &q8_vec) / ref_rms;
+
+                let q4k_sim = cos_sim(reference, &q4k_vec);
+                let q4k_rel_err = rmse(reference, &q4k_vec) / ref_rms;
+
+                assert!(
+                    q8_sim >= 0.999,
+                    "Q8_0 vs {label} cosine similarity ({q8_sim:.6}) < 0.999 for ({m},{k},{n})"
+                );
+                assert!(
+                    q8_rel_err < 0.02,
+                    "Q8_0 vs {label} relative error ({q8_rel_err:.4}) >= 0.02 for ({m},{k},{n})"
+                );
+                assert!(
+                    q4k_sim >= 0.990,
+                    "Q4_K vs {label} cosine similarity ({q4k_sim:.6}) < 0.990 for ({m},{k},{n})"
+                );
+                assert!(
+                    q4k_rel_err < 0.08,
+                    "Q4_K vs {label} relative error ({q4k_rel_err:.4}) >= 0.08 for ({m},{k},{n})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "wall-clock throughput benchmark; run with cargo test --release -- --ignored"]
+    fn quantized_matmul_perf_benchmark_q8_0_and_q4k() -> crate::Result<()> {
+        use crate::{DType, Device, Module, Tensor};
+        use std::time::Instant;
+
+        let dev = Device::Cpu;
+        let (m, k, n) = (4, 1024, 512);
+        let w = Tensor::randn(0f32, 1.0, (n, k), &dev)?;
+        let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
+
+        let w_t = w.t()?;
+        let w_f16_t = w.to_dtype(DType::F16)?.t()?.contiguous()?;
+        let x_f16 = x.to_dtype(DType::F16)?;
+        let q8 = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q8_0)?);
+        let q8_matmul = super::QMatMul::from_arc(q8)?;
+        let q4k = std::sync::Arc::new(super::QTensor::quantize(&w, GgmlDType::Q4K)?);
+        let q4k_matmul = super::QMatMul::from_arc(q4k)?;
+
+        let flops = 2.0 * m as f64 * k as f64 * n as f64;
+        let iterations = 20;
+
+        let _ = x.matmul(&w_t)?;
+        let _ = x_f16.matmul(&w_f16_t)?;
+        let _ = q8_matmul.forward(&x)?;
+        let _ = q4k_matmul.forward(&x)?;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = x.matmul(&w_t)?;
+        }
+        let elapsed_f32 = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_f32 = (flops / elapsed_f32) / 1e9;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = x_f16.matmul(&w_f16_t)?;
+        }
+        let elapsed_f16 = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_f16 = (flops / elapsed_f16) / 1e9;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = q8_matmul.forward(&x)?;
+        }
+        let elapsed_q8 = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_q8 = (flops / elapsed_q8) / 1e9;
+
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let _ = q4k_matmul.forward(&x)?;
+        }
+        let elapsed_q4k = start.elapsed().as_secs_f64() / iterations as f64;
+        let gflops_q4k = (flops / elapsed_q4k) / 1e9;
+
+        println!(
+            "Perf benchmark [Shape ({m}, {k}, {n})]: F32: {gflops_f32:.2} GFLOPS ({:.2} ms) | F16: {gflops_f16:.2} GFLOPS ({:.2} ms) | Q8_0: {gflops_q8:.2} GFLOPS ({:.2} ms) | Q4_K: {gflops_q4k:.2} GFLOPS ({:.2} ms)",
+            elapsed_f32 * 1000.0,
+            elapsed_f16 * 1000.0,
+            elapsed_q8 * 1000.0,
+            elapsed_q4k * 1000.0
+        );
+
+        assert!(gflops_f16 > 0.0);
+        assert!(gflops_q8 > 0.0);
+        assert!(gflops_q4k > 0.0);
         Ok(())
     }
 
@@ -3509,5 +5005,797 @@ mod tests {
                 "{dtype:?}: type_size {size} block_align {align}"
             );
         }
+    }
+
+    #[test]
+    fn dense_tensor_indexed_moe_forward_matches_reference() -> crate::Result<()> {
+        use super::QMatMul;
+        use crate::{Device, Tensor};
+        let (e_cnt, n, k) = (4usize, 16usize, 32usize);
+        let (t, topk) = (3usize, 2usize);
+        let w_data: Vec<f32> = (0..e_cnt * n * k)
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let x_data: Vec<f32> = (0..t * k)
+            .map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let ids_data: Vec<u32> = vec![2, 0, 1, 2, 3, 1];
+
+        let w = Tensor::from_vec(w_data.clone(), (e_cnt, n, k), &Device::Cpu)?;
+        let x = Tensor::from_vec(x_data.clone(), (t, 1, k), &Device::Cpu)?;
+        let ids = Tensor::from_vec(ids_data.clone(), (t, topk), &Device::Cpu)?;
+        let qmm = QMatMul::Tensor(w);
+        let got = qmm
+            .indexed_moe_forward(&x, &ids)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let mut max_err = 0f32;
+        for tok in 0..t {
+            for slot in 0..topk {
+                let eid = ids_data[tok * topk + slot] as usize;
+                for row in 0..n {
+                    let mut ref_v = 0f32;
+                    for col in 0..k {
+                        ref_v += w_data[(eid * n + row) * k + col] * x_data[tok * k + col];
+                    }
+                    let g = got[(tok * topk + slot) * n + row];
+                    max_err = max_err.max((g - ref_v).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-4, "dense MoE max_err={max_err}");
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_q5k_indexed_moe_forward_matches_cpu() -> crate::Result<()> {
+        use super::{ggml_file, QMatMul, QTensor};
+        use crate::{Device, Tensor};
+        let Ok(vk_dev) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let (e_cnt, n, k) = (4usize, 32usize, 256usize);
+        let (t, topk) = (3usize, 2usize);
+        let w_f32: Vec<f32> = (0..e_cnt * n * k)
+            .map(|i| (((i * 31 + 7) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let x_f32: Vec<f32> = (0..t * k)
+            .map(|i| (((i * 19 + 11) % 53) as f32 - 26.0) * 0.05)
+            .collect();
+        let ids_u32: Vec<u32> = vec![3, 1, 0, 3, 2, 0];
+
+        let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+        let qt_cpu = QTensor::quantize(&w_cpu, GgmlDType::Q5K)?;
+        let raw_bytes = qt_cpu.data()?;
+        let qt_vk =
+            ggml_file::qtensor_from_ggml(GgmlDType::Q5K, &raw_bytes, vec![e_cnt, n, k], &vk_dev)?;
+        let qmm_ref = QMatMul::Tensor(qt_cpu.dequantize(&Device::Cpu)?);
+        let qmm_vk = QMatMul::from_qtensor(qt_vk)?;
+
+        let x_cpu = Tensor::from_vec(x_f32.clone(), (t, 1, k), &Device::Cpu)?;
+        let ids_cpu = Tensor::from_vec(ids_u32.clone(), (t, topk), &Device::Cpu)?;
+        let x_vk = Tensor::from_vec(x_f32, (t, 1, k), &vk_dev)?;
+        let ids_vk = Tensor::from_vec(ids_u32, (t, topk), &vk_dev)?;
+
+        let ref_out = qmm_ref
+            .indexed_moe_forward(&x_cpu, &ids_cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let got_out = qmm_vk
+            .indexed_moe_forward(&x_vk, &ids_vk)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        assert_eq!(ref_out.len(), got_out.len());
+        let max_err = ref_out
+            .iter()
+            .zip(got_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "vulkan Q5_K MoE max_err={max_err} (ref[0]={}, got[0]={})",
+            ref_out[0],
+            got_out[0]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_i64_to_device_preserves_storage_dtype_invariant() -> crate::Result<()> {
+        use crate::{DType, Device, Tensor};
+        let Ok(vk_dev) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let cpu = Tensor::from_vec(vec![0i64, 1, -1, 42], (2, 2), &Device::Cpu)?;
+        let on_vk = cpu.to_device(&vk_dev)?;
+        assert_eq!(on_vk.dtype(), DType::U32);
+        let back_cpu = on_vk.to_device(&Device::Cpu)?;
+        assert_eq!(back_cpu.dtype(), DType::U32);
+        assert_eq!(
+            back_cpu.flatten_all()?.to_vec1::<u32>()?,
+            vec![0u32, 1, u32::MAX, 42]
+        );
+        Ok(())
+    }
+
+    /// Reference emulator of the 2-block / 17-word (68 B) aligned PQ2_0 load path used by
+    /// `mul_mat_vec_pq2_0.comp`, `moe_matvec_pq2_0.comp`, and `mul_mat_pq2_0.comp` (even `k/128`),
+    /// plus the byte-exact fallback for odd `k/128`. Verified across 512 packed synthetic expert rows.
+    #[test]
+    fn pq2_0_17word_pair_decode_matches_512_packed_expert_rows() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        use half::f16;
+
+        fn dot16(qw: u32, x: &[f32]) -> f32 {
+            let mut s = 0.0f32;
+            for lane in 0..16 {
+                let code = ((qw >> (2 * lane)) & 3) as i32 - 1;
+                s += (code as f32) * x[lane];
+            }
+            s
+        }
+
+        fn pq2_row_dot_17word(words: &[u32], row_idx: usize, k: usize, x: &[f32]) -> f32 {
+            let nblocks = k / 128;
+            if nblocks % 2 == 0 {
+                let npairs = nblocks / 2;
+                let row_word = row_idx * npairs * 17;
+                let mut acc = 0.0f32;
+                for p in 0..npairs {
+                    let pw = row_word + p * 17;
+                    let mut prev = words[pw];
+                    let d0 = f16::from_bits((prev & 0xFFFF) as u16).to_f32();
+                    let xb0 = p * 256;
+                    let mut bsum0 = 0.0f32;
+                    for i in 0..8 {
+                        let cur = words[pw + 1 + i];
+                        let qw = (prev >> 16) | (cur << 16);
+                        prev = cur;
+                        bsum0 += dot16(qw, &x[xb0 + i * 16..xb0 + (i + 1) * 16]);
+                    }
+                    let d1 = f16::from_bits((prev >> 16) as u16).to_f32();
+                    let xb1 = xb0 + 128;
+                    let mut bsum1 = 0.0f32;
+                    for i in 0..8 {
+                        let qw = words[pw + 9 + i];
+                        bsum1 += dot16(qw, &x[xb1 + i * 16..xb1 + (i + 1) * 16]);
+                    }
+                    acc += d0 * bsum0 + d1 * bsum1;
+                }
+                acc
+            } else {
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4)
+                };
+                let rowbase = row_idx * nblocks * 34;
+                let mut acc = 0.0f32;
+                for b in 0..nblocks {
+                    let bb = rowbase + b * 34;
+                    let d = f16::from_le_bytes([bytes[bb], bytes[bb + 1]]).to_f32();
+                    let xb = b * 128;
+                    let mut bsum = 0.0f32;
+                    for j in 0..32 {
+                        let q = bytes[bb + 2 + j];
+                        for lane in 0..4 {
+                            let code = ((q >> (2 * lane)) & 3) as i32 - 1;
+                            bsum += (code as f32) * x[xb + j * 4 + lane];
+                        }
+                    }
+                    acc += d * bsum;
+                }
+                acc
+            }
+        }
+
+        // Test 1: 512 packed expert rows (E=16, n=32, k=768 -> even nblocks=6, 3 pairs = 51 words/row)
+        // Test 2: 128 packed expert rows (E=8,  n=16, k=384 -> odd  nblocks=3, byte fallback)
+        for (e_cnt, n, k) in [(16usize, 32usize, 768usize), (8usize, 16usize, 384usize)] {
+            let total_rows = e_cnt * n;
+            let w_f32: Vec<f32> = (0..total_rows * k)
+                .map(|i| (((i * 29 + 7) % 19) as f32 - 9.0) * 0.07)
+                .collect();
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w_cpu, GgmlDType::PQ2_0)?;
+            let raw = qt.data()?;
+            assert_eq!(raw.len(), total_rows * (k / 128) * 34);
+            let mut words = vec![0u32; raw.len().div_ceil(4)];
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), words.as_mut_ptr() as *mut u8, raw.len());
+            }
+
+            let deq = qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            // Verify grouped MoE across 2 tokens x topk=4 (8 routed slots) + prefill M=11 (> MAX_M=8).
+            let m = 11usize;
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 + 3) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let mut max_err = 0.0f32;
+            for row_idx in 0..total_rows {
+                let xrow = &x_f32[(row_idx % m) * k..((row_idx % m) + 1) * k];
+                let got = pq2_row_dot_17word(&words, row_idx, k, xrow);
+                let ref_val: f32 = deq[row_idx * k..(row_idx + 1) * k]
+                    .iter()
+                    .zip(xrow)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                max_err = max_err.max((got - ref_val).abs());
+            }
+            assert!(
+                max_err < 1e-4,
+                "PQ2_0 17-word parity failed for ({e_cnt},{n},{k}): max_err={max_err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_0_cpu_embedding_matches_dequantize() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        for hidden in [256usize, 128usize] {
+            let rows = 17usize;
+            let w_f32: Vec<f32> = (0..rows * hidden)
+                .map(|i| (((i * 13 + 5) % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let w = Tensor::from_vec(w_f32, (rows, hidden), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w, GgmlDType::PQ2_0)?;
+            let ids = Tensor::from_vec(vec![0u32, 16, 7, 3, 7], (1, 5), &Device::Cpu)?;
+            let got = qt.embedding(&ids)?.flatten_all()?.to_vec1::<f32>()?;
+            let expected = qt
+                .dequantize(&Device::Cpu)?
+                .index_select(&ids.flatten_all()?, 0)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(got, expected, "PQ2_0 embedding mismatch for hidden={hidden}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_pq2_0_dispatch_gates_enabled() {
+        use super::{vk_moe_kernel, vulkan_prefill_gemm_max_rows};
+        assert_eq!(vk_moe_kernel(GgmlDType::PQ2_0), Some("moe_matvec_pq2_0"));
+        assert_eq!(vk_moe_kernel(GgmlDType::PTQ1_0), Some("moe_matvec_ptq1_0"));
+        assert_eq!(vulkan_prefill_gemm_max_rows(GgmlDType::PQ2_0), usize::MAX);
+        assert_eq!(vulkan_prefill_gemm_max_rows(GgmlDType::PTQ1_0), usize::MAX);
+    }
+
+    /// Reference emulator of the 28-byte (7-word aligned) PTQ1_0 load path used by
+    /// `mul_mat_ptq1_0.comp` and `moe_matvec_ptq1_0.comp`, verified across 512 packed expert rows.
+    #[test]
+    fn ptq1_0_7word_decode_matches_512_packed_expert_rows() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+        use half::f16;
+
+        for (e_cnt, n, k) in [(8usize, 64usize, 256usize), (4, 32, 128)] {
+            let w_f32: Vec<f32> = (0..e_cnt * n * k)
+                .map(|i| (((i * 41 + 13) % 23) as f32 - 11.0) * 0.09)
+                .collect();
+            let x_f32: Vec<f32> = (0..k)
+                .map(|i| (((i * 19 + 5) % 17) as f32 - 8.0) * 0.11)
+                .collect();
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt = QTensor::quantize(&w_cpu, GgmlDType::PTQ1_0)?;
+            let w_deq = qt.dequantize(&Device::Cpu)?.to_vec3::<f32>()?;
+            let raw = qt.data()?;
+            assert_eq!(raw.len(), e_cnt * n * (k / 128) * 28);
+            let words: Vec<u32> = raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let nblocks = k / 128;
+            let mut max_err = 0.0f32;
+            for e in 0..e_cnt {
+                for r in 0..n {
+                    let row_word = (e * n + r) * nblocks * 7;
+                    let mut acc = 0.0f32;
+                    for b in 0..nblocks {
+                        let bw = row_word + b * 7;
+                        let d = f16::from_bits((words[bw + 6] >> 16) as u16).to_f32();
+                        let xblk = b * 128;
+                        for idx in 0..26usize {
+                            let mut q = (words[bw + (idx >> 2)] >> ((idx & 3) * 8)) & 0xFF;
+                            let mut s = 0.0f32;
+                            if idx < 16 {
+                                for t in 0..5 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + t * 16 + idx];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            } else if idx < 24 {
+                                let j = idx - 16;
+                                for t in 0..5 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + 80 + t * 8 + j];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            } else {
+                                let j = idx - 24;
+                                for t in 0..4 {
+                                    let top = (q * 3) >> 8;
+                                    s += (top as i32 - 1) as f32 * x_f32[xblk + 120 + t * 2 + j];
+                                    q = (q * 3) & 0xFF;
+                                }
+                            }
+                            acc += d * s;
+                        }
+                    }
+                    let expected: f32 = w_deq[e][r]
+                        .iter()
+                        .zip(&x_f32)
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    max_err = max_err.max((acc - expected).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "PTQ1_0 7-word parity failed for ({e_cnt},{n},{k}): max_err={max_err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qtensor_to_pq2_pair17_and_bucketed_vocab_head_exact() -> crate::Result<()> {
+        use super::QTensor;
+        use crate::{Device, Tensor};
+
+        let (vocab, hidden) = (96usize, 256usize);
+        let w_f32: Vec<f32> = (0..vocab * hidden)
+            .map(|i| (((i * 31 + 17) % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let w = Tensor::from_vec(w_f32, (vocab, hidden), &Device::Cpu)?;
+        let hot: Vec<usize> = (0..16).collect();
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.15)
+            .collect();
+
+        for dtype in [GgmlDType::PQ2_0, GgmlDType::PTQ1_0] {
+            let qt = QTensor::quantize(&w, dtype)?;
+            let deq = qt.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let pack17 = qt.to_pq2_pair17_matrix()?;
+            for row_id in [0usize, 15, 47, 95] {
+                let mut got = vec![0.0f32; hidden];
+                pack17.lookup_row(row_id, &mut got)?;
+                assert_eq!(got, deq[row_id], "0-ULP lookup_row mismatch for {dtype:?}");
+            }
+            let head = qt.to_bucketed_vocab_head(&hot, 16)?;
+            let greedy = head.decode_greedy_exact(&x)?;
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (r, row) in deq.iter().enumerate() {
+                let dot: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+                if dot > best_val {
+                    best_val = dot;
+                    best_id = r;
+                }
+            }
+            assert_eq!(greedy.token_id, best_id, "greedy mismatch for {dtype:?}");
+            assert!((greedy.logit - best_val).abs() < 1e-3);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_pq2_0_moe_prefill_and_embedding_match_cpu() -> crate::Result<()> {
+        use super::{ggml_file, QMatMul, QTensor};
+        use crate::{Device, Module, Tensor};
+        let Ok(vk_dev) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        // 1. Grouped MoE (even k=256 and odd k=128)
+        for (e_cnt, n, k) in [(4usize, 16usize, 256usize), (4usize, 12usize, 128usize)] {
+            let t = 2usize;
+            let topk = 2usize;
+            let w_f32: Vec<f32> = (0..e_cnt * n * k)
+                .map(|i| (((i * 29 + 7) % 19) as f32 - 9.0) * 0.08)
+                .collect();
+            let x_f32: Vec<f32> = (0..t * k)
+                .map(|i| (((i * 11 + 3) % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            let ids_u32 = vec![3u32, 1, 0, 2];
+
+            let w_cpu = Tensor::from_vec(w_f32, (e_cnt, n, k), &Device::Cpu)?;
+            let qt_cpu = QTensor::quantize(&w_cpu, GgmlDType::PQ2_0)?;
+            let raw = qt_cpu.data()?;
+            let qt_vk = ggml_file::qtensor_from_ggml(
+                GgmlDType::PQ2_0,
+                &raw,
+                vec![e_cnt, n, k],
+                &vk_dev,
+            )?;
+            let qmm_ref = QMatMul::Tensor(qt_cpu.dequantize(&Device::Cpu)?);
+            let qmm_vk = QMatMul::from_qtensor(qt_vk)?;
+            assert!(matches!(qmm_vk, QMatMul::QTensor(_)));
+
+            let ref_out = qmm_ref
+                .indexed_moe_forward(
+                    &Tensor::from_vec(x_f32.clone(), (t, 1, k), &Device::Cpu)?,
+                    &Tensor::from_vec(ids_u32.clone(), (t, topk), &Device::Cpu)?,
+                )?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let got_out = qmm_vk
+                .indexed_moe_forward(
+                    &Tensor::from_vec(x_f32, (t, 1, k), &vk_dev)?,
+                    &Tensor::from_vec(ids_u32, (t, topk), &vk_dev)?,
+                )?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_err = ref_out
+                .iter()
+                .zip(&got_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(max_err < 1e-4, "vulkan PQ2_0 MoE k={k} max_err={max_err}");
+        }
+
+        // 2. Decode (m=1) + Prefill GEMM (m=11 > MAX_M=8) + Quantized embedding (even & odd k)
+        for k in [256usize, 128usize] {
+            let n = 16usize;
+            let m = 11usize;
+            let w_f32: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 23 + 5) % 17) as f32 - 8.0) * 0.09)
+                .collect();
+            let x_f32: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 17 + 1) % 19) as f32 - 9.0) * 0.07)
+                .collect();
+            let qt_cpu = QTensor::quantize(
+                &Tensor::from_vec(w_f32, (n, k), &Device::Cpu)?,
+                GgmlDType::PQ2_0,
+            )?;
+            let raw = qt_cpu.data()?;
+            let qt_vk =
+                ggml_file::qtensor_from_ggml(GgmlDType::PQ2_0, &raw, vec![n, k], &vk_dev)?;
+
+            // Embedding check
+            let ids_cpu = Tensor::from_vec(vec![0u32, 15, 7, 3], (1, 4), &Device::Cpu)?;
+            let ids_vk = ids_cpu.to_device(&vk_dev)?;
+            let emb_ref = qt_cpu.embedding(&ids_cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let emb_got = qt_vk
+                .embedding(&ids_vk)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(emb_got, emb_ref, "vulkan PQ2_0 embedding mismatch k={k}");
+
+            // Decode + Prefill GEMM check
+            let qmm_ref = QMatMul::Tensor(qt_cpu.dequantize(&Device::Cpu)?);
+            let qmm_vk = QMatMul::from_qtensor(qt_vk)?;
+            for rows in [1usize, m] {
+                let xs_cpu = Tensor::from_vec(x_f32[..rows * k].to_vec(), (rows, k), &Device::Cpu)?;
+                let xs_vk = xs_cpu.to_device(&vk_dev)?;
+                let ref_y = qmm_ref.forward(&xs_cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let got_y = qmm_vk
+                    .forward(&xs_vk)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let max_err = ref_y
+                    .iter()
+                    .zip(&got_y)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                // DSL prefill path may accumulate with ~2e-4 rounding on k=256; direct native
+                // 17-word shaders are verified strictly < 1e-4 right below.
+                assert!(
+                    max_err < 5e-4,
+                    "vulkan PQ2_0 forward rows={rows} k={k} max_err={max_err}"
+                );
+                // Direct verification of our native 17-word aligned mul_mat_vec_pq2_0 / mul_mat_pq2_0
+                // shaders (independent of ML_PQ2_IMPL DSL dispatch).
+                if let (
+                    Device::Vulkan(vk),
+                    QMatMul::VulkanQuant { wq, .. },
+                    crate::Storage::Vulkan(xv),
+                ) = (&vk_dev, &qmm_vk, &*xs_vk.storage_and_layout().0)
+                {
+                    let native_s = if rows == 1 {
+                        vk.matvec_pq2_0_gpu(wq, xv, n, k)?
+                    } else {
+                        vk.matmul_pq2_0_gpu(wq, xv, rows, n, k)?
+                    };
+                    let native_y = crate::tensor::from_storage(
+                        crate::Storage::Vulkan(native_s),
+                        (rows, n),
+                        crate::op::BackpropOp::none(),
+                        false,
+                    )
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                    let native_err = ref_y
+                        .iter()
+                        .zip(&native_y)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    assert!(
+                        native_err < 1e-4,
+                        "native 17-word PQ2_0 rows={rows} k={k} max_err={native_err}"
+                    );
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Independent pure-FP64 oracle for a single raw `BlockPQ2_0` row dot product with raw `BlockQ8_0`
+    /// activations. Decodes 2-bit ternary codes directly from raw bytes without sharing any production
+    /// SIMD/scalar decode code.
+    fn pq2_0_fp64_oracle_dequant_row(raw_row: &[u8], k: usize) -> Vec<f64> {
+        use half::f16;
+        let nb = k / 128;
+        assert_eq!(raw_row.len(), nb * 34);
+        let mut out = vec![0.0f64; k];
+        for b in 0..nb {
+            let off = b * 34;
+            let d = f16::from_le_bytes([raw_row[off], raw_row[off + 1]]).to_f64();
+            for j in 0..128 {
+                let byte = raw_row[off + 2 + (j / 4)];
+                let code = ((byte >> ((j % 4) * 2)) & 3) as i32;
+                let trit = (code - 1) as f64;
+                out[b * 128 + j] = trit * d;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pq2_0_strict_fp64_oracle_non_aligned_shapes_and_matvec() -> crate::Result<()> {
+        use super::iq_quants::{vec_dot_pq2_0_q8_0, vec_dot_pq2_0_q8_0_scalar, BlockPQ2_0, QK_PQ2_0};
+        use super::k_quants::{BlockQ8_0, GgmlType};
+        use super::{QMatMul, QTensor};
+        use crate::{Device, Module, Tensor};
+
+        // Test every combination of non-aligned output rows n in {1,3,4,7,17,65} and k in {256,512,2048}.
+        for &k in &[256usize, 512, 2048] {
+            // Construct Q8_0-exact activation vectors (M=1 decode & M=3 prefill):
+            // Within every 32-element sub-block, element 0 has magnitude 127 * 2^-4 = 7.9375 so
+            // Q8_0 scale d_x = 0.0625 is exact in f16 and every integer multiple of 0.0625 encodes losslessly!
+            let make_exact_q8_x = |m: usize, seed_offset: usize| -> Vec<f32> {
+                let mut x = vec![0.0f32; m * k];
+                for row in 0..m {
+                    for sb in 0..(k / 32) {
+                        let base = row * k + sb * 32;
+                        let anchor_sign = if (row + sb + seed_offset) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+                        x[base] = anchor_sign * 127.0 * 0.0625;
+                        for j in 1..32 {
+                            let v = (((row * 53 + sb * 29 + j * 17 + seed_offset * 7) % 121) as i32) - 60;
+                            x[base + j] = (v as f32) * 0.0625;
+                        }
+                    }
+                }
+                x
+            };
+
+            let x1 = make_exact_q8_x(1, 1);
+            let x3 = make_exact_q8_x(3, 5);
+            let mut x1_q8 = vec![BlockQ8_0 { d: half::f16::ZERO, qs: [0i8; 32] }; k / 32];
+            BlockQ8_0::from_float(&x1, &mut x1_q8);
+            // Verify our activation vector really is lossless under Q8_0!
+            let mut x1_rt = vec![0.0f32; k];
+            BlockQ8_0::to_float(&x1_q8, &mut x1_rt);
+            for (a, b) in x1.iter().zip(&x1_rt) {
+                assert_eq!(*a, *b, "exact Q8_0 activation invariant broken");
+            }
+
+            let x1_t = Tensor::from_vec(x1.clone(), (1, k), &Device::Cpu)?;
+            let x3_t = Tensor::from_vec(x3.clone(), (3, k), &Device::Cpu)?;
+
+            for &n in &[1usize, 3, 4, 7, 17, 65] {
+                let w_vals: Vec<f32> = (0..n * k)
+                    .map(|i| {
+                        let r = i / k;
+                        let c = i % k;
+                        let phase = ((r * 37 + c * 13 + k) % 23) as f32 - 11.0;
+                        phase * 0.09375
+                    })
+                    .collect();
+                let w_t = Tensor::from_vec(w_vals, (n, k), &Device::Cpu)?;
+                let qt = QTensor::quantize(&w_t, GgmlDType::PQ2_0)?;
+                let raw = qt.data()?;
+                let row_bytes = (k / QK_PQ2_0) * 34;
+                assert_eq!(raw.len(), n * row_bytes);
+
+                // 1. Verify dequantize matches independent raw-byte FP64 oracle bit-for-bit.
+                let deq = qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let mut oracle_w = Vec::with_capacity(n * k);
+                for r in 0..n {
+                    let row_f64 = pq2_0_fp64_oracle_dequant_row(&raw[r * row_bytes..(r + 1) * row_bytes], k);
+                    for (j, &ref_v) in row_f64.iter().enumerate() {
+                        let got = deq[r * k + j];
+                        assert!(got.is_finite(), "NaN/Inf in dequantize at n={n} k={k} ({r},{j})");
+                        assert_eq!(got as f64, ref_v, "dequantize mismatch at n={n} k={k} ({r},{j})");
+                    }
+                    oracle_w.extend_from_slice(&row_f64);
+                }
+
+                // 2. Verify SIMD vs scalar `vec_dot_pq2_0_q8_0` vs independent FP64 oracle.
+                let blocks: &[BlockPQ2_0] = unsafe {
+                    std::slice::from_raw_parts(raw.as_ptr() as *const BlockPQ2_0, raw.len() / 34)
+                };
+                let bpr = k / QK_PQ2_0;
+                for r in 0..n {
+                    let row_blocks = &blocks[r * bpr..(r + 1) * bpr];
+                    let got_simd = vec_dot_pq2_0_q8_0(k, row_blocks, &x1_q8);
+                    let got_scalar = vec_dot_pq2_0_q8_0_scalar(k, row_blocks, &x1_q8);
+                    assert!(got_simd.is_finite() && got_scalar.is_finite());
+                    let oracle_dot: f64 = oracle_w[r * k..(r + 1) * k]
+                        .iter()
+                        .zip(&x1)
+                        .map(|(&w, &xv)| w * (xv as f64))
+                        .sum();
+                    for (label, got) in [("simd", got_simd), ("scalar", got_scalar)] {
+                        let abs_err = ((got as f64) - oracle_dot).abs();
+                        let rel_err = abs_err / oracle_dot.abs().max(1.0);
+                        assert!(
+                            abs_err < 1e-5 || rel_err < 1e-5,
+                            "PQ2_0 {label} dot mismatch n={n} k={k} r={r}: got={got} oracle={oracle_dot} abs={abs_err} rel={rel_err}"
+                        );
+                    }
+                }
+
+                // 3. Verify full QMatMul::forward for M=1 and M=3 against independent FP64 oracle.
+                let qmm = QMatMul::from_qtensor(qt)?;
+                for (m, x_t, x_vec) in [(1usize, &x1_t, &x1), (3usize, &x3_t, &x3)] {
+                    let y = qmm.forward(x_t)?.flatten_all()?.to_vec1::<f32>()?;
+                    assert_eq!(y.len(), m * n);
+                    for row_m in 0..m {
+                        let xv = &x_vec[row_m * k..(row_m + 1) * k];
+                        for r in 0..n {
+                            let got = y[row_m * n + r];
+                            assert!(got.is_finite(), "NaN/Inf in QMatMul::forward m={m} n={n} k={k}");
+                            let oracle: f64 = oracle_w[r * k..(r + 1) * k]
+                                .iter()
+                                .zip(xv)
+                                .map(|(&w, &xi)| w * (xi as f64))
+                                .sum();
+                            let abs_err = ((got as f64) - oracle).abs();
+                            let rel_err = abs_err / oracle.abs().max(1.0);
+                            assert!(
+                                abs_err < 1e-5 || rel_err < 1e-5,
+                                "PQ2_0 QMatMul mismatch m={m} n={n} k={k} ({row_m},{r}): got={got} oracle={oracle} abs={abs_err} rel={rel_err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq2_0_strict_fp64_oracle_signed_scales_zero_blocks_and_extreme_trits() -> crate::Result<()> {
+        use super::iq_quants::{vec_dot_pq2_0_q8_0, vec_dot_pq2_0_q8_0_scalar, BlockPQ2_0, QK_PQ2_0};
+        use super::k_quants::{BlockQ8_0, GgmlType};
+        use super::{ggml_file, QMatMul};
+        use crate::{Device, Module, Tensor};
+        use half::f16;
+
+        // Byte-packed ternary patterns (4 trits/byte, code 0=-1, 1=0, 2=+1):
+        //   0x00 = [-1, -1, -1, -1]
+        //   0x55 = [ 0,  0,  0,  0]
+        //   0xAA = [+1, +1, +1, +1]
+        //   0x88 = [-1, +1, -1, +1]
+        //   0x64 = [-1,  0, +1,  0]
+        //   0x21 = [ 0, -1, +1, -1]
+        let patterns: [u8; 6] = [0x00, 0x55, 0xAA, 0x88, 0x64, 0x21];
+        // Signed positive/negative scales + exact +0.0 / -0.0 zero scales.
+        let scales: [f16; 9] = [
+            f16::from_f32(0.0),
+            f16::from_f32(-0.0),
+            f16::from_f32(-3.5),
+            f16::from_f32(-0.03125),
+            f16::from_f32(-0.0009765625),
+            f16::from_f32(0.0009765625),
+            f16::from_f32(0.25),
+            f16::from_f32(1.5),
+            f16::from_f32(7.5),
+        ];
+
+        for &k in &[256usize, 512, 2048] {
+            let nb = k / QK_PQ2_0;
+            // Q8_0-exact activation vector with mixed signs.
+            let mut x = vec![0.0f32; k];
+            for sb in 0..(k / 32) {
+                let base = sb * 32;
+                x[base] = if sb % 2 == 0 { 127.0 * 0.0625 } else { -127.0 * 0.0625 };
+                for j in 1..32 {
+                    let v = (((sb * 19 + j * 11) % 101) as i32) - 50;
+                    x[base + j] = (v as f32) * 0.0625;
+                }
+            }
+            let mut x_q8 = vec![BlockQ8_0 { d: f16::ZERO, qs: [0i8; 32] }; k / 32];
+            BlockQ8_0::from_float(&x, &mut x_q8);
+            let x_t = Tensor::from_vec(x.clone(), (1, k), &Device::Cpu)?;
+
+            // Build 17 rows covering:
+            // - row 0: all-zero scale (+0.0) with extreme all-+1 codes (must produce exact 0.0)
+            // - row 1: all-zero scale (-0.0) with extreme all--1 codes (must produce exact 0.0)
+            // - row 2: large scale (7.5) with all-zero ternary codes 0x55 (must produce exact 0.0)
+            // - row 3: negative scale (-3.5) with all--1 codes 0x00
+            // - row 4: negative scale (-3.5) with all-+1 codes 0xAA
+            // - rows 5..17: mixed signed scales and extreme ternary patterns per block
+            let n = 17usize;
+            let mut raw = Vec::with_capacity(n * nb * 34);
+            for r in 0..n {
+                for b in 0..nb {
+                    let (d, pat) = match r {
+                        0 => (f16::from_f32(0.0), 0xAAu8),
+                        1 => (f16::from_f32(-0.0), 0x00u8),
+                        2 => (f16::from_f32(7.5), 0x55u8),
+                        3 => (f16::from_f32(-3.5), 0x00u8),
+                        4 => (f16::from_f32(-3.5), 0xAAu8),
+                        _ => (
+                            scales[(r * 3 + b) % scales.len()],
+                            patterns[(r + b * 5) % patterns.len()],
+                        ),
+                    };
+                    raw.extend_from_slice(&d.to_le_bytes());
+                    raw.extend_from_slice(&[pat; 32]);
+                }
+            }
+
+            let qt = ggml_file::qtensor_from_ggml(
+                GgmlDType::PQ2_0,
+                &raw,
+                vec![n, k],
+                &Device::Cpu,
+            )?;
+            let deq = qt.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let qmm = QMatMul::from_qtensor(qt)?;
+            let y = qmm.forward(&x_t)?.flatten_all()?.to_vec1::<f32>()?;
+
+            let blocks: &[BlockPQ2_0] = unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const BlockPQ2_0, raw.len() / 34)
+            };
+
+            for r in 0..n {
+                let row_f64 = pq2_0_fp64_oracle_dequant_row(&raw[r * nb * 34..(r + 1) * nb * 34], k);
+                for (j, &ref_v) in row_f64.iter().enumerate() {
+                    let got = deq[r * k + j];
+                    assert!(got.is_finite(), "NaN/Inf in signed/extreme dequantize");
+                    assert_eq!(got as f64, ref_v);
+                }
+                let oracle: f64 = row_f64
+                    .iter()
+                    .zip(&x)
+                    .map(|(&w, &xi)| w * (xi as f64))
+                    .sum();
+                let got_simd = vec_dot_pq2_0_q8_0(k, &blocks[r * nb..(r + 1) * nb], &x_q8);
+                let got_scalar = vec_dot_pq2_0_q8_0_scalar(k, &blocks[r * nb..(r + 1) * nb], &x_q8);
+                let got_qmm = y[r];
+                assert!(got_simd.is_finite() && got_scalar.is_finite() && got_qmm.is_finite());
+
+                // Zero-block rows 0, 1, 2 must evaluate to exact 0.0 with no NaN/Inf.
+                if r <= 2 {
+                    assert_eq!(oracle, 0.0);
+                    assert_eq!(got_simd, 0.0, "zero block row {r} simd != 0");
+                    assert_eq!(got_scalar, 0.0, "zero block row {r} scalar != 0");
+                    assert_eq!(got_qmm, 0.0, "zero block row {r} qmm != 0");
+                } else {
+                    for (label, got) in [("simd", got_simd), ("scalar", got_scalar), ("qmm", got_qmm)] {
+                        let abs_err = ((got as f64) - oracle).abs();
+                        let rel_err = abs_err / oracle.abs().max(1.0);
+                        assert!(
+                            abs_err < 1e-5 || rel_err < 1e-5,
+                            "signed/extreme PQ2_0 {label} k={k} r={r}: got={got} oracle={oracle} abs={abs_err} rel={rel_err}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

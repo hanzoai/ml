@@ -1,0 +1,9 @@
+---
+title: Vulkan, Metal, CUDA, ROCm & NPU Backends
+description: Platform-specific optimizations built into hanzo-ml.
+---
+
+- **Vulkan**: Persistent on-disk `VkPipelineCache` (`~/.cache/hanzo/vk_pipeline_cache.bin`, validated via FNV-1a + driver UUID), dedicated ACE compute-only queue selection (`COMPUTE && !GRAPHICS`), low-latency fence polling (`wait_fence_spin`), and automatic `int_dot8`/WMMA capability guards for AMD `GFX1013`.
+- **Metal & Apple Silicon**: Unified memory zero-copy buffers, AFQ/PQ2 kernels, and `F_NOCACHE` + `msync(MS_INVALIDATE)` rootless page-cache eviction.
+- **CUDA & ROCm**: SM-specific and GFX-specific compiled-graph plan caching, FlashAttention, NVFP4/MXFP4, and fused GDN/MoE DSL kernels.
+- **AMD XDNA2 NPU**: `HwProfile::AmdXdna2Npu` compiler profile ready for heterogeneous NPU+GPU/CPU scheduling.

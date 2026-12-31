@@ -192,7 +192,7 @@ impl JsonlDataset {
                     });
                 }
                 Err(e) => {
-                    log::warn!("Failed to parse line: {} - Error: {}", line, e);
+                    tracing::warn!("Failed to parse line: {} - Error: {}", line, e);
                 }
             }
         }
@@ -206,7 +206,7 @@ impl JsonlDataset {
             );
         }
 
-        log::info!(
+        tracing::info!(
             "Loaded {} samples from JSONL dataset",
             dataset.samples.len()
         );

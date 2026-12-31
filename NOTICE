@@ -63,7 +63,7 @@ PROVENANCE
 Forked from https://github.com/huggingface/candle. The candle sources are vendored
 and renamed to hanzo-* crates, so no pinned candle crate version is declared; this
 fork tracks upstream candle main. The nearest upstream reference point on this line
-of development is candle commit 3091caf9 (upstream PR #3408).
+of development is candle commit 9c1fcffa (2026-11-26).
 
 Upstream candle ships no NOTICE file; no Apache-2.0 section 4(d) attributions to
 propagate.

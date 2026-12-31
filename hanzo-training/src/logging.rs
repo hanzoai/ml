@@ -12,7 +12,6 @@ pub trait Logger: Send + Sync {
 }
 
 /// Console logger implementation
-#[allow(dead_code)]
 pub struct ConsoleLogger {
     level: String,
 }
@@ -22,6 +21,11 @@ impl ConsoleLogger {
         Self {
             level: level.unwrap_or_else(|| "info".to_string()),
         }
+    }
+
+    /// Configured log level label.
+    pub fn level(&self) -> &str {
+        &self.level
     }
 }
 
@@ -47,7 +51,6 @@ impl Logger for ConsoleLogger {
 }
 
 /// File logger implementation
-#[allow(dead_code)]
 pub struct FileLogger {
     path: String,
     level: String,
@@ -64,6 +67,16 @@ impl FileLogger {
             path: config.path.clone(),
             level: config.level.clone().unwrap_or_else(|| "info".to_string()),
         })
+    }
+
+    /// Destination log file path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Configured log level label.
+    pub fn level(&self) -> &str {
+        &self.level
     }
 
     fn write_log(&self, message: &str) -> Result<()> {

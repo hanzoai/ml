@@ -44,6 +44,30 @@ with quantization (GGUF/GGML/AFQ/GPTQ/AWQ). The compute core beneath Hanzo infer
   the runtime (`hanzo-train fit` / `join`). Tests: `cargo test -p hanzo-train` (tiny classifier
   and synthetic DSpark cache, all CPU). Kai (hanzoai/decision `train`) is one user.
 
+## Kernels: DSL first (standing rule, owner 2026-11-18)
+New numerical kernels are written once in the DSL (`hanzo-kernel`, a CubeCL facade lowering to
+Metal / CUDA / ROCm / Vulkan). Backend source under `hanzo-ml` is either **generated** by
+`kernel-gen` or a **named hand fallback with a measured reason**. Never ship a hand port of a DSL
+kernel. Per-backend speed comes from DSL schedules (`tune::Space`) and `island!` arms, not from
+forked operator logic. If the DSL or CubeCL cannot express or compile something, fix the compiler.
+- **CPU hand fallbacks:** `cpu::rowdot` (f32 linear projections) and `cpu::vmath` (`exp`, GELU) on
+  x86-64; the measured reason is in each module's header.
+- **Generate:** `cd hanzo-kernel && cargo run --release --features metal --bin kernel-gen --
+  --target metal --out ../hanzo-ml/src/metal/dsl`. It captures the source the runtime itself
+  compiled (`CUBECL_DEBUG_LOG`) and canonicalizes cubecl-cpp's hash-ordered local declarations.
+  Gate: the same command with `--check` must pass on the target device before a release.
+- **Compiler fixes** live in `hanzo-kernel/vendor/<crate>` behind `[patch.crates-io]`, with every
+  change marked `HANZO PATCH` (today: cubecl-cpp bitcast-of-literal, which broke `f16lo_to_f32` on MSL).
+- **Per-backend correctness** uses one fixture set: `pq2-check --backend metal|cuda|rocm|vulkan`
+  (native GGUF PQ2_0 matvec, gate 1e-5 scale-relative). A backend that fails keeps its fallback.
+- **Environment variables use `ML_*`.** Framework, DSL, kernel, backend, and tuning knobs take the
+  `ML_` prefix (`ML_DSL_POLICY`, `ML_{PQ2,PTQ1,GDN,FLASH,FWHT}_IMPL`,
+  `ML_{PQ2,PTQ1,GDN,FLASH}_{DECODE,PREFILL}_IMPL`, `ML_FLASH_SPLIT_KV`, `ML_QK_STATS`,
+  `ML_CUDA_UMA_THRESHOLD`, `ML_CUDA_PROFILE`, `ML_METAL_MATVEC_MAX`, `ML_VK_POOL_CAP_GB`,
+  `ML_ROCM_ARCH`, `ML_ROCM_VERSION`, `ML_KERNEL_GEN_P64`), read via `hanzo_ml::utils::ml_env_var`
+  with silent fallback to legacy `HANZO_*` only when `ML_*` is unset. Platform auth credentials
+  (`HANZO_API_KEY` in `hanzo-research`) keep `HANZO_`.
+
 ## Backends and models
 - **Vulkan dtypes.** Storage is F32 or U32 (BF16 is held as F32, I64 as U32). U32 reductions
   run their own kernel (`reduce_u32.comp`; argmax/argmin take the first index on ties, as the
@@ -130,7 +154,7 @@ crate on top of these; a generator that only checks itself learns nothing new.
 - `scripts/publish-order` is the release set: every crate that does not say
   `publish = false`, topologically sorted. `publish = false` is the one way to keep a
   crate off the registry (examples, demos, the book, the PyPI extension module, and
-  `tensor-tools`, whose crates.io name belongs to the upstream candle author).
+  `tensor-tools`, whose crates.io name is reserved externally).
 - Publishing is CI's job: `.github/workflows/publish.yml`, on a `v*` tag or a manual
   dispatch (`gh workflow run publish.yml -R hanzoai/ml --ref main`), walks that order with
   `cargo publish --no-verify` (GPU build scripts can't run on crates.io builders). It
@@ -154,3 +178,13 @@ crate on top of these; a generator that only checks itself learns nothing new.
 - **Zen** models are our own family — don't present upstream model names as ours.
 
 Spec: `~/work/hanzo/SDK-ARCHITECTURE.md` — the canonical one-way SDK model.
+
+## Local active inference
+
+`hanzo-active-inference/` owns finite-state Bayesian filtering, variational free
+energy, exact risk/ambiguity and information-gain EFE, finite open-loop policy
+posteriors and Dirichlet A/B learning. CPU f64 values, no tensor/backend dependency.
+`cargo test -p hanzo-active-inference` holds the mathematical identities, refusal
+boundaries and learning conservation. Engine hosts consume this crate, never copy
+its math. Its README states the limits: no contingent trees, parameter epistemic
+value or global loopy graph inference. It has no execution interface.

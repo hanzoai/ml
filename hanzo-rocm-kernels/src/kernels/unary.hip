@@ -112,6 +112,9 @@ UNARY_OP(double, usigmoid_f64, (1.0 / (1.0 + exp(-x))))
 UNARY_OP(float, utan_f32, tanhf(x))
 UNARY_OP(double, utan_f64, tanh(x))
 
+UNARY_OP(float, utanh_f32, tanhf(x))
+UNARY_OP(double, utanh_f64, tanh(x))
+
 UNARY_OP(float, uexp_f32, expf(x))
 UNARY_OP(double, uexp_f64, exp(x))
 
@@ -245,6 +248,7 @@ UNARY_OP_F(T, ucopy_##SUF, x) \
 UNARY_OP_F(T, urelu_##SUF, (x > 0.0f ? x : 0.0f)) \
 UNARY_OP_F(T, usigmoid_##SUF, (1.0f / (1.0f + expf(-x)))) \
 UNARY_OP_F(T, utan_##SUF, tanhf(x)) \
+UNARY_OP_F(T, utanh_##SUF, tanhf(x)) \
 UNARY_OP_F(T, uexp_##SUF, expf(x)) \
 UNARY_OP_F(T, ulog_##SUF, logf(x)) \
 UNARY_OP_F(T, usin_##SUF, sinf(x)) \

@@ -11,10 +11,13 @@ use rocm_rs::hip::bindings;
 use rocm_rs::rocblas::{self, level3::GemmStridedBatchedType, types::Operation};
 
 mod device;
+pub mod dsl;
+mod dsl_qsa;
 mod error;
 #[cfg(feature = "rocm-miopen")]
 mod miopen;
 mod wrappers;
+use device::GroupedQ4kKernel;
 pub use device::{DeviceId, Graph, RocmDevice, Timer};
 pub use error::{RocmError, WrapErr};
 pub use wrappers::SendSyncDeviceMemory;
@@ -557,6 +560,8 @@ pub enum RocmQuantType {
     // Prism / Bonsai-2 128-elem ternary: 2-bit asymmetric {-1,0,+1,+2} (PQ2_0) + base-3 {-1,0,+1} (PTQ1_0).
     PQ2_0,
     PTQ1_0,
+    Q1_0,
+    Q2_0,
 }
 
 impl RocmQuantType {
@@ -592,6 +597,8 @@ impl RocmQuantType {
             G::ROCMFP4_FAST => Self::ROCMFP4_FAST,
             G::PQ2_0 => Self::PQ2_0,
             G::PTQ1_0 => Self::PTQ1_0,
+            G::Q1_0 => Self::Q1_0,
+            G::Q2_0 => Self::Q2_0,
             _ => return None,
         })
     }
@@ -609,7 +616,8 @@ impl RocmQuantType {
             | Self::MXFP4
             | Self::ROCMFP4
             | Self::ROCMFP4_FAST => 32,
-            Self::PQ2_0 | Self::PTQ1_0 => 128,
+            Self::Q2_0 => 64,
+            Self::PQ2_0 | Self::PTQ1_0 | Self::Q1_0 => 128,
             Self::Q4K
             | Self::Q6K
             | Self::IQ4_XS
@@ -659,6 +667,8 @@ impl RocmQuantType {
             Self::ROCMFP4_FAST => 17,
             Self::PQ2_0 => 34,
             Self::PTQ1_0 => 28,
+            Self::Q1_0 => 18,
+            Self::Q2_0 => 18,
         }
     }
 
@@ -706,6 +716,10 @@ impl RocmQuantType {
                 | Self::ROCMFP4_FAST
                 | Self::IQ4_NL
                 | Self::IQ3_S
+                | Self::PQ2_0
+                | Self::PTQ1_0
+                | Self::Q1_0
+                | Self::Q2_0
         )
     }
 
@@ -729,6 +743,10 @@ impl RocmQuantType {
             Self::ROCMFP4_FAST => "qmmq_rocmfp4_fast_f16",
             Self::IQ4_NL => "qmmq_iq4nl_f16",
             Self::IQ3_S => "qmmq_iq3s_f16",
+            Self::PQ2_0 => "qmmq_pq2_0_f16",
+            Self::PTQ1_0 => "qmmq_ptq1_0_f16",
+            Self::Q1_0 => "qmmq_q1_0_f16",
+            Self::Q2_0 => "qmmq_q2_0_f16",
             Self::Q2K
             | Self::Q3K
             | Self::IQ2_XXS
@@ -738,11 +756,7 @@ impl RocmQuantType {
             | Self::TQ1_0
             | Self::IQ1_S
             | Self::IQ1_M
-            | Self::MXFP4
-            | Self::ROCMFP4
-            | Self::ROCMFP4_FAST
-            | Self::PQ2_0
-            | Self::PTQ1_0 => {
+            | Self::MXFP4 => {
                 unreachable!("prefill_kernel: {self:?} is decode-only (gated by qmmq_capable)")
             }
         }
@@ -792,6 +806,24 @@ impl RocmQuantType {
             (Self::IQ3_S, 128) => "moe_qmmq_iq3s_f16",
             (Self::IQ3_S, 64) => "moe_qmmq_iq3s_tm64_f16",
             (Self::IQ3_S, _) => "moe_qmmq_iq3s_tm32_f16",
+            (Self::ROCMFP4, 128) => "moe_qmmq_rocmfp4_f16",
+            (Self::ROCMFP4, 64) => "moe_qmmq_rocmfp4_tm64_f16",
+            (Self::ROCMFP4, _) => "moe_qmmq_rocmfp4_tm32_f16",
+            (Self::ROCMFP4_FAST, 128) => "moe_qmmq_rocmfp4_fast_f16",
+            (Self::ROCMFP4_FAST, 64) => "moe_qmmq_rocmfp4_fast_tm64_f16",
+            (Self::ROCMFP4_FAST, _) => "moe_qmmq_rocmfp4_fast_tm32_f16",
+            (Self::PQ2_0, 128) => "moe_qmmq_pq2_0_f16",
+            (Self::PQ2_0, 64) => "moe_qmmq_pq2_0_tm64_f16",
+            (Self::PQ2_0, _) => "moe_qmmq_pq2_0_tm32_f16",
+            (Self::PTQ1_0, 128) => "moe_qmmq_ptq1_0_f16",
+            (Self::PTQ1_0, 64) => "moe_qmmq_ptq1_0_tm64_f16",
+            (Self::PTQ1_0, _) => "moe_qmmq_ptq1_0_tm32_f16",
+            (Self::Q1_0, 128) => "moe_qmmq_q1_0_f16",
+            (Self::Q1_0, 64) => "moe_qmmq_q1_0_tm64_f16",
+            (Self::Q1_0, _) => "moe_qmmq_q1_0_tm32_f16",
+            (Self::Q2_0, 128) => "moe_qmmq_q2_0_f16",
+            (Self::Q2_0, 64) => "moe_qmmq_q2_0_tm64_f16",
+            (Self::Q2_0, _) => "moe_qmmq_q2_0_tm32_f16",
             (
                 Self::Q2K
                 | Self::Q3K
@@ -802,21 +834,11 @@ impl RocmQuantType {
                 | Self::TQ1_0
                 | Self::IQ1_S
                 | Self::IQ1_M
-                | Self::MXFP4
-                | Self::ROCMFP4
-                | Self::ROCMFP4_FAST
-                | Self::PQ2_0
-                | Self::PTQ1_0,
+                | Self::MXFP4,
                 _,
             ) => {
                 unreachable!("moe_prefill_kernel: {self:?} is decode-only (gated by qmmq_capable)")
             }
-            (Self::ROCMFP4, 128) => "moe_qmmq_rocmfp4_f16",
-            (Self::ROCMFP4, 64) => "moe_qmmq_rocmfp4_tm64_f16",
-            (Self::ROCMFP4, _) => "moe_qmmq_rocmfp4_tm32_f16",
-            (Self::ROCMFP4_FAST, 128) => "moe_qmmq_rocmfp4_fast_f16",
-            (Self::ROCMFP4_FAST, 64) => "moe_qmmq_rocmfp4_fast_tm64_f16",
-            (Self::ROCMFP4_FAST, _) => "moe_qmmq_rocmfp4_fast_tm32_f16",
         }
     }
 
@@ -861,6 +883,8 @@ impl RocmQuantType {
             Self::ROCMFP4_FAST => "rocmfp4_fast",
             Self::PQ2_0 => "pq2_0",
             Self::PTQ1_0 => "ptq1_0",
+            Self::Q1_0 => "q1_0",
+            Self::Q2_0 => "q2_0",
         }
     }
 
@@ -902,6 +926,8 @@ impl RocmQuantType {
                 | Self::IQ1_M
                 | Self::PQ2_0
                 | Self::PTQ1_0
+                | Self::Q1_0
+                | Self::Q2_0
         )
     }
 
@@ -961,6 +987,12 @@ impl RocmQuantType {
             (Self::PTQ1_0, Act::F16) => "qmatvec_dp4a_ptq1_0_f16",
             (Self::PTQ1_0, Act::Bf16) => "qmatvec_dp4a_ptq1_0_bf16",
             (Self::PTQ1_0, Act::F32) => "qmatvec_dp4a_ptq1_0_f32",
+            (Self::Q1_0, Act::F16) => "qmatvec_dp4a_q1_0_f16",
+            (Self::Q1_0, Act::Bf16) => "qmatvec_dp4a_q1_0_bf16",
+            (Self::Q1_0, Act::F32) => "qmatvec_dp4a_q1_0_f32",
+            (Self::Q2_0, Act::F16) => "qmatvec_dp4a_q2_0_f16",
+            (Self::Q2_0, Act::Bf16) => "qmatvec_dp4a_q2_0_bf16",
+            (Self::Q2_0, Act::F32) => "qmatvec_dp4a_q2_0_f32",
             _ => unreachable!("dp4a_decode_kernel: {self:?} is not dp4a-capable"),
         }
     }
@@ -1010,6 +1042,12 @@ impl RocmQuantType {
             (Self::PTQ1_0, Act::F16) => "moe_qmatvec_dp4a_ptq1_0_f16",
             (Self::PTQ1_0, Act::Bf16) => "moe_qmatvec_dp4a_ptq1_0_bf16",
             (Self::PTQ1_0, Act::F32) => "moe_qmatvec_dp4a_ptq1_0_f32",
+            (Self::Q1_0, Act::F16) => "moe_qmatvec_dp4a_q1_0_f16",
+            (Self::Q1_0, Act::Bf16) => "moe_qmatvec_dp4a_q1_0_bf16",
+            (Self::Q1_0, Act::F32) => "moe_qmatvec_dp4a_q1_0_f32",
+            (Self::Q2_0, Act::F16) => "moe_qmatvec_dp4a_q2_0_f16",
+            (Self::Q2_0, Act::Bf16) => "moe_qmatvec_dp4a_q2_0_bf16",
+            (Self::Q2_0, Act::F32) => "moe_qmatvec_dp4a_q2_0_f32",
             _ => unreachable!("dp4a_moe_kernel: {self:?} is not dp4a-capable"),
         }
     }
@@ -1056,6 +1094,12 @@ impl Act {
         }
     }
 }
+
+/// Most activation rows the quantized matvec (`matvec_quant`) and the dense `dense_gemv` take in one
+/// launch. Up to this many rows (a batched decode step, a short verify block) read the weight once
+/// through the matvec cores, each row bit-identical to the single-row decode; more rows go to the
+/// tiled int8 WMMA GEMM (`qmmq_quant`) or rocBLAS. Mirrors `MMV_ROWS` in quant.hip.
+pub const MMV_ROWS: usize = 8;
 
 impl RocmDevice {
     /// UNIFIED native quant matvec (decode): `y[n] = W_q[n,k] · x[k]`, reading the GGML block
@@ -1140,6 +1184,7 @@ impl RocmDevice {
         qt: RocmQuantType,
         wq: &RocmStorage,
         x: &RocmStorage,
+        m: usize,
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
@@ -1147,6 +1192,11 @@ impl RocmDevice {
         let elems = qt.block_elems();
         if k % elems != 0 {
             crate::bail!("matvec_quant({qt:?}): k={k} not a multiple of block size {elems}");
+        }
+        if m == 0 || m > MMV_ROWS {
+            crate::bail!(
+                "matvec_quant({qt:?}): {m} activation rows, the matvec takes 1..={MMV_ROWS}"
+            );
         }
         let wq_ptr = match &wq.slice {
             RocmStorageSlice::U8(m) => m.as_ptr(),
@@ -1158,39 +1208,52 @@ impl RocmDevice {
         // falls through to the scalar `qmatvec_core` below. ONE dp4a path, one scalar path, chosen
         // by `dp4a_active`.
         if qt.dp4a_active() {
-            return self.matvec_dp4a(qt, wq_ptr, x, n, k);
+            return self.matvec_dp4a(qt, wq_ptr, x, m, n, k);
         }
         let nrows = n as i32;
         let ncols = k as i32;
+        let mi = m as i32;
         // 256 threads = 8 warps = 8 output rows per block (one warp per row).
         let grid = rocm_rs::hip::Dim3::from((n.div_ceil(8)) as u32);
         let block = rocm_rs::hip::Dim3::from(256u32);
 
         macro_rules! launch_matvec {
             ($variant:ident, $ty:ty, $act:expr) => {{
-                let func = qt.decode_kernel($act);
                 let x_ptr = match &x.slice {
                     RocmStorageSlice::$variant(m) => m.as_ptr(),
                     _ => unreachable!(),
                 };
-                let out = self.alloc::<$ty>(n)?;
+                let out = self.alloc::<$ty>(m * n)?;
                 let out_ptr = out.as_ptr();
+                let nrows_p = &nrows as *const i32 as *mut std::ffi::c_void;
+                let ncols_p = &ncols as *const i32 as *mut std::ffi::c_void;
+                let mi_p = &mi as *const i32 as *mut std::ffi::c_void;
+                let wq_p = (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let x_p = (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let out_p = (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let func = qt.decode_kernel($act);
                 unsafe {
-                    launch_kernel(
-                        self,
-                        QuantKernel::NAME,
-                        QuantKernel::CODE,
-                        &func,
-                        grid,
-                        block,
-                        &mut [
-                            &nrows as *const i32 as *mut std::ffi::c_void,
-                            &ncols as *const i32 as *mut std::ffi::c_void,
-                            (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                        ],
-                    )?;
+                    if m == 1 {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &func,
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, wq_p, x_p, out_p],
+                        )?;
+                    } else {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &format!("{func}_mmv"),
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, mi_p, wq_p, x_p, out_p],
+                        )?;
+                    }
                 }
                 Ok(RocmStorage {
                     slice: RocmStorageSlice::$variant(out),
@@ -1223,6 +1286,7 @@ impl RocmDevice {
         qt: RocmQuantType,
         wq_ptr: *mut std::ffi::c_void,
         x: &RocmStorage,
+        m: usize,
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
@@ -1231,15 +1295,15 @@ impl RocmDevice {
         // Quantize the single activation row (m=1) to q8_1. Dispatch the quant kernel on x's dtype so
         // bf16 activations stay bf16 end-to-end (no bf16->f16 cast detour); both emit the SAME int8
         // xq + f16 xd. xs (the int block-sum) is allocated but unused -- the dp4a recomputes the sum.
-        let xq = self.alloc::<u8>(k)?;
-        let xd = self.alloc::<f16>(nblk)?;
-        let xs = self.alloc::<i32>(nblk)?;
+        let xq = self.alloc::<u8>(m * k)?;
+        let xd = self.alloc::<f16>(m * nblk)?;
+        let xs = self.alloc::<i32>(m * nblk)?;
         let xq_ptr = xq.as_ptr();
         let xd_ptr = xd.as_ptr();
         let xs_ptr = xs.as_ptr();
-        let mi = 1i32;
+        let mi = m as i32;
         let ki = k as i32;
-        let qgrid = rocm_rs::hip::Dim3::from((nblk.div_ceil(8)) as u32);
+        let qgrid = rocm_rs::hip::Dim3::from(((m * nblk).div_ceil(8)) as u32);
         let qblock = rocm_rs::hip::Dim3::from(256u32);
         let (act, x_ptr) = match &x.slice {
             RocmStorageSlice::F16(s) => (Act::F16, s.as_ptr()),
@@ -1281,25 +1345,37 @@ impl RocmDevice {
         macro_rules! launch_dp4a {
             ($variant:ident, $ty:ty) => {{
                 let func = qt.dp4a_decode_kernel(act);
-                let out = self.alloc::<$ty>(n)?;
+                let out = self.alloc::<$ty>(m * n)?;
                 let out_ptr = out.as_ptr();
+                let nrows_p = &nrows as *const i32 as *mut std::ffi::c_void;
+                let ncols_p = &ncols as *const i32 as *mut std::ffi::c_void;
+                let mi_p = &mi as *const i32 as *mut std::ffi::c_void;
+                let wq_p = (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let xq_p = (&xq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let xd_p = (&xd_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let out_p = (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
                 unsafe {
-                    launch_kernel(
-                        self,
-                        QuantKernel::NAME,
-                        QuantKernel::CODE,
-                        func,
-                        grid,
-                        block,
-                        &mut [
-                            &nrows as *const i32 as *mut std::ffi::c_void,
-                            &ncols as *const i32 as *mut std::ffi::c_void,
-                            (&wq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&xq_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&xd_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                        ],
-                    )?;
+                    if m == 1 {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            func,
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, wq_p, xq_p, xd_p, out_p],
+                        )?;
+                    } else {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &format!("{func}_mmv"),
+                            grid,
+                            block,
+                            &mut [nrows_p, ncols_p, mi_p, wq_p, xq_p, xd_p, out_p],
+                        )?;
+                    }
                 }
                 Ok(RocmStorage {
                     slice: RocmStorageSlice::$variant(out),
@@ -1563,12 +1639,17 @@ impl RocmDevice {
         &self,
         w: &RocmStorage,
         x: &RocmStorage,
+        m: usize,
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
         use hanzo_rocm_kernels::kernel::{KernelSource, QuantKernel};
+        if m == 0 || m > MMV_ROWS {
+            crate::bail!("dense_gemv: {m} activation rows, the gemv takes 1..={MMV_ROWS}");
+        }
         let n_i = n as i32;
         let k_i = k as i32;
+        let m_i = m as i32;
         // One block per output row (DGBLK=256 threads split the k-dot); see dense_gemv_core.
         let grid = rocm_rs::hip::Dim3::from(n as u32);
         let block = rocm_rs::hip::Dim3::from(256u32);
@@ -1582,24 +1663,36 @@ impl RocmDevice {
                     RocmStorageSlice::$variant(m) => m.as_ptr(),
                     other => crate::bail!("dense_gemv: x dtype {:?} != w dtype", other.dtype()),
                 };
-                let out = self.alloc::<$ty>(n)?;
+                let out = self.alloc::<$ty>(m * n)?;
                 let out_ptr = out.as_ptr();
+                let n_p = &n_i as *const i32 as *mut std::ffi::c_void;
+                let k_p = &k_i as *const i32 as *mut std::ffi::c_void;
+                let m_p = &m_i as *const i32 as *mut std::ffi::c_void;
+                let w_p = (&w_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let x_p = (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
+                let out_p = (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void;
                 unsafe {
-                    launch_kernel(
-                        self,
-                        QuantKernel::NAME,
-                        QuantKernel::CODE,
-                        $func,
-                        grid,
-                        block,
-                        &mut [
-                            &n_i as *const i32 as *mut std::ffi::c_void,
-                            &k_i as *const i32 as *mut std::ffi::c_void,
-                            (&w_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&x_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                            (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                        ],
-                    )?;
+                    if m == 1 {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            $func,
+                            grid,
+                            block,
+                            &mut [n_p, k_p, w_p, x_p, out_p],
+                        )?;
+                    } else {
+                        launch_kernel(
+                            self,
+                            QuantKernel::NAME,
+                            QuantKernel::CODE,
+                            &format!("{}_mmv", $func),
+                            grid,
+                            block,
+                            &mut [n_p, k_p, m_p, w_p, x_p, out_p],
+                        )?;
+                    }
                 }
                 Ok(RocmStorage {
                     slice: RocmStorageSlice::$variant(out),
@@ -1626,7 +1719,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
-        self.matvec_quant(RocmQuantType::Q8_0, wq, x, n, k)
+        self.matvec_quant(RocmQuantType::Q8_0, wq, x, 1, n, k)
     }
 
     /// Back-compat thin wrapper: Q4_K decode via the unified core. Kept so existing callers/tests
@@ -1638,7 +1731,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<RocmStorage> {
-        self.matvec_quant(RocmQuantType::Q4K, wq, x, n, k)
+        self.matvec_quant(RocmQuantType::Q4K, wq, x, 1, n, k)
     }
 
     /// Native Q8_0 quant GEMM (prefill): `Y[M,N] = X[M,K] (f16) * W[N,K]^T`, W kept Q8_0 in VRAM.
@@ -2144,6 +2237,251 @@ impl RocmDevice {
         })
     }
 
+    pub(crate) fn is_gfx1201(&self) -> bool {
+        self.gfx1201
+    }
+
+    pub(crate) fn grouped_q4k_enabled(&self) -> bool {
+        self.grouped_q4k.is_some()
+    }
+
+    pub(crate) fn use_grouped_q4k(&self, experts: usize, slots: usize, n: usize, k: usize) -> bool {
+        // The HIP Q8_1 quantizer indexes the activation blocks with signed ints.
+        const MAX: usize = i32::MAX as usize;
+        // The generated projection uses 32-bit element indices.
+        const DSL_MAX: usize = u32::MAX as usize;
+        (1..=256).contains(&experts)
+            && (1..=MAX).contains(&slots)
+            && (1..=MAX).contains(&n)
+            && (256..=MAX).contains(&k)
+            && k % 256 == 0
+            && slots <= MAX / (k / 32)
+            && slots.checked_mul(n).is_some()
+            && grouped_q4k_tile_capacity(slots, experts) <= MAX / n.div_ceil(4)
+            && match self.grouped_q4k {
+                Some(GroupedQ4kKernel::Hip) => true,
+                Some(GroupedQ4kKernel::Dsl) => {
+                    slots * n <= DSL_MAX
+                        && experts
+                            .checked_mul(n)
+                            .and_then(|rows| rows.checked_mul(k / 256))
+                            .and_then(|blocks| blocks.checked_mul(9))
+                            .is_some_and(|vectors| vectors <= DSL_MAX)
+                }
+                None => false,
+            }
+    }
+
+    pub(crate) fn plan_grouped_q4k(
+        &self,
+        ids: &RocmStorage,
+        experts: usize,
+        slots: usize,
+    ) -> Result<GroupedQ4kPlan> {
+        use hanzo_rocm_kernels::kernel::{KernelSource, QuantKernel};
+        use rocm_rs::hip::Dim3;
+        use std::ffi::c_void;
+
+        fn arg<T>(value: &T) -> *mut c_void {
+            std::ptr::from_ref(value).cast_mut().cast()
+        }
+
+        let ids_ptr = match &ids.slice {
+            RocmStorageSlice::U32(m) if m.count() >= slots => m.as_ptr(),
+            _ => crate::bail!("grouped Q4_K: expected one u32 expert ID per slot"),
+        };
+        let chunks = slots.div_ceil(64);
+        let capacity = grouped_q4k_tile_capacity(slots, experts);
+        let histogram = self.alloc::<i32>(chunks * (experts + 1))?;
+        let tile_expert = self.alloc::<i32>(capacity)?;
+        let tile_pos0 = self.alloc::<i32>(capacity)?;
+        let tile_nrows = self.alloc::<i32>(capacity)?;
+        let tile_count = self.alloc::<i32>(1)?;
+        let hist_ptr = histogram.as_ptr();
+        let te_ptr = tile_expert.as_ptr();
+        let tp_ptr = tile_pos0.as_ptr();
+        let tn_ptr = tile_nrows.as_ptr();
+        let count_ptr = tile_count.as_ptr();
+        let slots_i = slots as i32;
+        let experts_i = experts as i32;
+        let chunks_i = chunks as i32;
+        let capacity_i = capacity as i32;
+        let launch = |name, grid, block, args: &mut [*mut c_void]| unsafe {
+            launch_kernel(
+                self,
+                QuantKernel::NAME,
+                QuantKernel::CODE,
+                name,
+                grid,
+                block,
+                args,
+            )
+        };
+        let chunk_grid = Dim3::from(chunks as u32);
+        let chunk_block = Dim3::from(64u32);
+        launch(
+            "moe_plan_count_slots",
+            chunk_grid,
+            chunk_block,
+            &mut [
+                arg(&ids_ptr),
+                arg(&slots_i),
+                arg(&experts_i),
+                arg(&hist_ptr),
+            ],
+        )?;
+        launch(
+            "moe_plan_prefix",
+            Dim3::from(1u32),
+            Dim3::from(1u32),
+            &mut [
+                arg(&chunks_i),
+                arg(&experts_i),
+                arg(&capacity_i),
+                arg(&hist_ptr),
+                arg(&te_ptr),
+                arg(&tp_ptr),
+                arg(&tn_ptr),
+                arg(&count_ptr),
+            ],
+        )?;
+
+        // Prefill only. A scalar read validates routes and sizes the launch before any output is
+        // exposed. The router IDs, reordered slots and tile metadata stay on the GPU.
+        self.synchronize()?;
+        let tiles = self.clone_dtoh(&tile_count)?[0];
+        if tiles <= 0 || tiles > capacity_i {
+            crate::bail!("grouped Q4_K: invalid expert ID or tile count");
+        }
+
+        let slot_map = self.alloc::<i32>(slots)?;
+        let slot_ptr = slot_map.as_ptr();
+        launch(
+            "moe_plan_scatter",
+            chunk_grid,
+            chunk_block,
+            &mut [
+                arg(&ids_ptr),
+                arg(&slots_i),
+                arg(&experts_i),
+                arg(&hist_ptr),
+                arg(&count_ptr),
+                arg(&slot_ptr),
+            ],
+        )?;
+
+        Ok(GroupedQ4kPlan {
+            experts,
+            slots,
+            tiles,
+            slot_map,
+            tile_expert,
+            tile_pos0,
+            tile_nrows,
+            tile_count,
+        })
+    }
+
+    pub(crate) fn project_grouped_q4k(
+        &self,
+        plan: &GroupedQ4kPlan,
+        wbank: &RocmStorage,
+        q8: &(RocmStorage, RocmStorage, RocmStorage),
+        n: usize,
+        k: usize,
+    ) -> Result<RocmStorage> {
+        let experts = plan.experts;
+        let weight_bytes = experts
+            .checked_mul(n)
+            .and_then(|rows| rows.checked_mul(k / 256))
+            .and_then(|blocks| blocks.checked_mul(144));
+        let wbank_ptr = match &wbank.slice {
+            RocmStorageSlice::U8(m) if Some(m.size()) == weight_bytes => m.as_ptr(),
+            _ => crate::bail!("grouped Q4_K: invalid expert bank size or dtype"),
+        };
+        let (xq_ptr, xd_ptr) = match (&q8.0.slice, &q8.1.slice) {
+            (RocmStorageSlice::U8(q), RocmStorageSlice::F16(d)) => (q.as_ptr(), d.as_ptr()),
+            _ => crate::bail!("grouped Q4_K: unexpected Q8_1 buffers"),
+        };
+        let GroupedQ4kPlan { slots, tiles, .. } = *plan;
+        let cols = n.div_ceil(4) as u32;
+        let grid = tiles as u32 * cols;
+        let out = self.alloc::<f16>(slots * n)?;
+        let slot_ptr = plan.slot_map.as_ptr();
+        let te_ptr = plan.tile_expert.as_ptr();
+        let tp_ptr = plan.tile_pos0.as_ptr();
+        let tn_ptr = plan.tile_nrows.as_ptr();
+        let count_ptr = plan.tile_count.as_ptr();
+        let out_ptr = out.as_ptr();
+        // The route planner has already validated the slot IDs and the launch size.
+        match self.grouped_q4k {
+            Some(GroupedQ4kKernel::Dsl) => {
+                let meta = self.dsl_const_u32_slice(&[n as u32, k as u32, cols])?;
+                unsafe {
+                    self.dispatch_dsl_raw(
+                        "moe_grouped_q4k_gfx1201",
+                        &[
+                            wbank_ptr,
+                            xq_ptr,
+                            xd_ptr,
+                            slot_ptr,
+                            te_ptr,
+                            tp_ptr,
+                            tn_ptr,
+                            count_ptr,
+                            meta.as_ptr(),
+                            out_ptr,
+                        ],
+                        (grid, 1, 1),
+                        (128, 1, 1),
+                    )?;
+                }
+            }
+            Some(GroupedQ4kKernel::Hip) => {
+                use hanzo_rocm_kernels::kernel::{KernelSource, QuantKernel};
+                use rocm_rs::hip::Dim3;
+                use std::ffi::c_void;
+
+                fn arg<T>(value: &T) -> *mut c_void {
+                    std::ptr::from_ref(value).cast_mut().cast()
+                }
+
+                let n = n as i32;
+                let k = k as i32;
+                let cols = cols as i32;
+                unsafe {
+                    launch_kernel(
+                        self,
+                        QuantKernel::NAME,
+                        QuantKernel::CODE,
+                        "moe_q4k_grouped_gfx1201_wave4_f16",
+                        Dim3::from(grid),
+                        Dim3::from(128u32),
+                        &mut [
+                            arg(&n),
+                            arg(&k),
+                            arg(&cols),
+                            arg(&xq_ptr),
+                            arg(&xd_ptr),
+                            arg(&wbank_ptr),
+                            arg(&out_ptr),
+                            arg(&slot_ptr),
+                            arg(&te_ptr),
+                            arg(&tp_ptr),
+                            arg(&tn_ptr),
+                            arg(&count_ptr),
+                        ],
+                    )?;
+                }
+            }
+            None => crate::bail!("grouped Q4_K is disabled"),
+        }
+        Ok(RocmStorage {
+            slice: RocmStorageSlice::F16(out),
+            device: self.clone(),
+        })
+    }
+
     /// FUSED MoE expert-combine: `out[i,j] = sum_e scores[i,e] * ys[i,e,j]` in ONE launch. Replaces
     /// the engine's `ys.broadcast_mul(scores).sum(Minus2)` (a 16.7M-elem ys->f32 cast + a 16.7M-elem
     /// product temp + an 8-wide reduce at 2M blocks x 8 threads). `ys` is [ntok, topk, n] (f16/bf16/
@@ -2275,6 +2613,22 @@ impl RocmDevice {
 /// Kernel and rocBLAS launches in this process, and graph launches.
 pub(crate) static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static GRAPHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) struct GroupedQ4kPlan {
+    experts: usize,
+    slots: usize,
+    tiles: i32,
+    slot_map: SendSyncDeviceMemory<i32>,
+    tile_expert: SendSyncDeviceMemory<i32>,
+    tile_pos0: SendSyncDeviceMemory<i32>,
+    tile_nrows: SendSyncDeviceMemory<i32>,
+    tile_count: SendSyncDeviceMemory<i32>,
+}
+
+fn grouped_q4k_tile_capacity(slots: usize, experts: usize) -> usize {
+    // Each active expert can contribute one partial 32-slot tile.
+    slots.min((slots - 1) / 32 + experts)
+}
 
 unsafe fn launch_kernel(
     dev: &RocmDevice,
@@ -2412,6 +2766,124 @@ pub fn gdn_conv_rocm(x: &Tensor, w: &Tensor, state: &Tensor, fresh: bool) -> Res
             device: dev,
         }),
         (batch, seq, ch),
+        crate::op::BackpropOp::none(),
+        false,
+    ))
+}
+
+pub fn hadamard_fwht_rocm(
+    x: &Tensor,
+    signs: Option<&Tensor>,
+    block_size: usize,
+    is_inverse: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use hanzo_rocm_kernels::kernel::{KernelSource, QuantKernel};
+    let orig_shape = x.shape().clone();
+    let Some(&width) = orig_shape.dims().last() else {
+        crate::bail!("hadamard_fwht expects rank >= 1");
+    };
+    let elem_count = orig_shape.elem_count();
+    let total_blocks = (elem_count / block_size) as i64;
+    let x = x.contiguous()?;
+    if total_blocks == 0 {
+        return x.to_dtype(out_dtype);
+    }
+
+    let signs_contig = match signs {
+        Some(s) => {
+            if s.elem_count() != width {
+                crate::bail!(
+                    "hadamard_fwht signs len {} != width {width}",
+                    s.elem_count()
+                );
+            }
+            let s_f32 = if s.dtype() == DType::F32 {
+                s.contiguous()?
+            } else {
+                s.to_dtype(DType::F32)?.contiguous()?
+            };
+            Some(s_f32)
+        }
+        None => None,
+    };
+
+    let func = match (x.dtype(), out_dtype) {
+        (DType::F32, DType::F32) => "hadamard_fwht_f32_f32",
+        (DType::F16, DType::F32) => "hadamard_fwht_f16_f32",
+        (DType::F16, DType::F16) => "hadamard_fwht_f16_f16",
+        (DType::BF16, DType::F32) => "hadamard_fwht_bf16_f32",
+        (DType::BF16, DType::BF16) => "hadamard_fwht_bf16_bf16",
+        (in_dt, out_dt) => {
+            crate::bail!("hadamard_fwht_rocm unsupported dtype pair ({in_dt:?}, {out_dt:?})")
+        }
+    };
+
+    let (dev, mut px) = match &*x.storage() {
+        Storage::Rocm(r) => (r.device.clone(), unsafe {
+            r.slice.offset_ptr(x.layout().start_offset())
+        }),
+        _ => crate::bail!("hadamard_fwht_rocm requires ROCm tensor"),
+    };
+    let mut ps: *mut std::ffi::c_void = if let Some(ref sc) = signs_contig {
+        gdn_f32_ptr(sc, "hadamard_fwht_rocm signs")?
+    } else {
+        std::ptr::null_mut()
+    };
+
+    let mut b_i32 = block_size as i32;
+    let mut w_i32 = width as i32;
+    let mut has_s = i32::from(signs_contig.is_some());
+    let mut is_inv = i32::from(is_inverse);
+    let mut tot_i64 = total_blocks;
+
+    let elems_per_thread = (block_size / 256).max(1);
+    let threads = (block_size / elems_per_thread) as u32;
+    let shmem = (block_size.min(4096) * std::mem::size_of::<f32>()) as u32;
+    let grid = rocm_rs::hip::Dim3::from((total_blocks as u32).clamp(1, 65_535));
+    let block = rocm_rs::hip::Dim3::from(threads);
+
+    macro_rules! launch_fwht {
+        ($variant:ident, $ty:ty) => {{
+            let out = dev.alloc::<$ty>(elem_count)?;
+            let mut po = out.as_ptr() as *mut std::ffi::c_void;
+            unsafe {
+                launch_kernel_shmem(
+                    &dev,
+                    QuantKernel::NAME,
+                    QuantKernel::CODE,
+                    func,
+                    grid,
+                    block,
+                    shmem,
+                    &mut [
+                        &mut px as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        &mut ps as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        &mut po as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        &mut b_i32 as *mut i32 as *mut std::ffi::c_void,
+                        &mut w_i32 as *mut i32 as *mut std::ffi::c_void,
+                        &mut has_s as *mut i32 as *mut std::ffi::c_void,
+                        &mut is_inv as *mut i32 as *mut std::ffi::c_void,
+                        &mut tot_i64 as *mut i64 as *mut std::ffi::c_void,
+                    ],
+                )?;
+            }
+            RocmStorage {
+                slice: RocmStorageSlice::$variant(out),
+                device: dev,
+            }
+        }};
+    }
+
+    let out_storage = match out_dtype {
+        DType::F32 => launch_fwht!(F32, f32),
+        DType::F16 => launch_fwht!(F16, f16),
+        DType::BF16 => launch_fwht!(BF16, bf16),
+        other => crate::bail!("hadamard_fwht_rocm unsupported out_dtype {other:?}"),
+    };
+    Ok(crate::tensor::from_storage(
+        Storage::Rocm(out_storage),
+        orig_shape,
         crate::op::BackpropOp::none(),
         false,
     ))
@@ -4096,57 +4568,45 @@ impl FastReduce<'_> {
         layout: &Layout,
     ) -> Result<RocmStorageSlice> {
         match s {
-            RocmStorageSlice::U8(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::U8(out))
-            }
-            RocmStorageSlice::U32(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::U32(out))
-            }
-            RocmStorageSlice::I16(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::I16(out))
-            }
-            RocmStorageSlice::I32(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::I32(out))
-            }
-            RocmStorageSlice::I64(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::I64(out))
-            }
-            RocmStorageSlice::BF16(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::BF16(out))
-            }
-            RocmStorageSlice::F16(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::F16(out))
-            }
-            RocmStorageSlice::F32(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::F32(out))
-            }
-            RocmStorageSlice::F64(s) => {
-                let out = self.f(s, dev, layout)?;
-                Ok(RocmStorageSlice::F64(out))
-            }
+            RocmStorageSlice::U8(s) => self.f(s, dev, layout, RocmStorageSlice::U8),
+            RocmStorageSlice::U32(s) => self.f(s, dev, layout, RocmStorageSlice::U32),
+            RocmStorageSlice::I16(s) => self.f(s, dev, layout, RocmStorageSlice::I16),
+            RocmStorageSlice::I32(s) => self.f(s, dev, layout, RocmStorageSlice::I32),
+            RocmStorageSlice::I64(s) => self.f(s, dev, layout, RocmStorageSlice::I64),
+            RocmStorageSlice::BF16(s) => self.f(s, dev, layout, RocmStorageSlice::BF16),
+            RocmStorageSlice::F16(s) => self.f(s, dev, layout, RocmStorageSlice::F16),
+            RocmStorageSlice::F32(s) => self.f(s, dev, layout, RocmStorageSlice::F32),
+            RocmStorageSlice::F64(s) => self.f(s, dev, layout, RocmStorageSlice::F64),
             RocmStorageSlice::F8E4M3(_) => {
                 crate::bail!("reduce_op does not support F8E4M3 for ROCm")
             }
         }
     }
 
-    fn f<T: Copy + Send + Sync + 'static>(
+    fn f<
+        T: Copy + Send + Sync + 'static,
+        W: FnOnce(SendSyncDeviceMemory<T>) -> RocmStorageSlice,
+    >(
         &self,
         src: &SendSyncDeviceMemory<T>,
         dev: &RocmDevice,
         layout: &Layout,
-    ) -> Result<SendSyncDeviceMemory<T>> {
+        wrap: W,
+    ) -> Result<RocmStorageSlice> {
         use hanzo_rocm_kernels::kernel::ReduceKernel;
         let src_dims = layout.shape().dims();
         let src_el: usize = src_dims.iter().product();
+
+        let (name, check_empty, return_index) = match self.1 {
+            ReduceOp::Sum => ("fast_sum", false, false),
+            ReduceOp::Min => ("fast_min", true, false),
+            ReduceOp::Max => ("fast_max", true, false),
+            ReduceOp::ArgMin => ("fast_argmin", true, true),
+            ReduceOp::ArgMax => ("fast_argmax", true, true),
+        };
+        if check_empty && src_el == 0 {
+            return Err(crate::Error::EmptyTensor { op: "reduce" }.bt());
+        }
 
         let mut dims = vec![];
         let mut stride = vec![];
@@ -4165,14 +4625,6 @@ impl FastReduce<'_> {
         let el_to_sum_per_block = src_el / dst_el;
         let block_dim = usize::min(1024, el_to_sum_per_block).next_power_of_two();
 
-        let (name, _return_index) = match self.1 {
-            ReduceOp::Sum => ("fast_sum", false),
-            ReduceOp::Min => ("fast_min", false),
-            ReduceOp::Max => ("fast_max", false),
-            ReduceOp::ArgMin => ("fast_argmin", true),
-            ReduceOp::ArgMax => ("fast_argmax", true),
-        };
-
         let func_name = kernel_name::<T>(name);
 
         // Reduce reorders to [kept dims..., reduced dims...]; the kernel iterates the
@@ -4180,33 +4632,61 @@ impl FastReduce<'_> {
         // those exact arrays (NOT the raw layout) inline by value.
         let (ds, num_dims) = DimsStrides::build(&dims, &[stride.as_slice()])?;
 
-        let output = dev.alloc::<T>(dst_el)?;
         let grid = rocm_rs::hip::Dim3::from(dst_el as u32);
         let block = rocm_rs::hip::Dim3::from(block_dim as u32);
 
-        unsafe {
-            let src_ptr = src.offset_ptr(layout.start_offset());
-            let out_ptr = output.as_ptr();
+        if return_index {
+            // `fast_argmin` / `fast_argmax` always write `uint32_t` indices regardless of input `T`.
+            // Allocating `T` would corrupt memory for narrower types (f16/bf16/u8/i16) and mislabel
+            // the returned tensor dtype (e.g. F32 bit-reinterpreted u32 truncating to 0 on cast).
+            let output = dev.alloc::<u32>(dst_el)?;
+            unsafe {
+                let src_ptr = src.offset_ptr(layout.start_offset());
+                let out_ptr = output.as_ptr();
 
-            launch_kernel(
-                dev,
-                ReduceKernel::NAME,
-                ReduceKernel::CODE,
-                &func_name,
-                grid,
-                block,
-                &mut [
-                    &src_el as *const usize as *mut std::ffi::c_void,
-                    &el_to_sum_per_block as *const usize as *mut std::ffi::c_void,
-                    &num_dims as *const usize as *mut std::ffi::c_void,
-                    ds.as_arg(),
-                    (&src_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                    (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
-                ],
-            )?;
+                launch_kernel(
+                    dev,
+                    ReduceKernel::NAME,
+                    ReduceKernel::CODE,
+                    &func_name,
+                    grid,
+                    block,
+                    &mut [
+                        &src_el as *const usize as *mut std::ffi::c_void,
+                        &el_to_sum_per_block as *const usize as *mut std::ffi::c_void,
+                        &num_dims as *const usize as *mut std::ffi::c_void,
+                        ds.as_arg(),
+                        (&src_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                    ],
+                )?;
+            }
+            Ok(RocmStorageSlice::U32(output))
+        } else {
+            let output = dev.alloc::<T>(dst_el)?;
+            unsafe {
+                let src_ptr = src.offset_ptr(layout.start_offset());
+                let out_ptr = output.as_ptr();
+
+                launch_kernel(
+                    dev,
+                    ReduceKernel::NAME,
+                    ReduceKernel::CODE,
+                    &func_name,
+                    grid,
+                    block,
+                    &mut [
+                        &src_el as *const usize as *mut std::ffi::c_void,
+                        &el_to_sum_per_block as *const usize as *mut std::ffi::c_void,
+                        &num_dims as *const usize as *mut std::ffi::c_void,
+                        ds.as_arg(),
+                        (&src_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                        (&out_ptr) as *const *mut std::ffi::c_void as *mut std::ffi::c_void,
+                    ],
+                )?;
+            }
+            Ok(wrap(output))
         }
-
-        Ok(output)
     }
 }
 

@@ -1,0 +1,10 @@
+{
+  "title": "Hanzo ML",
+  "pages": [
+    "index",
+    "dsl",
+    "quantization",
+    "low-memory",
+    "backends"
+  ]
+}

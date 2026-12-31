@@ -45,6 +45,8 @@ fn supports(dtype: GgmlDType) -> bool {
             | GgmlDType::IQ1_S
             | GgmlDType::PQ2_0
             | GgmlDType::PTQ1_0
+            | GgmlDType::Q1_0
+            | GgmlDType::Q2_0
     )
 }
 
@@ -54,7 +56,8 @@ fn qk_for(dtype: GgmlDType) -> usize {
         GgmlDType::Q4_0 | GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1 | GgmlDType::Q8_0 => {
             32
         }
-        GgmlDType::PQ2_0 | GgmlDType::PTQ1_0 => 128,
+        GgmlDType::Q2_0 => 64,
+        GgmlDType::PQ2_0 | GgmlDType::PTQ1_0 | GgmlDType::Q1_0 => 128,
         GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => 256,
         GgmlDType::IQ2_XXS
         | GgmlDType::IQ2_XS
@@ -92,7 +95,9 @@ fn ds_layout_for(dtype: GgmlDType) -> DsLayout {
         | GgmlDType::IQ3_S
         | GgmlDType::IQ4_XS
         | GgmlDType::PQ2_0
-        | GgmlDType::PTQ1_0 => DsLayout::D4,
+        | GgmlDType::PTQ1_0
+        | GgmlDType::Q1_0
+        | GgmlDType::Q2_0 => DsLayout::D4,
         // IQ1_S carries a delta bias -> needs the activation sum (ds = scale + sum), i.e. DS4.
         GgmlDType::IQ1_S => DsLayout::DS4,
         _ => unreachable!(),
@@ -163,6 +168,8 @@ fn mmq_launcher(dtype: GgmlDType) -> Option<MmqLauncher> {
         GgmlDType::IQ1_S => ffi::launch_mmq_gguf_iq1_s,
         GgmlDType::PQ2_0 => ffi::launch_mmq_gguf_pq2_0,
         GgmlDType::PTQ1_0 => ffi::launch_mmq_gguf_ptq1_0,
+        GgmlDType::Q1_0 => ffi::launch_mmq_gguf_q1_0,
+        GgmlDType::Q2_0 => ffi::launch_mmq_gguf_q2_0,
         _ => return None,
     };
     Some(f)
@@ -285,6 +292,38 @@ pub(crate) fn compute_cap(dev: &CudaDevice) -> i32 {
     get_device_info(dev).cc
 }
 
+static BLACKWELL_TERNARY_FP4_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+/// Programmatically enable or disable the Blackwell SM120a/SM121a packed ternary (`PQ2_0` /
+/// `PTQ1_0`) -> FP4 block-scaled Tensor Core MMA path in `fast_mmq::try_fwd`.
+pub fn set_blackwell_ternary_fp4(enabled: Option<bool>) {
+    let v = match enabled {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    BLACKWELL_TERNARY_FP4_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true if the native Blackwell SM120a/SM121a packed ternary -> FP4 Tensor Core MMA
+/// path was compiled into `hanzo-kernels`.
+pub fn blackwell_ternary_fp4_compiled() -> bool {
+    unsafe { hanzo_kernels::ffi::hanzo_blackwell_fp4_ternary_compiled() != 0 }
+}
+
+fn blackwell_ternary_fp4_enabled() -> bool {
+    match BLACKWELL_TERNARY_FP4_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    matches!(
+        std::env::var("HANZO_TERNARY_FP4_MMA").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "on")
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
@@ -325,7 +364,10 @@ pub fn try_fwd(
 
     let qk = qk_for(w_dtype);
     if !k.is_multiple_of(qk)
-        || (matches!(w_dtype, GgmlDType::PQ2_0 | GgmlDType::PTQ1_0) && !k.is_multiple_of(256))
+        || (matches!(
+            w_dtype,
+            GgmlDType::PQ2_0 | GgmlDType::PTQ1_0 | GgmlDType::Q1_0 | GgmlDType::Q2_0
+        ) && !k.is_multiple_of(256))
     {
         return Ok(None);
     }
@@ -392,6 +434,63 @@ pub fn try_fwd(
     let weight_ptr = qstorage.device_ptr()? as *const std::ffi::c_void;
     let stride_row_x = (k / qk) as i64;
     let di = get_device_info(dev);
+
+    // Native Blackwell SM120a/SM121a packed PQ2_0/PTQ1_0 -> FP4 Tensor Core MMA fast path
+    // (`OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`, zero full-FP4 weight copy in VRAM).
+    // Opt-in via `HANZO_TERNARY_FP4_MMA=1` (preserves exact Q8_1 MMQ default for existing tests).
+    if matches!(w_dtype, GgmlDType::PQ2_0 | GgmlDType::PTQ1_0)
+        && di.cc >= 1200
+        && di.cc < 1300
+        && b_size >= 16
+        && k.is_multiple_of(128)
+        && blackwell_ternary_fp4_enabled()
+        && unsafe { hanzo_kernels::ffi::hanzo_blackwell_fp4_ternary_compiled_for_cc(di.cc) } != 0
+    {
+        let fp4_scratch_bytes = unsafe {
+            hanzo_kernels::ffi::hanzo_blackwell_fp4_ternary_scratch_bytes(b_size as i64, k as i64)
+        };
+        drop(_workspace_guard);
+        let (fp4_scratch_ptr, _fp4_ws_guard) =
+            workspace_ensure(&MMQ_WORKSPACE, dev, fp4_scratch_bytes)?;
+        let out = unsafe { dev.alloc::<f32>(nrows * b_size)? };
+        let out_ptr = out.device_ptr(&stream).0 as *mut f32;
+        unsafe {
+            match w_dtype {
+                GgmlDType::PQ2_0 => hanzo_kernels::ffi::launch_blackwell_fp4_pq2_0(
+                    weight_ptr,
+                    rhs_ptr as *const f32,
+                    fp4_scratch_ptr as *mut std::ffi::c_void,
+                    out_ptr,
+                    b_size as i64,
+                    nrows as i64,
+                    k as i64,
+                    stream_ptr,
+                ),
+                GgmlDType::PTQ1_0 => hanzo_kernels::ffi::launch_blackwell_fp4_ptq1_0(
+                    weight_ptr,
+                    rhs_ptr as *const f32,
+                    fp4_scratch_ptr as *mut std::ffi::c_void,
+                    out_ptr,
+                    b_size as i64,
+                    nrows as i64,
+                    k as i64,
+                    stream_ptr,
+                ),
+                _ => unreachable!(),
+            }
+        }
+        let mut out_shape = rhs_l.shape().dims().to_vec();
+        out_shape.pop();
+        out_shape.push(nrows);
+        let out_storage = CudaStorage::wrap_cuda_slice(out, dev.clone());
+        if input_dtype == DType::F32 {
+            return Ok(Some((out_storage, out_shape.into())));
+        } else {
+            let out_layout = crate::Layout::contiguous(Shape::from(out_shape.clone()));
+            let cast_storage = out_storage.to_dtype(&out_layout, input_dtype)?;
+            return Ok(Some((cast_storage, out_shape.into())));
+        }
+    }
 
     let out = unsafe { dev.alloc::<f32>(nrows * b_size)? };
     let stride_col_dst = nrows as i64;
@@ -530,6 +629,8 @@ fn moe_mmq_launcher(dtype: GgmlDType) -> Option<MoeMmqLauncher> {
         GgmlDType::IQ1_S => ffi::launch_mmq_gguf_moe_iq1_s,
         GgmlDType::PQ2_0 => ffi::launch_mmq_gguf_moe_pq2_0,
         GgmlDType::PTQ1_0 => ffi::launch_mmq_gguf_moe_ptq1_0,
+        GgmlDType::Q1_0 => ffi::launch_mmq_gguf_moe_q1_0,
+        GgmlDType::Q2_0 => ffi::launch_mmq_gguf_moe_q2_0,
         _ => return None,
     };
     Some(f)
@@ -564,7 +665,10 @@ pub(crate) fn indexed_moe_grouped(
 
     let qk = qk_for(w_dtype);
     if !k.is_multiple_of(qk)
-        || (matches!(w_dtype, GgmlDType::PQ2_0 | GgmlDType::PTQ1_0) && !k.is_multiple_of(256))
+        || (matches!(
+            w_dtype,
+            GgmlDType::PQ2_0 | GgmlDType::PTQ1_0 | GgmlDType::Q1_0 | GgmlDType::Q2_0
+        ) && !k.is_multiple_of(256))
     {
         return Ok(None);
     }

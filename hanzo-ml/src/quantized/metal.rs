@@ -4,16 +4,26 @@ use crate::{DType, Layout, MetalDevice, MetalStorage, Result, Shape, D};
 use hanzo_metal_kernels::metal::Buffer;
 use std::sync::{Arc, OnceLock};
 
+#[path = "metal_ops.rs"]
+mod ops;
+#[path = "metal_prefill.rs"]
+pub mod prefill;
+
+pub use ops::hadamard_fwht;
+pub use prefill::{
+    metal_pq2_steel_prefill_enabled, set_metal_pq2_steel_prefill, METAL_PQ2_PREFILL_MIN_M,
+};
+
 /// Largest batch (`m`) routed to the batched matvec instead of the prefill GEMM in `fwd`. Below this
 /// the matvec wins (weights stream once, reused across the m columns in cache); above it the GEMM's
 /// tile-fill weight-reuse wins. MEASURED matvec/GEMM crossover on the K-quant decode weights (dbc M4
 /// Max, Qwen3-1.7B-Q4_K_M): matvec 150 t/s at m=5, a TIE at m=9 (114 = 114 t/s), GEMM ahead by m=13.
-/// Default 8 is the safe side of the tie. Do NOT raise this without re-measuring -- above the crossover
-/// the GEMM is faster; `HANZO_METAL_MATVEC_MAX` overrides it for that re-measurement.
+/// Default 8 is the safe side of the tie. Do NOT raise this without re-measuring: above the crossover
+/// the GEMM is faster; `ML_METAL_MATVEC_MAX` overrides it for that re-measurement.
 fn metal_matvec_max() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
-        std::env::var("HANZO_METAL_MATVEC_MAX")
+        crate::ml_env_var("ML_METAL_MATVEC_MAX", "HANZO_METAL_MATVEC_MAX")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(8)
@@ -181,6 +191,14 @@ impl QMetalStorage {
             GgmlDType::PTQ1_0 => {
                 let vec: Vec<crate::quantized::BlockPTQ1_0> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockPTQ1_0::to_float(&vec, &mut out);
+            }
+            GgmlDType::Q1_0 => {
+                let vec: Vec<crate::quantized::BlockQ1_0> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockQ1_0::to_float(&vec, &mut out);
+            }
+            GgmlDType::Q2_0 => {
+                let vec: Vec<crate::quantized::BlockQ2_0> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockQ2_0::to_float(&vec, &mut out);
             }
             // dbc-validation: dequant-to-float not wired for these newer ternary/FP4
             // codecs on the Metal readback path (GAP in source). Bail honestly rather
@@ -353,6 +371,143 @@ impl QMetalStorage {
         ))
     }
 
+    /// Dispatch a generated ternary DSL kernel (`PQ2_0` or `PTQ1_0`, `is_gemm` = decode vs prefill)
+    /// when enabled and eligible; falls back cleanly to legacy (and counts every dispatch).
+    #[allow(clippy::too_many_arguments)]
+    fn try_dispatch_ternary_dsl(
+        &self,
+        device: &crate::MetalDevice,
+        kdtype: hanzo_metal_kernels::GgmlDType,
+        storage: &MetalStorage,
+        layout: &crate::Layout,
+        dst: &hanzo_metal_kernels::metal::Buffer,
+        m_total: usize,
+        n: usize,
+        k: usize,
+        src1_bf16: bool,
+        is_gemm: bool,
+    ) -> Result<bool> {
+        use crate::quantized::dsl::{self, QkBackend, QkImpl, QkOp};
+        use hanzo_metal_kernels::GgmlDType;
+        let pq2_sel = dsl::select_impl(QkBackend::Metal, QkOp::Pq2 { m: m_total, n, k });
+        let ptq1_sel = dsl::select_impl(QkBackend::Metal, QkOp::Ptq1 { m: m_total, n, k });
+        let (selected, elig, legacy_name, ineligible_name) = match (kdtype, is_gemm, src1_bf16) {
+            (GgmlDType::PQ2_0, false, false) => (
+                pq2_sel,
+                dsl::pq2_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mv_pq2_0_f32",
+                "kernel_mul_mv_pq2_0_f32[dsl-ineligible]",
+            ),
+            (GgmlDType::PQ2_0, false, true) => (
+                pq2_sel,
+                dsl::pq2_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mv_pq2_0_bf16",
+                "kernel_mul_mv_pq2_0_bf16[dsl-ineligible]",
+            ),
+            (GgmlDType::PQ2_0, true, false) => (
+                pq2_sel,
+                dsl::pq2_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mm_pq2_0_f32",
+                "kernel_mul_mm_pq2_0_f32[dsl-ineligible]",
+            ),
+            (GgmlDType::PQ2_0, true, true) => (
+                pq2_sel,
+                dsl::pq2_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mm_pq2_0_bf16",
+                "kernel_mul_mm_pq2_0_bf16[dsl-ineligible]",
+            ),
+            (GgmlDType::PTQ1_0, false, false) => (
+                ptq1_sel,
+                dsl::ptq1_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mv_ptq1_0_f32",
+                "kernel_mul_mv_ptq1_0_f32[dsl-ineligible]",
+            ),
+            (GgmlDType::PTQ1_0, false, true) => (
+                ptq1_sel,
+                dsl::ptq1_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mv_ptq1_0_bf16",
+                "kernel_mul_mv_ptq1_0_bf16[dsl-ineligible]",
+            ),
+            (GgmlDType::PTQ1_0, true, false) => (
+                ptq1_sel,
+                dsl::ptq1_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mm_ptq1_0_f32",
+                "kernel_mul_mm_ptq1_0_f32[dsl-ineligible]",
+            ),
+            (GgmlDType::PTQ1_0, true, true) => (
+                ptq1_sel,
+                dsl::ptq1_dsl_eligible(n, k, self.buffer.length()),
+                "kernel_mul_mm_ptq1_0_bf16",
+                "kernel_mul_mm_ptq1_0_bf16[dsl-ineligible]",
+            ),
+            _ => return Ok(false),
+        };
+        if selected != QkImpl::Dsl {
+            dsl::note_dispatch(QkImpl::Legacy, legacy_name, n, k);
+            return Ok(false);
+        }
+        let Ok(nwords) = elig else {
+            dsl::note_dispatch(QkImpl::Legacy, ineligible_name, n, k);
+            return Ok(false);
+        };
+        let (artifact, meta_words, grid, block) = if !is_gemm {
+            let (a, nsg, nr0) = match kdtype {
+                GgmlDType::PTQ1_0 => dsl::ptq1_matvec_artifact(n, src1_bf16),
+                _ => dsl::pq2_matvec_artifact(n, src1_bf16),
+            };
+            (
+                a,
+                [k as u32, n as u32, nwords as u32],
+                objc2_metal::MTLSize {
+                    width: n.div_ceil(nsg * nr0),
+                    height: 1,
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: 32,
+                    height: nsg,
+                    depth: 1,
+                },
+            )
+        } else {
+            let (a, bm) = match kdtype {
+                GgmlDType::PTQ1_0 => dsl::ptq1_matmul_artifact(m_total, n, src1_bf16),
+                _ => dsl::pq2_matmul_artifact(m_total, n, src1_bf16),
+            };
+            (
+                a,
+                [m_total as u32, n as u32, k as u32],
+                objc2_metal::MTLSize {
+                    width: m_total.div_ceil(bm),
+                    height: n.div_ceil(64),
+                    depth: 1,
+                },
+                objc2_metal::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            )
+        };
+        let meta = device.dsl_const_u32(&meta_words)?;
+        let x_off = layout.start_offset() * storage.dtype().size_in_bytes();
+        device.dispatch_dsl(
+            artifact,
+            &[
+                (&self.buffer, 0),
+                (storage.buffer(), x_off),
+                (dst, 0),
+                (&meta, 0),
+            ],
+            2,
+            &[0u32; 8],
+            grid,
+            block,
+        )?;
+        dsl::note_dispatch(QkImpl::Dsl, artifact, n, k);
+        Ok(true)
+    }
+
     fn fwd_mv(
         &self,
         self_shape: &Shape,
@@ -398,6 +553,8 @@ impl QMetalStorage {
                     | hanzo_metal_kernels::GgmlDType::Q6K
                     | hanzo_metal_kernels::GgmlDType::PQ2_0
                     | hanzo_metal_kernels::GgmlDType::PTQ1_0
+                    | hanzo_metal_kernels::GgmlDType::Q1_0
+                    | hanzo_metal_kernels::GgmlDType::Q2_0
             );
         let out_dtype = if src1_bf16 { DType::BF16 } else { DType::F32 };
         let dst = device
@@ -405,6 +562,16 @@ impl QMetalStorage {
             .with_size_for(dst_shape.elem_count(), out_dtype)
             .with_label("qmatmul")
             .build()?;
+        // PQ2_0 / PTQ1_0 decode (m == 1): generated DSL matvec when selected, else legacy hand kernel.
+        if m == 1
+            && self.try_dispatch_ternary_dsl(
+                &device, kdtype, storage, layout, &dst, m, n, k, src1_bf16, false,
+            )?
+        {
+            let dst_storage =
+                crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), out_dtype);
+            return Ok((dst_storage, dst_shape));
+        }
         let encoder = device.command_encoder()?;
         // Single batched matvec: the m activation columns dispatch as one grid (grid height = ne11 = m),
         // so the weight row-block each threadgroup streams is reused across the m columns in cache --
@@ -463,7 +630,7 @@ impl QMetalStorage {
         // matvec: weights stream once and reuse across the m columns in cache, vs the prefill GEMM whose
         // K-quant tiling is built for ~512-row prefill and wastes most of the tile on a handful of rows
         // (~6x the per-matmul cost, measured on the spec-decode verify). Threshold = measured matvec/GEMM
-        // crossover; HANZO_METAL_MATVEC_MAX overrides for re-measurement.
+        // crossover; ML_METAL_MATVEC_MAX overrides for re-measurement.
         //
         // ONLY the quantized weight families take this route. Their matvec kernels index src0/src1 in
         // block/element units, so `call_quantized_matmul_mv_t`'s zero byte-strides are correct and rows
@@ -471,6 +638,14 @@ impl QMetalStorage {
         // (zero) byte strides AND grids only ne01/align rows -- silently wrong at m>1. Dense weights stay
         // on the prefill GEMM (correct). Full dense-matvec support (real strides + row grid) is a follow-up.
         let mv_kdtype: hanzo_metal_kernels::GgmlDType = self.dtype.try_into()?;
+        // Native Steel `simdgroup_float8x8` tiled prefill GEMM for `PQ2_0` and `PTQ1_0` (`M >= 5`,
+        // `F32` / `F16` / `BF16`). Checked ahead of `metal_matvec_max()` (8) because the `BM=16`
+        // tiled kernel beats batched matvec on Apple Silicon starting at `M = 5`.
+        if let Some(res) =
+            self.try_dispatch_pq2_ptq1_prefill(self_shape, storage, layout, mv_kdtype)?
+        {
+            return Ok(res);
+        }
         let dense_weight = matches!(
             mv_kdtype,
             hanzo_metal_kernels::GgmlDType::F16
@@ -501,6 +676,8 @@ impl QMetalStorage {
                     | hanzo_metal_kernels::GgmlDType::Q6K
                     | hanzo_metal_kernels::GgmlDType::PQ2_0
                     | hanzo_metal_kernels::GgmlDType::PTQ1_0
+                    | hanzo_metal_kernels::GgmlDType::Q1_0
+                    | hanzo_metal_kernels::GgmlDType::Q2_0
             );
         let out_dtype = if src1_bf16 { DType::BF16 } else { DType::F32 };
         let dst = device
@@ -508,11 +685,27 @@ impl QMetalStorage {
             .with_size_for(dst_shape.elem_count(), out_dtype)
             .with_label("qmatmul")
             .build()?;
-        let encoder = device.command_encoder()?;
 
         if !src1_bf16 {
             assert_eq!(storage.dtype(), DType::F32);
         }
+
+        if self_shape.rank() == 2 {
+            let m_total: usize = src_shape.dims()[..src_shape.rank() - 1].iter().product();
+            if self.try_dispatch_ternary_dsl(
+                &device, kdtype, storage, layout, &dst, m_total, n, k, src1_bf16, true,
+            )? {
+                let dst_storage = crate::MetalStorage::new(
+                    dst,
+                    device.clone(),
+                    dst_shape.elem_count(),
+                    out_dtype,
+                );
+                return Ok((dst_storage, dst_shape));
+            }
+        }
+
+        let encoder = device.command_encoder()?;
 
         if self_shape.rank() > 4 {
             crate::bail!("weight rank ({}) must be <= 4", self_shape.rank())
@@ -579,215 +772,6 @@ impl QMetalStorage {
         self.device.flush_and_wait_current()?;
         Ok(read_to_vec::<u8>(&buffer, self.storage_size_in_bytes()))
     }
-
-    /// One expert's quantized weights `[n, k]` times `x` `[m, k]` (contiguous f32), read straight out
-    /// of the resident `[E, n, k]` bank at byte offset `weight_offset` -- no dequant, no copy.
-    /// Returns `[m, n]` f32. Decode (m==1) uses the matvec kernel (same as `fwd_mv`); prefill (m>1)
-    /// uses the matmul kernel (same as `fwd`), each just offset into the bank by `weight_offset`.
-    #[allow(dead_code)]
-    fn moe_expert_matmul(
-        &self,
-        x: &MetalStorage,
-        weight_offset: usize,
-        m: usize,
-        n: usize,
-        k: usize,
-    ) -> Result<MetalStorage> {
-        use crate::MetalError;
-        let device = self.device.clone();
-        let dst = device.new_buffer(m * n, DType::F32, "moe_expert_matmul")?;
-        let dtype: hanzo_metal_kernels::GgmlDType = self.dtype.try_into()?;
-        let encoder = device.command_encoder()?;
-        if m == 1 {
-            hanzo_metal_kernels::call_quantized_matmul_mv_t_offset(
-                device.device(),
-                &encoder,
-                device.kernels(),
-                dtype,
-                (1, 1, n, k),
-                x.buffer(),
-                0,
-                &self.buffer,
-                weight_offset,
-                0,
-                &dst,
-                false,
-            )
-            .map_err(MetalError::from)?;
-        } else {
-            // src0 = weight [n, k], src1 = x [m, k] (both 4D-padded, contiguous), as in `fwd`.
-            let bs = self.dtype.block_size() as f32;
-            let ts = self.dtype.type_size() as f32;
-            let w_l = crate::Layout::contiguous(&[1, 1, n, k]);
-            let w_stride = w_l
-                .stride()
-                .iter()
-                .map(|x| (*x as f32 * (ts / bs)) as usize)
-                .collect::<Vec<_>>();
-            let x_l = crate::Layout::contiguous(&[1, 1, m, k]);
-            let x_stride = x_l
-                .stride()
-                .iter()
-                .map(|x| x * DType::F32.size_in_bytes())
-                .collect::<Vec<_>>();
-            hanzo_metal_kernels::call_quantized_matmul_mm_t_offset(
-                device.device(),
-                &encoder,
-                device.kernels(),
-                dtype,
-                w_l.dims(),
-                &w_stride,
-                &self.buffer,
-                weight_offset,
-                x_l.dims(),
-                &x_stride,
-                x.buffer(),
-                0,
-                &[1, 1, m, n],
-                0,
-                &dst,
-                false,
-            )
-            .map_err(MetalError::from)?;
-        }
-        drop(encoder); // dbc-validation: release CommandsGuard borrow of `device` before move
-        Ok(MetalStorage::new(dst, device, m * n, DType::F32))
-    }
-
-    /// Keep-quantized indexed MoE forward, mirroring the CUDA fused path but on Metal's unified
-    /// memory: the `[E, n, k]` GGUF expert bank stays quantized in `self.buffer` (no whole-bank
-    /// dequant, the multi-GB f32 OOM), and each routed expert's matvec reads its slice by byte
-    /// offset via the native quant matvec kernel. Slots are grouped by expert host-side (router ids
-    /// are tiny), gathered, run, and scattered back -- cost scales with active experts, not E.
-    pub fn indexed_moe_forward(
-        &self,
-        self_shape: &Shape,   // [num_experts, n, k]
-        input: &MetalStorage, // [t, 1 (gate/up) or topk (down), k]
-        input_l: &crate::Layout,
-        ids: &MetalStorage, // [t, topk]
-        ids_l: &crate::Layout,
-    ) -> Result<(MetalStorage, Shape)> {
-        // Fused ggml `mul_mv_id` (decode) / `mul_mm_id` (prefill): ONE dispatch computes every routed
-        // (token, expert-slot) product, reading the expert id per row from the on-device `ids` buffer.
-        // Replaces the per-expert host loop -- which did an `ids.to_vec1` device->host sync plus a
-        // gather/matmul/scatter per expert, per projection, per layer. The [E, n, k] GGUF bank stays
-        // quantized and resident in `self.buffer`; each expert block is `expert_bytes` apart.
-        let device = self.device.clone();
-        let (e_cnt, n, k) = self_shape.dims3()?;
-        let (t, topk) = ids_l.shape().dims2()?;
-        let s = input_l.shape().dim(1)?; // 1 (gate/up: shared input) or topk (down: per-slot)
-
-        // Mirrors the CUDA indexed-MoE contract: inputs arrive contiguous at offset 0.
-        if !input_l.is_contiguous() || input_l.start_offset() != 0 {
-            crate::bail!("indexed_moe_forward: input must be contiguous at offset 0");
-        }
-        if !ids_l.is_contiguous() || ids_l.start_offset() != 0 {
-            crate::bail!("indexed_moe_forward: ids must be contiguous at offset 0");
-        }
-
-        let block_size = self.dtype.block_size();
-        let type_size = self.dtype.type_size();
-        if !k.is_multiple_of(block_size) {
-            crate::bail!("indexed_moe_forward: k {k} not a multiple of block size {block_size}");
-        }
-        let expert_bytes = n * (k / block_size) * type_size;
-        // Metal setBuffer:offset: needs a 4-byte-aligned offset; holds for every GGML block size at
-        // even n, which real weight dims always are. Fail loudly otherwise.
-        if !expert_bytes.is_multiple_of(4) {
-            crate::bail!(
-                "indexed_moe_forward: expert stride {expert_bytes} bytes not 4-byte aligned"
-            );
-        }
-
-        let none = crate::op::BackpropOp::none();
-        // src1: [t, s, k] contiguous f32, resident on the Metal device.
-        let input_t = crate::tensor::from_storage(
-            crate::Storage::Metal(input.clone()),
-            input_l.shape().clone(),
-            none.clone(),
-            false,
-        );
-        let x_f32 = input_t.to_dtype(DType::F32)?.contiguous()?;
-
-        // ids: [t, topk] contiguous u32, resident on the Metal device (read on-GPU by the kernel).
-        let ids_t = crate::tensor::from_storage(
-            crate::Storage::Metal(ids.clone()),
-            ids_l.shape().clone(),
-            none,
-            false,
-        );
-        let ids_u32 = ids_t.to_dtype(DType::U32)?.contiguous()?;
-
-        let dst = device.new_buffer(t * topk * n, DType::F32, "moe_mv_id")?;
-        let kdtype: hanzo_metal_kernels::GgmlDType = self.dtype.try_into()?;
-
-        let (x_store, _) = x_f32.storage_and_layout();
-        let x_metal = match &*x_store {
-            crate::Storage::Metal(st) => st,
-            _ => crate::bail!("indexed_moe_forward: x not on metal after contiguous()"),
-        };
-        let (ids_store, _) = ids_u32.storage_and_layout();
-        let ids_metal = match &*ids_store {
-            crate::Storage::Metal(st) => st,
-            _ => crate::bail!("indexed_moe_forward: ids not on metal after contiguous()"),
-        };
-
-        {
-            let encoder = device.command_encoder()?;
-            // Prefill (t>1) rides the fused expert-grouped GEMM (mul_mm_id): each expert's weight is
-            // read once and amortized over its routed tokens. Decode (t==1) keeps the per-slot matvec
-            // (mul_mv_id). Identical arg block and [t,topk,n] output, so only the kernel differs.
-            if t > 1 {
-                hanzo_metal_kernels::call_mul_mm_id(
-                    device.device(),
-                    &encoder,
-                    device.kernels(),
-                    kdtype,
-                    e_cnt,
-                    n,
-                    k,
-                    t,
-                    topk,
-                    s,
-                    expert_bytes,
-                    &self.buffer,
-                    0,
-                    x_metal.buffer(),
-                    0,
-                    ids_metal.buffer(),
-                    0,
-                    &dst,
-                    0,
-                )
-            } else {
-                hanzo_metal_kernels::call_mul_mv_id(
-                    device.device(),
-                    &encoder,
-                    device.kernels(),
-                    kdtype,
-                    e_cnt,
-                    n,
-                    k,
-                    t,
-                    topk,
-                    s,
-                    expert_bytes,
-                    &self.buffer,
-                    0,
-                    x_metal.buffer(),
-                    0,
-                    ids_metal.buffer(),
-                    0,
-                    &dst,
-                    0,
-                )
-            }
-            .map_err(crate::MetalError::from)?;
-        }
-
-        let out_storage = MetalStorage::new(dst, device, t * topk * n, DType::F32);
-        Ok((out_storage, (t, topk, n).into()))
-    }
 }
 
 pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
@@ -849,6 +833,8 @@ impl TryFrom<GgmlDType> for hanzo_metal_kernels::GgmlDType {
             GgmlDType::IQ4_XS => hanzo_metal_kernels::GgmlDType::IQ4_XS,
             GgmlDType::PQ2_0 => hanzo_metal_kernels::GgmlDType::PQ2_0,
             GgmlDType::PTQ1_0 => hanzo_metal_kernels::GgmlDType::PTQ1_0,
+            GgmlDType::Q1_0 => hanzo_metal_kernels::GgmlDType::Q1_0,
+            GgmlDType::Q2_0 => hanzo_metal_kernels::GgmlDType::Q2_0,
             #[allow(unreachable_patterns)]
             other => crate::bail!("no Metal quantized kernel for dtype {other:?}"),
         };

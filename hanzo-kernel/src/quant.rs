@@ -142,7 +142,7 @@ fn byte_at(a: &Array<u32>, base: usize, i: usize) -> u32 {
 
 // get_scale_min_k4 scale component (llama.cpp), from the 12 packed scale bytes at scbase.
 #[device]
-fn q4k_sc(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
+pub fn q4k_sc(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
     let mut r = byte_at(wsc, scbase, j) & 63;
     if j >= 4 {
         r = (byte_at(wsc, scbase, j + 4) & 15) | ((byte_at(wsc, scbase, j - 4) >> 6) << 4);
@@ -151,7 +151,7 @@ fn q4k_sc(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
 }
 // get_scale_min_k4 min component.
 #[device]
-fn q4k_m(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
+pub fn q4k_m(wsc: &Array<u32>, scbase: usize, j: usize) -> u32 {
     let mut r = byte_at(wsc, scbase, j + 4) & 63;
     if j >= 4 {
         r = (byte_at(wsc, scbase, j + 4) >> 4) | ((byte_at(wsc, scbase, j) >> 6) << 4);
@@ -2180,7 +2180,7 @@ pub fn matvec_q8_dp4a_i8_run<R: Runtime>(
 // error, amplified by the near-cancellation of the affine dp4a sum (sub-block partials are hundreds of
 // x the output), garbled qwen3 decode. Renormalize subnormals via one f32 subtract of the magic bias.
 #[device]
-fn f16lo_to_f32(h: u32) -> f32 {
+pub fn f16lo_to_f32(h: u32) -> f32 {
     let magic = 113u32 << 23; // 2^-14 in f32 bits, the subnormal renormalization bias
     let shifted_exp = 0x7C00u32 << 13; // fp16 exponent mask, shifted into f32 position
     let mut o = (h & 0x7FFF) << 13; // exponent + mantissa, shifted to f32

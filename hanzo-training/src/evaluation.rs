@@ -4,14 +4,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Evaluation configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvaluationConfig {
-    pub benchmarks: Vec<String>,
-    pub metrics: Vec<String>,
-    pub eval_dataset: Option<String>,
-    pub output_dir: Option<String>,
-}
+pub use crate::config::EvaluationConfig;
 
 /// Evaluation results
 #[derive(Debug, Clone, Serialize, Deserialize)]

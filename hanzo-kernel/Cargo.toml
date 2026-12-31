@@ -4,20 +4,21 @@
 
 [package]
 name = "hanzo-kernel"
-version = "0.2.45"
+version = "0.2.49"
 edition = "2021"
-description = "Hanzo's first-party GPU kernel DSL: one Rust source, lowered to CUDA/ROCm/Vulkan/Metal."
+description = "Hanzo's first-party GPU kernel DSL: one Rust source, lowered to CUDA/ROCm/Vulkan/Metal/WGPU(DX12)."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hanzoai/ml"
 documentation = "https://docs.rs/hanzo-kernel"
 readme = "README.md"
-keywords = ["gpu", "kernel", "cuda", "vulkan", "metal"]
+keywords = ["gpu", "kernel", "cuda", "vulkan", "metal", "wgpu", "dx12"]
 categories = ["hardware-support", "science"]
 
 [dependencies]
 # CubeCL is the lowering engine (the value); hanzo-kernel is the namespace (the place).
 # Kernel source only ever names `hanzo_kernel::*` -- `cubecl` appears nowhere but this manifest.
 cubecl = { version = "0.10", default-features = false }
+cubecl-cpp = { version = "0.10", default-features = false }
 hanzo-kernel-macros = { path = "../hanzo-kernel-macros", version = "0.1.3" }
 half = "2"
 # The ROCm backend deps our own published fork of cubecl-hip rather than the cubecl facade's `hip`
@@ -31,6 +32,11 @@ hanzo-cubecl-hip = { version = "0.10", optional = true }
 [features]
 default = ["cpu"]
 cpu = ["cubecl/cpu"]
+# Portable WGSL lowering via cubecl-wgpu (`wgpu<wgsl>` -> DirectX 12 HLSL/DXIL on Xbox Series X|S & Windows, plus WebGPU/Vulkan/Metal).
+wgpu = ["cubecl/wgpu"]
+wgsl = ["wgpu"]
+dx12 = ["wgpu"]
+webgpu = ["wgpu"]
 vulkan = ["cubecl/wgpu", "cubecl/vulkan"]
 spirv-dump = ["cubecl/spirv-dump"]
 metal = ["cubecl/wgpu", "cubecl/metal"]
@@ -39,6 +45,18 @@ cuda = ["cubecl/cuda"]
 # behind the `multi_threading` cfg = `all(feature="std", not(wasm))`. Without it the ROCm backend
 # fails to compile (MultiStream unresolved). The HIP runtime itself comes from `hanzo-cubecl-hip`.
 rocm = ["dep:hanzo-cubecl-hip", "cubecl/std"]
+
+[[bin]]
+name = "kernel-gen"
+path = "src/kernel_gen.rs"
+
+[[bin]]
+name = "kernel-gen-offline"
+path = "src/bin/kernel_gen_offline.rs"
+
+[[bin]]
+name = "pq2-check"
+path = "src/pq2_check.rs"
 
 [[bin]]
 name = "matvec-check"
@@ -57,3 +75,12 @@ path = "src/mmq_check.rs"
 name = "flash-metal-check"
 path = "src/flash_metal_check.rs"
 required-features = ["metal"]
+
+# Our fork of the one cubecl crate we had to fix, vendored at its crates.io version so the diff is
+# reviewable in-tree (`diff -r` against the registry copy shows only `HANZO PATCH` hunks):
+#   - bitcast-of-literal: `f32::reinterpret(<constant>)` lowered to a reference cast of an rvalue,
+#     which MSL rejects ("reinterpret_cast from rvalue to reference type"), so any DSL kernel using
+#     `quant::f16lo_to_f32` failed to compile on Metal.
+# hanzo-ml consumes the generated artifacts (kernel-gen), not cubecl, so only this workspace needs it.
+[patch.crates-io]
+cubecl-cpp = { path = "vendor/cubecl-cpp" }

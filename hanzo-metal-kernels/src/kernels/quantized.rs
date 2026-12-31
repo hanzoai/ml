@@ -38,6 +38,8 @@ pub enum GgmlDType {
     IQ4_XS,
     PQ2_0,
     PTQ1_0,
+    Q1_0,
+    Q2_0,
 }
 
 /// Threadgroup scratch (bytes) the matvec kernel stages its codebook grid into. The IQ2/IQ3 kernels
@@ -242,6 +244,7 @@ pub fn call_quantized_matmul_mv_t_offset(
                 (32, 4, 4 * nr0)
             }
         }
+        GgmlDType::Q1_0 | GgmlDType::Q2_0 => (4, 16, 16),
         GgmlDType::PTQ1_0 => (4, 16, 8),
     };
     let thread_groups_count = MTLSize {
@@ -273,6 +276,8 @@ pub fn call_quantized_matmul_mv_t_offset(
                 }
             }
             GgmlDType::PTQ1_0 => "kernel_mul_mv_ptq1_0_bf16",
+            GgmlDType::Q1_0 => "kernel_mul_mv_q1_0_bf16",
+            GgmlDType::Q2_0 => "kernel_mul_mv_q2_0_bf16",
             other => {
                 return Err(MetalKernelError::LoadFunctionError(format!(
                     "bf16 activation matvec unsupported for {other:?}"
@@ -317,6 +322,8 @@ pub fn call_quantized_matmul_mv_t_offset(
                 }
             }
             GgmlDType::PTQ1_0 => "kernel_mul_mv_ptq1_0_f32",
+            GgmlDType::Q1_0 => "kernel_mul_mv_q1_0_f32",
+            GgmlDType::Q2_0 => "kernel_mul_mv_q2_0_f32",
         }
     };
 
@@ -467,8 +474,10 @@ pub fn call_quantized_matmul_mm_t_offset(
             GgmlDType::Q6K => "kernel_mul_mm_q6_K_bf16",
             GgmlDType::PQ2_0 => "kernel_mul_mm_pq2_0_bf16",
             GgmlDType::PTQ1_0 => "kernel_mul_mm_ptq1_0_bf16",
+            GgmlDType::Q1_0 => "kernel_mul_mm_q1_0_bf16",
+            GgmlDType::Q2_0 => "kernel_mul_mm_q2_0_bf16",
             _ => Err(MetalKernelError::UnsupportedDTypeForOp(
-                "non-Q4K/Q6K/PQ2_0/PTQ1_0",
+                "non-Q4K/Q6K/PQ2_0/PTQ1_0/Q1_0/Q2_0",
                 "bf16 qmatmul mm",
             ))?,
         }
@@ -498,6 +507,8 @@ pub fn call_quantized_matmul_mm_t_offset(
             GgmlDType::IQ4_XS => "kernel_mul_mm_iq4_xs_f32",
             GgmlDType::PQ2_0 => "kernel_mul_mm_pq2_0_f32",
             GgmlDType::PTQ1_0 => "kernel_mul_mm_ptq1_0_f32",
+            GgmlDType::Q1_0 => "kernel_mul_mm_q1_0_f32",
+            GgmlDType::Q2_0 => "kernel_mul_mm_q2_0_f32",
             GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "qmatmul"))?,
             GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "qmatmul"))?,
         }
@@ -578,6 +589,8 @@ pub fn call_quantized_get_rows(
         GgmlDType::IQ4_XS => "kernel_get_rows_iq4_xs",
         GgmlDType::PQ2_0 => "kernel_get_rows_pq2_0",
         GgmlDType::PTQ1_0 => "kernel_get_rows_ptq1_0",
+        GgmlDType::Q1_0 => "kernel_get_rows_q1_0",
+        GgmlDType::Q2_0 => "kernel_get_rows_q2_0",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "get_rows"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "get_rows"))?,
     };
@@ -687,9 +700,9 @@ pub fn call_mul_mv_id(
         | GgmlDType::Q8_0
         | GgmlDType::Q8_1 => (8, 8, 8),
         GgmlDType::Q2K => (2, 32, 4),
-        GgmlDType::Q4K => (4, 8, 4),
+        GgmlDType::Q4K => (4, 16, 4),
         GgmlDType::Q3K | GgmlDType::Q5K => (2, 32, 4),
-        GgmlDType::Q6K => (2, 32, 2),
+        GgmlDType::Q6K => (2, 32, 4),
         GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::Q8K => (32, 1, 8),
         GgmlDType::F32 => (32, 1, 8),
         // Same per-type layout as the plain matvec above (2 simdgroups; 8 rows/threadgroup for
@@ -711,6 +724,7 @@ pub fn call_mul_mv_id(
                 (32, 4, 4 * nr0)
             }
         }
+        GgmlDType::Q1_0 | GgmlDType::Q2_0 => (4, 16, 16),
         GgmlDType::PTQ1_0 => (4, 16, 8),
     };
 
@@ -748,6 +762,8 @@ pub fn call_mul_mv_id(
             }
         }
         GgmlDType::PTQ1_0 => "kernel_mul_mv_id_ptq1_0_f32",
+        GgmlDType::Q1_0 => "kernel_mul_mv_id_q1_0_f32",
+        GgmlDType::Q2_0 => "kernel_mul_mv_id_q2_0_f32",
         other => {
             return Err(MetalKernelError::LoadFunctionError(format!(
                 "no kernel_mul_mv_id for {other:?}"
@@ -808,15 +824,11 @@ pub fn call_mul_mv_id(
     Ok(())
 }
 
-/// Fused MoE prefill GEMM -- ggml `kernel_mul_mm_id`, the multi-token twin of [`call_mul_mv_id`].
-/// One dispatch tiles a 64x32 simdgroup matmul over the tokens routed to each expert (expert on the
-/// grid's z axis; the ids are scanned on-device into a threadgroup rowid map), so each expert's
-/// quantized weight is read once and amortized over all its tokens -- llama's `mul_mat_id`. Args
-/// mirror `call_mul_mv_id`: `src0s` is the resident `[n_experts, n, k]` bank (blocks `expert_bytes`
-/// apart), `src1` is `[t, s, k]` f32 (`s == 1` shared gate/up input or `s == topk` per-slot down),
-/// `ids` is `[t, topk]` u32, `dst` is `[t, topk, n]` f32 -- same layout the matvec path writes.
+/// BF16-native twin of [`call_mul_mv_id`] for `Q4K`, `Q6K`, `PQ2_0`, `PTQ1_0`, `Q1_0`, `Q2_0`.
+/// Reads `src1` and writes `dst` directly as `bf16` (keeping `f32` accumulation internally),
+/// avoiding the `bf16 -> f32 -> bf16` activation round-trip on every MoE decode projection.
 #[allow(clippy::too_many_arguments)]
-pub fn call_mul_mm_id(
+pub fn call_mul_mv_id_bf16(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
@@ -838,9 +850,206 @@ pub fn call_mul_mm_id(
     dst_offset: usize,
 ) -> Result<(), MetalKernelError> {
     let ne00 = k as i64;
+    let ne01 = n as i64;
     let ne02 = n_experts as i64;
-    // The mm impl indexes weight rows explicitly (unlike the matvec wrappers that pass nb01=0), so the
-    // real quantized row stride is required: expert_bytes = n * (k/block_size) * type_size.
+    let nb00 = 0i64;
+    let nb01 = 0i64;
+    let nb02 = expert_bytes as i64;
+
+    let ne10 = k as i64;
+    let ne11 = s as i64;
+    let ne12 = t as i64;
+    let ne13 = 1i64;
+    let nb10 = std::mem::size_of::<u16>() as i64;
+    let nb11 = (k * std::mem::size_of::<u16>()) as i64;
+    let nb12 = (s * k * std::mem::size_of::<u16>()) as i64;
+
+    let nei0 = topk as i64;
+    let nei1 = t as i64;
+    let nbi1 = (topk * std::mem::size_of::<u32>()) as i64;
+
+    let ne0 = n as i64;
+    let ne1 = topk as i64;
+    let nb1 = (n * std::mem::size_of::<u16>()) as i64;
+
+    let (nth0, nth1, align, name): (usize, usize, usize, &str) = match dtype {
+        GgmlDType::Q4K => (4, 16, 4, "kernel_mul_mv_id_q4_K_bf16"),
+        GgmlDType::Q6K => (2, 32, 4, "kernel_mul_mv_id_q6_K_bf16"),
+        GgmlDType::PQ2_0 => (4, 16, 16, "kernel_mul_mv_id_pq2_0_bf16"),
+        GgmlDType::PTQ1_0 => (4, 16, 8, "kernel_mul_mv_id_ptq1_0_bf16"),
+        GgmlDType::Q1_0 => (4, 16, 16, "kernel_mul_mv_id_q1_0_bf16"),
+        GgmlDType::Q2_0 => (4, 16, 16, "kernel_mul_mv_id_q2_0_bf16"),
+        other => {
+            return Err(MetalKernelError::LoadFunctionError(format!(
+                "no kernel_mul_mv_id_bf16 for {other:?}"
+            )))
+        }
+    };
+
+    let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+
+    set_params!(
+        encoder,
+        (
+            (src0s, src0_offset),
+            (src1, src1_offset),
+            Output::with_offset(dst, dst_offset),
+            (ids, ids_offset),
+            nei0,
+            nei1,
+            nbi1,
+            ne00,
+            ne01,
+            ne02,
+            nb00,
+            nb01,
+            nb02,
+            ne10,
+            ne11,
+            ne12,
+            ne13,
+            nb10,
+            nb11,
+            nb12,
+            ne0,
+            ne1,
+            nb1
+        )
+    );
+
+    encoder.set_threadgroup_memory_length(0, 8192);
+
+    let thread_groups = MTLSize {
+        width: divide(ne01 as usize, align),
+        height: 1,
+        depth: (nei0 * nei1) as usize,
+    };
+    let threads_per_threadgroup = MTLSize {
+        width: nth0,
+        height: nth1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_threadgroup);
+    Ok(())
+}
+
+/// Two-pass GPU binning of MoE routing ids `[t, topk]` into per-expert CSR `(offsets, rowids)`
+/// buffers for O(1)-lookup `call_mul_mm_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_moe_bin_ids(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    n_experts: usize,
+    t: usize,
+    topk: usize,
+    ids: &Buffer,
+    ids_offset: usize,
+    counts: &Buffer,
+    offsets: &Buffer,
+    cursor: &Buffer,
+    rowids: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let nei0 = topk as i64;
+    let nei1 = t as i64;
+    let nbi1 = (topk * std::mem::size_of::<u32>()) as i64;
+    let ne = n_experts as i64;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+
+    let count_pipe =
+        kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_count_prefix")?;
+    encoder.set_compute_pipeline_state(&count_pipe);
+    set_params!(
+        encoder,
+        (
+            (ids, ids_offset),
+            Output::with_offset(counts, 0),
+            Output::with_offset(offsets, 0),
+            Output::with_offset(cursor, 0),
+            nei0,
+            nei1,
+            nbi1,
+            ne
+        )
+    );
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+
+    let total = t * topk;
+    if total > 0 {
+        let scatter_pipe =
+            kernels.load_pipeline(device, Source::Quantized, "kernel_moe_bin_scatter")?;
+        encoder.set_compute_pipeline_state(&scatter_pipe);
+        set_params!(
+            encoder,
+            (
+                (ids, ids_offset),
+                Output::with_offset(cursor, 0),
+                Output::with_offset(rowids, 0),
+                nei0,
+                nei1,
+                nbi1,
+                ne
+            )
+        );
+        encoder.dispatch_thread_groups(
+            MTLSize {
+                width: divide(total, 256),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Fused MoE prefill GEMM -- ggml `kernel_mul_mm_id`, consuming pre-binned `(expert_offsets, expert_rowids)`
+/// from [`call_moe_bin_ids`] so each threadgroup exits in O(1) when its tile is past the expert's
+/// routed count and never scans `[t, topk]` redundantly.
+#[allow(clippy::too_many_arguments)]
+pub fn call_mul_mm_id(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: GgmlDType,
+    n_experts: usize,
+    n: usize,
+    k: usize,
+    t: usize,
+    topk: usize,
+    s: usize,
+    expert_bytes: usize,
+    src0s: &Buffer,
+    src0_offset: usize,
+    src1: &Buffer,
+    src1_offset: usize,
+    expert_offsets: &Buffer,
+    expert_rowids: &Buffer,
+    dst: &Buffer,
+    dst_offset: usize,
+) -> Result<(), MetalKernelError> {
+    let ne00 = k as i64;
+    let ne02 = n_experts as i64;
     let nb01 = (expert_bytes / n) as i64;
     let nb02 = expert_bytes as i64;
 
@@ -850,10 +1059,6 @@ pub fn call_mul_mm_id(
     let nb10 = std::mem::size_of::<f32>() as i64;
     let nb11 = (k * std::mem::size_of::<f32>()) as i64;
     let nb12 = (s * k * std::mem::size_of::<f32>()) as i64;
-
-    let nei0 = topk as i64;
-    let nei1 = t as i64;
-    let nbi1 = (topk * std::mem::size_of::<u32>()) as i64;
 
     let ne0 = n as i64;
     let ne1 = topk as i64;
@@ -883,6 +1088,8 @@ pub fn call_mul_mm_id(
         GgmlDType::IQ4_XS => "kernel_mul_mm_id_iq4_xs_f32",
         GgmlDType::PQ2_0 => "kernel_mul_mm_id_pq2_0_f32",
         GgmlDType::PTQ1_0 => "kernel_mul_mm_id_ptq1_0_f32",
+        GgmlDType::Q1_0 => "kernel_mul_mm_id_q1_0_f32",
+        GgmlDType::Q2_0 => "kernel_mul_mm_id_q2_0_f32",
         other => {
             return Err(MetalKernelError::LoadFunctionError(format!(
                 "no kernel_mul_mm_id for {other:?}"
@@ -901,10 +1108,8 @@ pub fn call_mul_mm_id(
             (src0s, src0_offset),
             (src1, src1_offset),
             Output::with_offset(dst, dst_offset),
-            (ids, ids_offset),
-            nei0,
-            nei1,
-            nbi1,
+            (expert_offsets, 0usize),
+            (expert_rowids, 0usize),
             ne00,
             ne02,
             nb01,
@@ -921,10 +1126,8 @@ pub fn call_mul_mm_id(
         )
     );
 
-    // 8192 B of sa/sb GEMM tiles + the on-device rowid map (one ushort2 per routed row). MoE top-k ids
-    // are distinct per token, so a single expert receives at most `t` rows -> `t` ushort2 entries.
-    let rowids_bytes = (t * std::mem::size_of::<u32>()).next_multiple_of(16);
-    encoder.set_threadgroup_memory_length(0, 8192 + rowids_bytes);
+    // Strictly 8192 B of sa/sb GEMM tiles; rowids live in device memory so any sequence length works.
+    encoder.set_threadgroup_memory_length(0, 8192);
 
     // Classic ggml mul_mat_id grid: token tiles (x) x output-row tiles (y) x experts (z); 128 threads.
     let thread_groups = MTLSize {
@@ -934,6 +1137,83 @@ pub fn call_mul_mm_id(
     };
     let threads_per_threadgroup = MTLSize {
         width: 128,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups, threads_per_threadgroup);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_hadamard_fwht(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    in_dtype: crate::DType,
+    out_dtype: crate::DType,
+    x: &Buffer,
+    x_offset: usize,
+    signs: Option<(&Buffer, usize)>,
+    dst: &Buffer,
+    dst_offset: usize,
+    block_size: usize,
+    width: usize,
+    is_inverse: bool,
+    total_blocks: usize,
+) -> Result<(), MetalKernelError> {
+    use crate::DType;
+    let name = match (in_dtype, out_dtype) {
+        (DType::F32, DType::F32) => "kernel_hadamard_fwht_f32_f32",
+        (DType::F16, DType::F32) => "kernel_hadamard_fwht_f16_f32",
+        (DType::F16, DType::F16) => "kernel_hadamard_fwht_f16_f16",
+        (DType::BF16, DType::F32) => "kernel_hadamard_fwht_bf16_f32",
+        (DType::BF16, DType::BF16) => "kernel_hadamard_fwht_bf16_bf16",
+        _ => {
+            return Err(MetalKernelError::LoadFunctionError(format!(
+                "no kernel_hadamard_fwht for ({in_dtype:?}, {out_dtype:?})"
+            )))
+        }
+    };
+    let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+
+    let (signs_buf, signs_offset, has_signs) = match signs {
+        Some((b, o)) => (b, o, 1i32),
+        None => (x, x_offset, 0i32),
+    };
+    let b_i32 = block_size as i32;
+    let w_i32 = width as i32;
+    let is_inv = i32::from(is_inverse);
+    let total_i64 = total_blocks as i64;
+
+    set_params!(
+        encoder,
+        (
+            (x, x_offset),
+            (signs_buf, signs_offset),
+            Output::with_offset(dst, dst_offset),
+            b_i32,
+            w_i32,
+            has_signs,
+            is_inv,
+            total_i64
+        )
+    );
+
+    let elems_per_thread = (block_size / 256).max(1);
+    let threads = block_size / elems_per_thread;
+    let smem_bytes = block_size.min(4096) * core::mem::size_of::<f32>();
+    encoder.set_threadgroup_memory_length(0, smem_bytes);
+
+    let thread_groups = MTLSize {
+        width: total_blocks.clamp(1, 65_535),
+        height: 1,
+        depth: 1,
+    };
+    let threads_per_threadgroup = MTLSize {
+        width: threads,
         height: 1,
         depth: 1,
     };

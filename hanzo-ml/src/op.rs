@@ -187,6 +187,57 @@ pub enum Op {
         Tensor,
         std::sync::Arc<Box<dyn crate::CustomOp3 + Send + Sync>>,
     ),
+    GdnScan {
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        g: Tensor,
+        beta: Tensor,
+        state0: Tensor,
+        saved_states: Tensor,
+        apply_q_scale: bool,
+        output: crate::gdn::GdnScanOutput,
+        backend: std::sync::Arc<dyn crate::gdn::GdnScanBackend>,
+    },
+    QsaSparseAttn {
+        q: Tensor,
+        k_sel: Tensor,
+        v_sel: Tensor,
+        mask: Option<Tensor>,
+        out: Tensor,
+        lse: Tensor,
+        scale: f64,
+        backend: std::sync::Arc<dyn crate::qsa::QsaAttnBackend>,
+    },
+    QsaIndexedSparseAttn {
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        indices: Tensor,
+        out: Tensor,
+        lse: Tensor,
+        scale: f64,
+    },
+    TttLinearStep {
+        w: Tensor,
+        b: Tensor,
+        x: Tensor,
+        y: Tensor,
+        lr: Tensor,
+        weight_decay: f64,
+        output: crate::ttt::TttLinearOutput,
+    },
+    TttMlpStep {
+        w1: Tensor,
+        b1: Tensor,
+        w2: Tensor,
+        b2: Tensor,
+        x: Tensor,
+        y: Tensor,
+        lr: Tensor,
+        weight_decay: f64,
+        output: crate::ttt::TttMlpOutput,
+    },
 }
 
 pub trait UnaryOpT {
@@ -1009,7 +1060,11 @@ impl UnaryOpT for GeluErf {
     }
     #[inline(always)]
     fn f32(v: f32) -> f32 {
-        (crate::cpu::erf::erf_f32(v * std::f32::consts::FRAC_1_SQRT_2) + 1.) * 0.5 * v
+        crate::cpu::vmath::gelu_erf_scalar(v)
+    }
+    #[inline(always)]
+    fn f32_vec(xs: &[f32], ys: &mut [f32]) {
+        crate::cpu::vmath::gelu_erf(xs, ys)
     }
     #[inline(always)]
     fn f64(v: f64) -> f64 {

@@ -1,6 +1,6 @@
 //! Compute policy — the one place a model decides how its activations flow.
 //!
-//! `hanzo-ml` departs from candle's "dtype is a runtime property checked (and
+//! `hanzo-ml` departs from the traditional "dtype is a runtime property checked (and
 //! bailed on) at every op" model. That design makes every binary op a *partial
 //! morphism*: defined only when operands agree, otherwise a runtime crash deep in
 //! a kernel. A single model forward threads dtype through dozens of ops; one wrong

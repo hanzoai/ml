@@ -148,3 +148,136 @@ fn rocm_matches_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "rocm")]
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max)
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+fn rocm_tanh_fwd_and_bwd_matches_cpu() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let rocm = &Device::new_rocm(0)?;
+    let data: Vec<f32> = (0..1024)
+        .map(|i| ((i * 7919) % 2001) as f32 / 250.0 - 4.0)
+        .collect();
+    let weight: Vec<f32> = (0..1024)
+        .map(|i| ((i * 104729) % 1001) as f32 / 500.0 - 1.0)
+        .collect();
+
+    for (dtype, tol) in [
+        (DType::F32, 1e-5f32),
+        (DType::F64, 1e-5f32),
+        (DType::F16, 1e-2f32),
+        (DType::BF16, 2e-2f32),
+    ] {
+        let x_cpu = Tensor::from_vec(data.clone(), (32, 32), cpu)?.to_dtype(dtype)?;
+        let w_cpu = Tensor::from_vec(weight.clone(), (32, 32), cpu)?.to_dtype(dtype)?;
+        let v_cpu = Var::from_tensor(&x_cpu)?;
+        let y_cpu = v_cpu.as_tensor().tanh()?;
+        let g_cpu = (&y_cpu * &w_cpu)?.sum_all()?.backward()?;
+        let dx_cpu = g_cpu.get(&v_cpu).unwrap();
+
+        let x_gpu = x_cpu.to_device(rocm)?;
+        let w_gpu = w_cpu.to_device(rocm)?;
+        let v_gpu = Var::from_tensor(&x_gpu)?;
+        let y_gpu = v_gpu.as_tensor().tanh()?;
+        let g_gpu = (&y_gpu * &w_gpu)?.sum_all()?.backward()?;
+        let dx_gpu = g_gpu.get(&v_gpu).unwrap();
+
+        let fwd_diff = max_abs_diff(&flat(&y_cpu)?, &flat(&y_gpu)?);
+        let bwd_diff = max_abs_diff(&flat(dx_cpu)?, &flat(dx_gpu)?);
+        println!("tanh {dtype:?}: fwd_max_abs_diff={fwd_diff:.3e} bwd_max_abs_diff={bwd_diff:.3e}");
+        assert!(fwd_diff < tol, "tanh {dtype:?} fwd off by {fwd_diff}");
+        assert!(bwd_diff < tol, "tanh {dtype:?} bwd off by {bwd_diff}");
+    }
+
+    // Strided (transposed) input parity.
+    let x_cpu = Tensor::from_vec(data, (32, 32), cpu)?;
+    let x_gpu = x_cpu.to_device(rocm)?;
+    let y_cpu = x_cpu.t()?.tanh()?;
+    let y_gpu = x_gpu.t()?.tanh()?;
+    let strided_diff = max_abs_diff(&flat(&y_cpu)?, &flat(&y_gpu)?);
+    println!("tanh F32 strided: fwd_max_abs_diff={strided_diff:.3e}");
+    assert!(strided_diff < 1e-5, "strided tanh off by {strided_diff}");
+    Ok(())
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+fn rocm_maximum_minimum_fwd_and_bwd_matches_cpu() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let rocm = &Device::new_rocm(0)?;
+    // Include strict inequalities AND exact ties (every 7th element) to exercise cmp + 0.5 tie-split.
+    let lhs_data: Vec<f32> = (0..512)
+        .map(|i| ((i * 37) % 101) as f32 / 10.0 - 5.0)
+        .collect();
+    let rhs_data: Vec<f32> = (0..512)
+        .map(|i| {
+            if i % 7 == 0 {
+                lhs_data[i]
+            } else {
+                ((i * 53 + 11) % 101) as f32 / 10.0 - 5.0
+            }
+        })
+        .collect();
+    let weight_data: Vec<f32> = (0..512)
+        .map(|i| ((i * 29 + 3) % 97) as f32 / 40.0 - 1.2)
+        .collect();
+
+    for (dtype, tol) in [
+        (DType::F32, 1e-5f32),
+        (DType::F64, 1e-5f32),
+        (DType::F16, 1e-2f32),
+        (DType::BF16, 2e-2f32),
+    ] {
+        let a_cpu = Tensor::from_vec(lhs_data.clone(), (16, 32), cpu)?.to_dtype(dtype)?;
+        let b_cpu = Tensor::from_vec(rhs_data.clone(), (16, 32), cpu)?.to_dtype(dtype)?;
+        let w_cpu = Tensor::from_vec(weight_data.clone(), (16, 32), cpu)?.to_dtype(dtype)?;
+
+        let va_cpu = Var::from_tensor(&a_cpu)?;
+        let vb_cpu = Var::from_tensor(&b_cpu)?;
+        let max_cpu = va_cpu.as_tensor().maximum(vb_cpu.as_tensor())?;
+        let min_cpu = va_cpu.as_tensor().minimum(vb_cpu.as_tensor())?;
+        let loss_cpu = ((&max_cpu * &w_cpu)? + (&min_cpu * (&w_cpu * 0.5)?)?)?.sum_all()?;
+        let g_cpu = loss_cpu.backward()?;
+
+        let va_gpu = Var::from_tensor(&a_cpu.to_device(rocm)?)?;
+        let vb_gpu = Var::from_tensor(&b_cpu.to_device(rocm)?)?;
+        let w_gpu = w_cpu.to_device(rocm)?;
+        let max_gpu = va_gpu.as_tensor().maximum(vb_gpu.as_tensor())?;
+        let min_gpu = va_gpu.as_tensor().minimum(vb_gpu.as_tensor())?;
+        let loss_gpu = ((&max_gpu * &w_gpu)? + (&min_gpu * (&w_gpu * 0.5)?)?)?.sum_all()?;
+        let g_gpu = loss_gpu.backward()?;
+
+        let max_fwd = max_abs_diff(&flat(&max_cpu)?, &flat(&max_gpu)?);
+        let min_fwd = max_abs_diff(&flat(&min_cpu)?, &flat(&min_gpu)?);
+        let da_diff = max_abs_diff(
+            &flat(g_cpu.get(&va_cpu).unwrap())?,
+            &flat(g_gpu.get(&va_gpu).unwrap())?,
+        );
+        let db_diff = max_abs_diff(
+            &flat(g_cpu.get(&vb_cpu).unwrap())?,
+            &flat(g_gpu.get(&vb_gpu).unwrap())?,
+        );
+        println!(
+            "maximum/minimum {dtype:?}: max_fwd={max_fwd:.3e} min_fwd={min_fwd:.3e} da={da_diff:.3e} db={db_diff:.3e}"
+        );
+        assert!(max_fwd < tol, "maximum {dtype:?} fwd off by {max_fwd}");
+        assert!(min_fwd < tol, "minimum {dtype:?} fwd off by {min_fwd}");
+        assert!(
+            da_diff < tol,
+            "maximum/minimum {dtype:?} da off by {da_diff}"
+        );
+        assert!(
+            db_diff < tol,
+            "maximum/minimum {dtype:?} db off by {db_diff}"
+        );
+    }
+    Ok(())
+}

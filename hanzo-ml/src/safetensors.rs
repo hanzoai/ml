@@ -10,7 +10,7 @@
 //! `Tensor::save_safetensors` method.
 //!
 use crate::op::BackpropOp;
-use crate::storage::Storage;
+use crate::storage::{Storage, StorageRef};
 use crate::tensor::from_storage;
 use crate::{DType, Device, Error, Result, Tensor, WithDType};
 use safetensors::tensor as st;
@@ -72,14 +72,19 @@ impl st::View for Tensor {
     }
 
     fn data(&self) -> Cow<'_, [u8]> {
-        // This copies data from GPU to CPU.
-        // TODO: Avoid the unwrap here.
-        Cow::Owned(convert_back(self).unwrap())
+        match convert_back(self) {
+            Ok(data) => Cow::Owned(data),
+            Err(e) => panic!("failed to convert tensor data for safetensors view: {e}"),
+        }
     }
 
     fn data_len(&self) -> usize {
-        let n: usize = self.shape().elem_count();
         let bytes_per_element = self.dtype().size_in_bytes();
+        if bytes_per_element == 0 {
+            let st_dtype: st::Dtype = self.dtype().into();
+            return (self.shape().elem_count() * st_dtype.bitsize()).div_ceil(8);
+        }
+        let n: usize = self.shape().elem_count();
         n * bytes_per_element
     }
 }
@@ -93,22 +98,214 @@ impl st::View for &Tensor {
     }
 
     fn data(&self) -> Cow<'_, [u8]> {
-        // This copies data from GPU to CPU.
-        // TODO: Avoid the unwrap here.
-        Cow::Owned(convert_back(self).unwrap())
+        match convert_back(self) {
+            Ok(data) => Cow::Owned(data),
+            Err(e) => panic!("failed to convert tensor data for safetensors view: {e}"),
+        }
     }
 
     fn data_len(&self) -> usize {
-        let n: usize = self.dims().iter().product();
         let bytes_per_element = (*self).dtype().size_in_bytes();
+        if bytes_per_element == 0 {
+            let st_dtype: st::Dtype = (*self).dtype().into();
+            return (self.dims().iter().product::<usize>() * st_dtype.bitsize()).div_ceil(8);
+        }
+        let n: usize = self.dims().iter().product();
         n * bytes_per_element
+    }
+}
+
+fn repack_sub_byte(
+    bytes: &[u8],
+    start_offset: usize,
+    elem_count: usize,
+    bits_per_elem: usize,
+) -> Vec<u8> {
+    let total_bits = elem_count * bits_per_elem;
+    let total_bytes = total_bits.div_ceil(8);
+    let mut out = vec![0u8; total_bytes];
+    let start_bit = start_offset * bits_per_elem;
+    for i in 0..total_bits {
+        let src_bit = start_bit + i;
+        if src_bit / 8 < bytes.len() {
+            let src_byte = bytes[src_bit / 8];
+            let bit_val = (src_byte >> (src_bit % 8)) & 1;
+            out[i / 8] |= bit_val << (i % 8);
+        }
+    }
+    out
+}
+
+/// A view of a tensor suitable for zero-copy serialization with `safetensors`.
+///
+/// For contiguous CPU tensors, `TensorView` holds a read lock guard on the underlying
+/// storage and borrows the raw bytes directly without any intermediate memory allocation
+/// or data copies. For non-contiguous or device-backed tensors, it falls back to an
+/// owned contiguous buffer.
+pub enum TensorView<'a> {
+    Cpu {
+        guard: StorageRef<'a>,
+        shape: &'a [usize],
+        dtype: st::Dtype,
+        start_byte: usize,
+        byte_len: usize,
+    },
+    Fallback {
+        data: Vec<u8>,
+        shape: &'a [usize],
+        dtype: st::Dtype,
+    },
+}
+
+impl<'a> TensorView<'a> {
+    /// Create a `TensorView` from a `Tensor`.
+    ///
+    /// If the tensor is contiguous and on CPU, this borrows the underlying buffer directly
+    /// without making any copy.
+    pub fn from_tensor(tensor: &'a Tensor) -> Result<Self> {
+        let dtype: st::Dtype = tensor.dtype().into();
+        let shape = tensor.dims();
+        if tensor.device().is_cpu() && tensor.is_contiguous() {
+            let guard = tensor.storage();
+            if let Storage::Cpu(cpu_storage) = &*guard {
+                let bytes = cpu_storage.as_bytes();
+                let elem_size = tensor.dtype().size_in_bytes();
+                if elem_size == 0 {
+                    let bits_per_elem = dtype.bitsize();
+                    let start_bit = tensor.layout().start_offset() * bits_per_elem;
+                    let bit_len = tensor.elem_count() * bits_per_elem;
+                    let byte_len = bit_len.div_ceil(8);
+                    if start_bit.is_multiple_of(8) {
+                        let start_byte = start_bit / 8;
+                        if start_byte + byte_len <= bytes.len() {
+                            return Ok(TensorView::Cpu {
+                                guard,
+                                shape,
+                                dtype,
+                                start_byte,
+                                byte_len,
+                            });
+                        }
+                    } else {
+                        let data = repack_sub_byte(
+                            bytes,
+                            tensor.layout().start_offset(),
+                            tensor.elem_count(),
+                            bits_per_elem,
+                        );
+                        return Ok(TensorView::Fallback { data, shape, dtype });
+                    }
+                } else {
+                    let start_offset = tensor.layout().start_offset();
+                    let elem_count = tensor.elem_count();
+                    let start_byte = start_offset * elem_size;
+                    let byte_len = elem_count * elem_size;
+                    if start_byte + byte_len <= bytes.len() {
+                        return Ok(TensorView::Cpu {
+                            guard,
+                            shape,
+                            dtype,
+                            start_byte,
+                            byte_len,
+                        });
+                    }
+                }
+            }
+        }
+        let data = convert_back(tensor)?;
+        Ok(TensorView::Fallback { data, shape, dtype })
+    }
+
+    pub fn dtype(&self) -> st::Dtype {
+        match self {
+            Self::Cpu { dtype, .. } => *dtype,
+            Self::Fallback { dtype, .. } => *dtype,
+        }
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Self::Cpu { shape, .. } => shape,
+            Self::Fallback { shape, .. } => shape,
+        }
+    }
+
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Cpu { .. })
+    }
+
+    pub fn data_len(&self) -> usize {
+        match self {
+            Self::Cpu { byte_len, .. } => *byte_len,
+            Self::Fallback { data, .. } => data.len(),
+        }
+    }
+
+    pub fn data(&self) -> &[u8] {
+        match self {
+            Self::Cpu {
+                guard,
+                start_byte,
+                byte_len,
+                ..
+            } => {
+                if let Storage::Cpu(cpu_storage) = &**guard {
+                    let bytes = cpu_storage.as_bytes();
+                    &bytes[*start_byte..*start_byte + *byte_len]
+                } else {
+                    &[]
+                }
+            }
+            Self::Fallback { data, .. } => data.as_slice(),
+        }
+    }
+}
+
+impl<'a> st::View for TensorView<'a> {
+    fn dtype(&self) -> st::Dtype {
+        TensorView::dtype(self)
+    }
+
+    fn shape(&self) -> &[usize] {
+        TensorView::shape(self)
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(TensorView::data(self))
+    }
+
+    fn data_len(&self) -> usize {
+        TensorView::data_len(self)
+    }
+}
+
+impl<'a> st::View for &TensorView<'a> {
+    fn dtype(&self) -> st::Dtype {
+        (*self).dtype()
+    }
+
+    fn shape(&self) -> &[usize] {
+        (*self).shape()
+    }
+
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed((*self).data())
+    }
+
+    fn data_len(&self) -> usize {
+        (*self).data_len()
     }
 }
 
 impl Tensor {
     pub fn save_safetensors<P: AsRef<Path>>(&self, name: &str, filename: P) -> Result<()> {
-        let data = [(name, self.clone())];
+        let view = TensorView::from_tensor(self)?;
+        let data = [(name, view)];
         Ok(st::serialize_to_file(data, None, filename.as_ref())?)
+    }
+
+    pub fn to_safetensors_view(&self) -> Result<TensorView<'_>> {
+        TensorView::from_tensor(self)
     }
 }
 
@@ -398,7 +595,41 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
 }
 
 fn convert_back(tensor: &Tensor) -> Result<Vec<u8>> {
-    // TODO: This makes an unnecessary copy when the tensor is on the cpu.
+    if tensor.device().is_cpu() && tensor.is_contiguous() {
+        let guard = tensor.storage();
+        if let Storage::Cpu(cpu_storage) = &*guard {
+            let bytes = cpu_storage.as_bytes();
+            let elem_size = tensor.dtype().size_in_bytes();
+            if elem_size == 0 {
+                let st_dtype: st::Dtype = tensor.dtype().into();
+                let bits_per_elem = st_dtype.bitsize();
+                let start_bit = tensor.layout().start_offset() * bits_per_elem;
+                let bit_len = tensor.elem_count() * bits_per_elem;
+                let byte_len = bit_len.div_ceil(8);
+                if start_bit.is_multiple_of(8) {
+                    let start_byte = start_bit / 8;
+                    if start_byte + byte_len <= bytes.len() {
+                        return Ok(bytes[start_byte..start_byte + byte_len].to_vec());
+                    }
+                } else {
+                    return Ok(repack_sub_byte(
+                        bytes,
+                        tensor.layout().start_offset(),
+                        tensor.elem_count(),
+                        bits_per_elem,
+                    ));
+                }
+            } else {
+                let start_offset = tensor.layout().start_offset();
+                let elem_count = tensor.elem_count();
+                let start_byte = start_offset * elem_size;
+                let byte_len = elem_count * elem_size;
+                if start_byte + byte_len <= bytes.len() {
+                    return Ok(bytes[start_byte..start_byte + byte_len].to_vec());
+                }
+            }
+        }
+    }
     let tensor = tensor.flatten_all()?;
     match tensor.dtype() {
         DType::U8 => Ok(convert_back_::<u8>(tensor.to_vec1()?)),
@@ -434,7 +665,34 @@ pub fn save<K: AsRef<str> + Ord + std::fmt::Display, P: AsRef<Path>>(
     tensors: &HashMap<K, Tensor>,
     filename: P,
 ) -> Result<()> {
-    Ok(st::serialize_to_file(tensors, None, filename.as_ref())?)
+    let mut views: Vec<(&str, TensorView<'_>)> = Vec::with_capacity(tensors.len());
+    let mut seen = std::collections::HashSet::with_capacity(tensors.len());
+    for (k, v) in tensors {
+        let key = k.as_ref();
+        if !seen.insert(key) {
+            crate::bail!("duplicate tensor name in safetensors save: {key}");
+        }
+        views.push((key, TensorView::from_tensor(v)?));
+    }
+    views.sort_by_key(|(k, _)| *k);
+    Ok(st::serialize_to_file(views, None, filename.as_ref())?)
+}
+
+/// Serialize a map of tensors into an in-memory safetensors byte buffer.
+pub fn serialize<K: AsRef<str> + Ord + std::fmt::Display>(
+    tensors: &HashMap<K, Tensor>,
+) -> Result<Vec<u8>> {
+    let mut views: Vec<(&str, TensorView<'_>)> = Vec::with_capacity(tensors.len());
+    let mut seen = std::collections::HashSet::with_capacity(tensors.len());
+    for (k, v) in tensors {
+        let key = k.as_ref();
+        if !seen.insert(key) {
+            crate::bail!("duplicate tensor name in safetensors serialize: {key}");
+        }
+        views.push((key, TensorView::from_tensor(v)?));
+    }
+    views.sort_by_key(|(k, _)| *k);
+    Ok(st::serialize(views, None)?)
 }
 
 #[derive(yoke::Yokeable)]
@@ -471,16 +729,47 @@ impl MmapedSafetensors {
         })
     }
 
+    /// Read optional sibling `model.safetensors.index.json` `weight_map` when all shards share
+    /// a directory, so duplicate tensors across shards (e.g. `ngram_embedding.weight_scale`
+    /// appearing in both shard 1 and shard 6) deterministically resolve to their indexed owner.
+    fn read_sibling_weight_map<P: AsRef<Path>>(paths: &[P]) -> Option<HashMap<String, String>> {
+        let dir = paths.first()?.as_ref().parent()?;
+        if !paths.iter().all(|p| p.as_ref().parent() == Some(dir)) {
+            return None;
+        }
+        let idx_path = dir.join("model.safetensors.index.json");
+        let bytes = std::fs::read(&idx_path).ok()?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let wm = val.get("weight_map")?.as_object()?;
+        Some(
+            wm.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
+        )
+    }
+
     /// Creates a wrapper around multiple memory mapped file and deserialize the safetensors headers.
     ///
-    /// If a tensor name appears in multiple files, the last entry is returned.
+    /// When a tensor name appears in multiple files:
+    /// - If a sibling `model.safetensors.index.json` designates an owner shard present in `paths`,
+    ///   that indexed owner shard is selected deterministically.
+    /// - Otherwise, the last entry in `paths` wins (preserving overlay semantics).
     ///
     /// # Safety
     ///
     /// The unsafe is inherited from [`memmap2::MmapOptions`].
     pub unsafe fn multi<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
-        let mut routing = HashMap::new();
+        let mut routing: HashMap<String, usize> = HashMap::new();
         let mut safetensors = vec![];
+        let weight_map = Self::read_sibling_weight_map(paths);
+        let file_names: Vec<Option<String>> = paths
+            .iter()
+            .map(|p| {
+                p.as_ref()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
             let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
@@ -496,7 +785,17 @@ impl MmapedSafetensors {
                 },
             )?;
             for k in data.get().0.names() {
-                routing.insert(k.to_string(), index);
+                let k_str = k.to_string();
+                if let Some(&prev_idx) = routing.get(&k_str) {
+                    if let Some(owner) = weight_map.as_ref().and_then(|wm| wm.get(&k_str)) {
+                        let prev_is_owner = file_names[prev_idx].as_deref() == Some(owner.as_str());
+                        let curr_is_owner = file_names[index].as_deref() == Some(owner.as_str());
+                        if prev_is_owner && !curr_is_owner {
+                            continue;
+                        }
+                    }
+                }
+                routing.insert(k_str, index);
             }
             safetensors.push(data)
         }
@@ -512,10 +811,17 @@ impl MmapedSafetensors {
 
     pub fn tensors(&self) -> Vec<(String, st::TensorView<'_>)> {
         let mut tensors = vec![];
-        for safetensors in self.safetensors.iter() {
-            tensors.push(safetensors.get().0.tensors())
+        for (idx, safetensors) in self.safetensors.iter().enumerate() {
+            for (name, view) in safetensors.get().0.tensors() {
+                if let Some(routing) = &self.routing {
+                    if routing.get(&name) != Some(&idx) {
+                        continue;
+                    }
+                }
+                tensors.push((name, view));
+            }
         }
-        tensors.into_iter().flatten().collect()
+        tensors
     }
 
     pub fn get(&self, name: &str) -> Result<st::TensorView<'_>> {
@@ -660,5 +966,80 @@ mod tests {
         let data: Vec<u8> = tensor.to_vec1().unwrap();
         assert_eq!(data, vec![1, 3]);
         std::fs::remove_file("test_u8.safetensors").unwrap();
+    }
+
+    #[test]
+    fn multi_deduplicates_duplicate_tensor_using_index_owner() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hanzo_ml_st_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let s1 = tmp.join("model-00001-of-00011.safetensors");
+        let s6 = tmp.join("model-00006-of-00011.safetensors");
+        let scale_key =
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+
+        let m1: HashMap<_, _> = [(
+            scale_key,
+            Tensor::from_slice(&[0.25f32], &[1], &Device::Cpu).unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        save(&m1, &s1).unwrap();
+
+        let m6: HashMap<_, _> = [
+            (
+                scale_key,
+                Tensor::from_slice(&[0.50f32], &[1], &Device::Cpu).unwrap(),
+            ),
+            (
+                "dense.weight",
+                Tensor::from_slice(&[1.0f32, 2.0f32], &[2], &Device::Cpu).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        save(&m6, &s6).unwrap();
+
+        // Without index: overlay semantics (last shard wins), tensors() still deduplicated.
+        {
+            let mm = unsafe { MmapedSafetensors::multi(&[&s1, &s6]).unwrap() };
+            let names: Vec<String> = mm.tensors().into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names.len(), 2, "tensors() must deduplicate keys: {names:?}");
+            let v: Vec<f32> = mm.load(scale_key, &Device::Cpu).unwrap().to_vec1().unwrap();
+            assert_eq!(v, vec![0.50f32]);
+        }
+
+        // With sibling model.safetensors.index.json owning shard 1: shard 1 wins deterministically
+        // and tensors() yields each key exactly once.
+        let idx = serde_json::json!({
+            "metadata": { "total_size": 12 },
+            "weight_map": {
+                scale_key: "model-00001-of-00011.safetensors",
+                "dense.weight": "model-00006-of-00011.safetensors",
+            }
+        });
+        std::fs::write(
+            tmp.join("model.safetensors.index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+
+        let mm = unsafe { MmapedSafetensors::multi(&[&s1, &s6]).unwrap() };
+        let names: Vec<String> = mm.tensors().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "tensors() must yield unique keys: {names:?}"
+        );
+        let v: Vec<f32> = mm.load(scale_key, &Device::Cpu).unwrap().to_vec1().unwrap();
+        assert_eq!(v, vec![0.25f32]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

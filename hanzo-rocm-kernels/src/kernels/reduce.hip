@@ -258,7 +258,8 @@ fast_argmin(const size_t src_numel, const size_t el_to_sum_per_block,
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         __syncthreads();
-        if (tid < s && shr[tid + s] < shr[tid]) {
+        if (tid < s && (shr[tid + s] < shr[tid] ||
+                        (shr[tid + s] == shr[tid] && shr_index[tid + s] < shr_index[tid]))) {
             shr[tid] = shr[tid + s];
             shr_index[tid] = shr_index[tid + s];
         }
@@ -299,7 +300,8 @@ fast_argmax(const size_t src_numel, const size_t el_to_sum_per_block,
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         __syncthreads();
-        if (tid < s && shr[tid + s] > shr[tid]) {
+        if (tid < s && (shr[tid + s] > shr[tid] ||
+                        (shr[tid + s] == shr[tid] && shr_index[tid + s] < shr_index[tid]))) {
             shr[tid] = shr[tid + s];
             shr_index[tid] = shr_index[tid + s];
         }
@@ -911,7 +913,11 @@ __device__ void fast_argmax_f(const size_t src_numel, const size_t el_to_sum_per
     }
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         __syncthreads();
-        if (tid < s && shr[tid + s] > shr[tid]) { shr[tid] = shr[tid + s]; shr_index[tid] = shr_index[tid + s]; }
+        if (tid < s && (shr[tid + s] > shr[tid] ||
+                        (shr[tid + s] == shr[tid] && shr_index[tid + s] < shr_index[tid]))) {
+            shr[tid] = shr[tid + s];
+            shr_index[tid] = shr_index[tid + s];
+        }
     }
     if (tid == 0) dst[dst_id] = shr_index[0];
 }
@@ -938,7 +944,11 @@ __device__ void fast_argmin_f(const size_t src_numel, const size_t el_to_sum_per
     }
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         __syncthreads();
-        if (tid < s && shr[tid + s] < shr[tid]) { shr[tid] = shr[tid + s]; shr_index[tid] = shr_index[tid + s]; }
+        if (tid < s && (shr[tid + s] < shr[tid] ||
+                        (shr[tid + s] == shr[tid] && shr_index[tid + s] < shr_index[tid]))) {
+            shr[tid] = shr[tid + s];
+            shr_index[tid] = shr_index[tid + s];
+        }
     }
     if (tid == 0) dst[dst_id] = shr_index[0];
 }

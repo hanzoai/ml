@@ -100,6 +100,76 @@ pub fn repeat_kv(xs: Tensor, n_rep: usize) -> Result<Tensor> {
     }
 }
 
+/// Bidirectional (non-causal) scaled dot-product attention over
+/// `q: [B, Hq, Lq, D]`, `k: [B, Hkv, Lk, D]`, `v: [B, Hkv, Lk, D]`,
+/// returning `[B, Hq, Lq, D]`.
+///
+/// Dispatches to the fastest fused kernel available for the active device and
+/// shape while stepping aside on autograd graphs (`hanzo_ml::autograd_live::blocked`):
+/// 1. `hanzo_ml::flash_attn::try_flash_attn_contiguous` (hanzo-kernel DSL on Metal/CUDA/Vulkan),
+/// 2. `hanzo_nn::ops::sdpa` on Metal (`D ∈ {32, 64, 72, 80, 96, 128, 256, 512}`, GQA-native),
+/// 3. `hanzo_nn::attention::rocm_flash_attn` on ROCm (`D == 128`, `F16`/`BF16`, GQA-native),
+/// 4. Differentiable matmul + `hanzo_nn::ops::softmax_last_dim` fallback on CPU, autograd graphs,
+///    and unsupported head dimensions/dtypes.
+pub fn bidirectional_sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Tensor> {
+    let (_b, hq, lq, d) = q.dims4()?;
+    let (_kb, hkv, lk, kd) = k.dims4()?;
+    let (_vb, vkv, _lv, vd) = v.dims4()?;
+    let dtype = q.dtype();
+    let dtypes_match = dtype == k.dtype() && dtype == v.dtype();
+    let gqa_ok = hkv > 0 && hq.is_multiple_of(hkv) && hkv == vkv && d == kd && d == vd;
+
+    if dtypes_match && gqa_ok && !hanzo_ml::autograd_live::blocked(&[q, k, v]) {
+        if let Some(out) = hanzo_ml::flash_attn::try_flash_attn_contiguous(
+            q,
+            k,
+            v,
+            hanzo_ml::flash_attn::FlashAttnConfig::non_causal(scale),
+        )? {
+            return Ok(out);
+        }
+
+        if q.device().is_metal() {
+            let metal_d = matches!(d, 32 | 64 | 72 | 80 | 96 | 128 | 256 | 512);
+            let metal_dtype = matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+                && !(d == 512 && dtype == DType::F32);
+            let metal_seq = lq > 1 || lq <= lk;
+            if metal_d && metal_dtype && metal_seq {
+                let q = q.contiguous()?;
+                let k = k.contiguous()?;
+                let v = v.contiguous()?;
+                return hanzo_nn::ops::sdpa(&q, &k, &v, None, false, scale, 1.0);
+            }
+        }
+
+        if q.device().is_rocm() && d == 128 && matches!(dtype, DType::F16 | DType::BF16) {
+            return hanzo_nn::attention::rocm_flash_attn(q, k, v, scale, false);
+        }
+    }
+
+    let n_rep = hq / hkv;
+    let k = repeat_kv(k.clone(), n_rep)?;
+    let v = repeat_kv(v.clone(), n_rep)?;
+    let upcast = matches!(dtype, DType::F16 | DType::BF16);
+    let (qf, kf, vf) = if upcast {
+        (
+            q.to_dtype(DType::F32)?,
+            k.to_dtype(DType::F32)?,
+            v.to_dtype(DType::F32)?,
+        )
+    } else {
+        (q.clone(), k, v)
+    };
+    let scores = (qf.matmul(&kf.t()?)? * (scale as f64))?;
+    let probs = hanzo_nn::ops::softmax_last_dim(&scores)?;
+    let out = probs.matmul(&vf.contiguous()?)?;
+    if upcast {
+        out.to_dtype(dtype)
+    } else {
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

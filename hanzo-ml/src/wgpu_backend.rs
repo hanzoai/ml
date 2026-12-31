@@ -92,6 +92,7 @@ fn kernel_wgsl(name: &str) -> Result<&'static str> {
         "rope" => include_str!("wgpu/shaders/rope.wgsl"),
         "rope_i" => include_str!("wgpu/shaders/rope_i.wgsl"),
         "rope_thd" => include_str!("wgpu/shaders/rope_thd.wgsl"),
+        "hadamard_fwht" => include_str!("wgpu/shaders/hadamard_fwht.wgsl"),
         _ => crate::bail!("wgpu: no WGSL kernel for `{name}`"),
     };
     Ok(s)
@@ -239,7 +240,6 @@ pub fn resolve_wgpu_features(supported: wgpu::Features) -> wgpu::Features {
 }
 
 type AdapterCandidate = (usize, (u8, u8), u32, u32, String);
-
 /// Rank and deduplicate physical GPU adapters exposed across multiple APIs (e.g. the same GPU
 /// appearing under both DX12 and Vulkan on Windows, or Vulkan and GL on Linux), keeping the
 /// highest-priority backend per physical device and rejecting software adapters.
@@ -404,7 +404,6 @@ impl WgpuDevice {
     pub fn safe_workgroup_storage_bytes(&self) -> usize {
         (self.inner.adapter_info.max_compute_workgroup_storage_size as usize).min(32 * 1024)
     }
-
     /// Maximum single storage buffer binding size (bytes) enabled on this device.
     pub fn max_storage_buffer_binding_size(&self) -> u32 {
         self.inner.adapter_info.max_storage_buffer_binding_size
@@ -667,6 +666,43 @@ impl WgpuDevice {
         }
         let xs = self.upload_f32(x)?;
         self.matvec_q8_0_gpu(wq, &xs, nout, k)?.to_vec_f32()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hadamard_fwht_gpu(
+        &self,
+        x: &WgpuStorage,
+        x_off: usize,
+        signs: Option<(&WgpuStorage, usize)>,
+        block_size: usize,
+        width: usize,
+        is_inverse: bool,
+        total_blocks: usize,
+    ) -> Result<WgpuStorage> {
+        let elem_count = total_blocks * block_size;
+        let out = self.alloc_f32(elem_count)?;
+        if total_blocks > 0 {
+            let (s_buf, s_off, has_s) = match signs {
+                Some((s, off)) => (&s.buffer, off as u32, 1u32),
+                None => (&x.buffer, 0u32, 0u32),
+            };
+            self.dispatch(
+                "hadamard_fwht",
+                &[&x.buffer, s_buf, &out.buffer],
+                &pack_u32(&[
+                    x_off as u32,
+                    s_off,
+                    block_size as u32,
+                    width as u32,
+                    has_s,
+                    u32::from(is_inverse),
+                    total_blocks as u32,
+                    0u32,
+                ]),
+                ((total_blocks as u32).clamp(1, 65_535), 1, 1),
+            )?;
+        }
+        Ok(out)
     }
 
     /// Native-GGML Q4_K matvec with both operands on the GPU: `y[nout] = Wq * x[k]`, `Wq` is the raw

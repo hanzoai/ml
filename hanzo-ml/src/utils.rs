@@ -256,14 +256,29 @@ impl Drop for BarrierGuard<'_> {
 }
 
 impl BarrierPool {
+    /// Calls `f(tid)` exactly once for every `tid` in `0..=n_workers()`, each on its own
+    /// thread (the caller and the pool's workers), and returns when all calls are done.
+    ///
+    /// A call made from inside a callback (on a worker or on the submitting thread) runs
+    /// all of its calls inline on that thread, one after the other. So calls of `f` must not
+    /// wait for one another (barrier, channel, flag): nested, such a wait never returns.
     pub fn execute<F: Fn(usize) + Sync>(&self, f: F) {
         let n = self.threads.len();
         if n == 0 {
             f(0);
             return;
         }
+        if IN_BARRIER_POOL.with(|flag| flag.get()) {
+            (0..=n).for_each(f);
+            return;
+        }
 
-        let mut guard = self.call_lock.lock().unwrap();
+        // The lock only guards the generation counter, which stays valid when a callback
+        // panics, so a poisoned lock is taken as is.
+        let mut guard = self
+            .call_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let new_gen = guard.wrapping_add(1);
         *guard = new_gen;
 
@@ -286,19 +301,52 @@ impl BarrierPool {
             gen: new_gen,
         };
 
-        // Main thread participates as worker n (workers are 0..n-1).
+        // Main thread participates as worker n (workers are 0..n-1). Like the workers it
+        // is marked as inside the pool for the callback, so a nested call runs inline
+        // instead of waiting for `call_lock`. The marker is cleared on unwind too.
+        struct Inside;
+        impl Drop for Inside {
+            fn drop(&mut self) {
+                IN_BARRIER_POOL.with(|flag| flag.set(false));
+            }
+        }
+        IN_BARRIER_POOL.with(|flag| flag.set(true));
+        let inside = Inside;
         f(n);
+        drop(inside);
         // _guard drops here, waiting for root workers.
     }
 
     // Static per-tid slices make every op wait for the slowest thread; a shared cursor
     // lets fast threads absorb a straggler's work instead of spinning at the barrier.
+    pub(crate) fn execute_static<F: Fn(std::ops::Range<usize>) + Sync>(
+        &self,
+        n_items: usize,
+        f: F,
+    ) {
+        if n_items == 0 {
+            return;
+        }
+        if n_items == 1 || IN_BARRIER_POOL.with(|f| f.get()) {
+            f(0..n_items);
+            return;
+        }
+        let chunk = n_items.div_ceil(self.threads.len() + 1);
+        self.execute(|tid| {
+            let start = tid * chunk;
+            if start < n_items {
+                f(start..n_items.min(start + chunk));
+            }
+        });
+    }
+
     pub fn execute_chunked<F: Fn(std::ops::Range<usize>) + Sync>(&self, n_items: usize, f: F) {
         if n_items == 0 {
             return;
         }
-        // nested use from a worker would deadlock on the call lock; run inline instead
-        if IN_BARRIER_POOL.with(|f| f.get()) {
+        // Single-item work and nested use from a worker run inline to avoid waking the pool
+        // (and to prevent deadlock on `call_lock` when nested).
+        if n_items == 1 || IN_BARRIER_POOL.with(|f| f.get()) {
             f(0..n_items);
             return;
         }
@@ -322,7 +370,11 @@ impl Drop for BarrierPool {
             return;
         }
         self.inner.stop.store(true, Ordering::Relaxed);
-        let new_gen = self.call_lock.lock().unwrap().wrapping_add(1);
+        let new_gen = self
+            .call_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .wrapping_add(1);
         let handles = self.inner.handles.get();
         // Signal ALL slots and unpark them so parked workers wake immediately.
         for (i, slot) in self.inner.slots.iter().enumerate() {
@@ -356,7 +408,14 @@ pub fn init_global_threadpool() {
         .build_global();
 }
 
+/// Detected once: counting physical cores reads /proc/cpuinfo on Linux, and this is asked
+/// for on every matmul.
 fn default_num_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(detect_num_threads)
+}
+
+fn detect_num_threads() -> usize {
     let physical = {
         #[cfg(target_os = "macos")]
         {
@@ -476,13 +535,33 @@ fn linux_parse_cpu_list(mask: &str) -> Option<Vec<usize>> {
     (!cpus.is_empty()).then_some(cpus)
 }
 
+/// Select big/performance CPU indices from `(cpu_idx, capacity)` pairs.
+///
+/// Uses a 70% peak-capacity threshold so 3-cluster Armv9.2 SoCs (e.g. CIX Sky1:
+/// 4x A720 @ 1024 + 4x A720 @ ~850 + 4x A520 @ ~450) retain all big cores while
+/// excluding little/efficiency cores. Returns `None` on homogeneous topologies.
+#[cfg(any(target_os = "linux", test))]
+fn select_preferred_cpus(cpus: &[(usize, usize)]) -> Option<Vec<usize>> {
+    if cpus.len() < 2 {
+        return None;
+    }
+    let min = cpus.iter().map(|&(_, cap)| cap).min()?;
+    let max = cpus.iter().map(|&(_, cap)| cap).max()?;
+    if max == 0 || min * 10 >= max * 7 {
+        return None;
+    }
+    let total_cpus = cpus.len();
+    let mut preferred = cpus
+        .iter()
+        .filter(|&&(_, cap)| cap * 10 >= max * 7)
+        .map(|&(idx, _)| idx)
+        .collect::<Vec<_>>();
+    preferred.sort_unstable();
+    (!preferred.is_empty() && preferred.len() < total_cpus).then_some(preferred)
+}
+
 #[cfg(target_os = "linux")]
 fn linux_detect_preferred_cpus() -> Option<Vec<usize>> {
-    struct Cpu {
-        idx: usize,
-        capacity: usize,
-    }
-
     let mut cpus = Vec::new();
     for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
         let cpu_name = entry.file_name();
@@ -499,24 +578,9 @@ fn linux_detect_preferred_cpus() -> Option<Vec<usize>> {
             .trim()
             .parse::<usize>()
             .ok()?;
-        cpus.push(Cpu { idx, capacity });
+        cpus.push((idx, capacity));
     }
-    if cpus.len() < 2 {
-        return None;
-    }
-    let min = cpus.iter().map(|cpu| cpu.capacity).min()?;
-    let max = cpus.iter().map(|cpu| cpu.capacity).max()?;
-    if max == 0 || min * 10 >= max * 9 {
-        return None;
-    }
-    let total_cpus = cpus.len();
-    let mut preferred = cpus
-        .iter()
-        .filter(|cpu| cpu.capacity * 10 >= max * 9)
-        .map(|cpu| cpu.idx)
-        .collect::<Vec<_>>();
-    preferred.sort_unstable();
-    (preferred.len() < total_cpus).then_some(preferred)
+    select_preferred_cpus(&cpus)
 }
 
 static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
@@ -592,6 +656,103 @@ pub fn with_f16c() -> bool {
     crate::cpu::features::get().f16c
 }
 
+// Read canonical `ML_*` env var first; fall back to `legacy_hanzo_name` only when `ML_*` is unset.
+pub fn ml_env_var(ml_name: &str, legacy_hanzo_name: &str) -> Result<String, std::env::VarError> {
+    match std::env::var(ml_name) {
+        Err(std::env::VarError::NotPresent) => std::env::var(legacy_hanzo_name),
+        res => res,
+    }
+}
+
+// Read canonical `ML_*` OsString env var first; fall back to `legacy_hanzo_name` only when `ML_*` is unset.
+pub fn ml_env_os(ml_name: &str, legacy_hanzo_name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(ml_name).or_else(|| std::env::var_os(legacy_hanzo_name))
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::{ml_env_os, ml_env_var};
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn ml_prefix_takes_precedence_over_legacy_hanzo() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ml_k = "ML_TEST_ENV_PRECEDENCE";
+        let hz_k = "HANZO_TEST_ENV_PRECEDENCE";
+        unsafe {
+            std::env::remove_var(ml_k);
+            std::env::remove_var(hz_k);
+        }
+        assert_eq!(ml_env_var(ml_k, hz_k), Err(std::env::VarError::NotPresent));
+        assert_eq!(ml_env_os(ml_k, hz_k), None);
+
+        unsafe {
+            std::env::set_var(hz_k, "legacy");
+        }
+        assert_eq!(ml_env_var(ml_k, hz_k).as_deref(), Ok("legacy"));
+
+        unsafe {
+            std::env::set_var(ml_k, "dsl");
+        }
+        assert_eq!(ml_env_var(ml_k, hz_k).as_deref(), Ok("dsl"));
+        assert_eq!(
+            ml_env_os(ml_k, hz_k)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("dsl")
+        );
+
+        unsafe {
+            std::env::remove_var(ml_k);
+            std::env::remove_var(hz_k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod cpu_topology_tests {
+    use super::select_preferred_cpus;
+
+    #[test]
+    fn prefers_all_big_clusters_on_three_cluster_arm64() {
+        // CIX Sky1-style 4x A720 high + 4x A720 mid + 4x A520 little
+        let sky1: Vec<(usize, usize)> = vec![
+            (0, 450),
+            (1, 450),
+            (2, 450),
+            (3, 450),
+            (4, 860),
+            (5, 860),
+            (6, 860),
+            (7, 860),
+            (8, 1024),
+            (9, 1024),
+            (10, 1024),
+            (11, 1024),
+        ];
+        assert_eq!(select_preferred_cpus(&sky1), Some(vec![4, 5, 6, 7, 8, 9, 10, 11]));
+
+        // 2-cluster 4+4 big.LITTLE
+        let two_cluster: Vec<(usize, usize)> = vec![
+            (0, 420),
+            (1, 420),
+            (2, 420),
+            (3, 420),
+            (4, 1024),
+            (5, 1024),
+            (6, 1024),
+            (7, 1024),
+        ];
+        assert_eq!(select_preferred_cpus(&two_cluster), Some(vec![4, 5, 6, 7]));
+
+        // Homogeneous
+        let homo: Vec<(usize, usize)> = (0..8).map(|i| (i, 1024)).collect();
+        assert_eq!(select_preferred_cpus(&homo), None);
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::linux_parse_cpu_list;
@@ -610,5 +771,136 @@ mod tests {
         assert_eq!(linux_parse_cpu_list(""), None);
         assert_eq!(linux_parse_cpu_list("9-5"), None);
         assert_eq!(linux_parse_cpu_list("5,a"), None);
+    }
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::BarrierPool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    fn small_rayon_pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn execute_keeps_its_own_threads_on_a_rayon_pool() {
+        let pool = BarrierPool::new(3);
+        // Every call must be running before any may finish, which needs four threads. The
+        // rayon pool has one.
+        let all_started = Barrier::new(4);
+        let calls = AtomicUsize::new(0);
+        small_rayon_pool(1).install(|| {
+            pool.execute(|_| {
+                all_started.wait();
+                calls.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        assert_eq!(calls.into_inner(), 4);
+    }
+
+    /// Runs `body` on its own thread and fails if it has not finished after ten seconds.
+    fn finishes<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'static) -> R {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(body()));
+        result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("nested barrier pool call did not finish")
+    }
+
+    #[test]
+    fn nested_calls_run_inline_on_every_thread() {
+        let pool = std::sync::Arc::new(BarrierPool::new(3));
+        // Every callback, the submitting thread's included, makes a nested call.
+        let chunked = {
+            let pool = pool.clone();
+            finishes(move || {
+                let items = AtomicUsize::new(0);
+                pool.execute(|_| {
+                    pool.execute_chunked(64, |range| {
+                        items.fetch_add(range.len(), Ordering::Relaxed);
+                    })
+                });
+                items.into_inner()
+            })
+        };
+        assert_eq!(chunked, 4 * 64);
+        let direct = {
+            let pool = pool.clone();
+            finishes(move || {
+                let calls = AtomicUsize::new(0);
+                pool.execute(|_| {
+                    pool.execute(|_| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    })
+                });
+                calls.into_inner()
+            })
+        };
+        assert_eq!(direct, 4 * 4);
+        // The submitting thread is outside the pool again afterwards.
+        let again = finishes(move || {
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            pool.execute(|_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            });
+            threads.into_inner().unwrap().len()
+        });
+        assert_eq!(again, 4);
+    }
+
+    #[test]
+    fn the_submitting_thread_leaves_the_pool_after_a_panic() {
+        use super::IN_BARRIER_POOL;
+        let pool = std::sync::Arc::new(BarrierPool::new(1));
+        let still_inside = finishes(move || {
+            let caller = std::thread::current().id();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.execute(|_| {
+                    if std::thread::current().id() == caller {
+                        panic!("callback failed");
+                    }
+                })
+            }));
+            assert!(panicked.is_err());
+            // The pool still works, and still uses both of its threads.
+            let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+            pool.execute(|_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            });
+            assert_eq!(threads.into_inner().unwrap().len(), 2);
+            IN_BARRIER_POOL.with(|flag| flag.get())
+        });
+        assert!(!still_inside);
+    }
+
+    #[test]
+    fn execute_does_not_run_other_rayon_jobs_on_the_caller() {
+        use std::cell::Cell;
+        thread_local! {
+            static BUSY: Cell<bool> = const { Cell::new(false) };
+        }
+        let pool = BarrierPool::new(2);
+        let reentered = AtomicUsize::new(0);
+        // More queued jobs than rayon threads: a job that ran on a thread inside another
+        // job's `execute` would see that thread's flag still set.
+        small_rayon_pool(2).install(|| {
+            rayon::scope(|scope| {
+                for _ in 0..16 {
+                    scope.spawn(|_| {
+                        if BUSY.with(|busy| busy.replace(true)) {
+                            reentered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        pool.execute(|_| std::thread::yield_now());
+                        BUSY.with(|busy| busy.set(false));
+                    });
+                }
+            })
+        });
+        assert_eq!(reentered.into_inner(), 0);
     }
 }

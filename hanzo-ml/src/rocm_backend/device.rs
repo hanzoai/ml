@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "rocm-miopen")]
 use super::wrappers::SendSyncMIOpenHandle;
 use super::wrappers::{
-    DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng, SendSyncRocblasHandle, SendSyncStream,
+    capturing, CaptureConstSlab, DevicePool, SendSyncDeviceMemory, SendSyncPseudoRng,
+    SendSyncRocblasHandle, SendSyncStream, Staging,
 };
 use super::{Affine, RocmError, RocmStorage, RocmStorageSlice};
 use rocm_rs::hip::Device as HipDevice;
@@ -23,6 +24,12 @@ impl DeviceId {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GroupedQ4kKernel {
+    Hip,
+    Dsl,
+}
+
 #[derive(Clone)]
 pub struct RocmDevice {
     id: DeviceId,
@@ -34,8 +41,14 @@ pub struct RocmDevice {
     #[cfg(feature = "rocm-miopen")]
     pub(crate) miopen: Arc<SendSyncMIOpenHandle>,
     kernel_manager: Arc<Mutex<KernelCache>>,
+    pub(super) gfx1201: bool,
+    pub(super) grouped_q4k: Option<GroupedQ4kKernel>,
     /// Caching allocator pool (avoids the synchronizing per-op hipMalloc).
     pool: DevicePool,
+    /// Pinned ring for uploads, made on first use.
+    staging: Arc<Mutex<Option<Staging>>>,
+    /// Immutable pinned host slab for capture-safe async H2D uploads (never wraps or syncs).
+    capture_const_slab: Arc<Mutex<Option<CaptureConstSlab>>>,
 }
 
 impl std::fmt::Debug for RocmDevice {
@@ -170,6 +183,9 @@ impl RocmDevice {
         };
         drop(f()?);
         self.synchronize()?;
+        // Pre-allocate the immutable pinned const slab BEFORE hipStreamBeginCapture so any cold
+        // DSL constant miss during capture uses hipMemcpyAsync without calling hipHostMalloc.
+        self.ensure_capture_const_slab()?;
         let stream = self.stream.as_raw();
         self.begin_graph_capture_scope();
         let begun = unsafe {
@@ -232,10 +248,39 @@ impl RocmDevice {
         let miopen =
             SendSyncMIOpenHandle::new(&stream).map_err(|e| RocmError::MIOpen(e.to_string()))?;
 
-        let kernel_manager =
-            Arc::new(Mutex::new(KernelCache::new(&device).map_err(|e| {
-                crate::Error::Msg(format!("Failed to create kernel cache: {}", e))
-            })?));
+        let kernel_cache = KernelCache::new(&device)
+            .map_err(|e| crate::Error::Msg(format!("Failed to create kernel cache: {}", e)))?;
+        use rocm_rs::hip::bindings as hip;
+        let mut props = unsafe { std::mem::zeroed::<hip::hipDeviceProp_tR0600>() };
+        let status = unsafe { hip::hipGetDevicePropertiesR0600(&mut props, device.id()) };
+        // The HIP target string can be followed by colon-separated feature flags.
+        let gfx1201 = status == hip::hipError_t_hipSuccess
+            && props.gcnArchName[..7]
+                .iter()
+                .map(|&c| c as u8)
+                .eq(*b"gfx1201")
+            && matches!(props.gcnArchName[7], 0 | 58);
+        let grouped_q4k = if gfx1201 {
+            match crate::utils::ml_env_var(
+                "ML_ROCM_GFX1201_GROUPED_Q4K",
+                "HANZO_ROCM_GFX1201_GROUPED_Q4K",
+            )
+            .as_deref()
+            {
+                // The measured gfx1201 HIP fallback preserves the default grouped performance.
+                Ok("1" | "hip") => Some(GroupedQ4kKernel::Hip),
+                Ok("dsl") => Some(GroupedQ4kKernel::Dsl),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if grouped_q4k.is_some() && kernel_cache.arch() != "gfx1201" {
+            crate::bail!(
+                "grouped Q4_K requires the gfx1201 ROCm kernel target (set ML_ROCM_ARCH=gfx1201)"
+            );
+        }
+        let kernel_manager = Arc::new(Mutex::new(kernel_cache));
 
         // rocBLAS (and MIOpen) handle destructors SIGSEGV under WSL at process teardown. They are
         // process-lifetime handles, so leak one Arc ref to skip the broken destructor; the OS
@@ -259,7 +304,11 @@ impl RocmDevice {
             #[cfg(feature = "rocm-miopen")]
             miopen,
             kernel_manager,
+            gfx1201,
+            grouped_q4k,
             pool: Arc::new(Mutex::new(super::wrappers::PoolInner::default())),
+            staging: Arc::new(Mutex::new(None)),
+            capture_const_slab: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -311,11 +360,76 @@ impl RocmDevice {
         Ok(mem)
     }
 
+    fn ensure_capture_const_slab(&self) -> Result<()> {
+        let mut slab = self.capture_const_slab.lock().unwrap();
+        if slab.is_none() {
+            *slab = Some(CaptureConstSlab::new().map_err(|e| {
+                crate::Error::Msg(format!("Failed to pin ROCm capture const slab: {e}"))
+            })?);
+        }
+        Ok(())
+    }
+
+    /// Capture-safe async H2D upload on the active HIP stream.
+    ///
+    /// While a `hipGraph` capture scope is active, NEVER falls back to blocking `hipMemcpy`
+    /// (which trips `HIP 906 hipErrorStreamCaptureImplicit`). Instead copies small metadata
+    /// (`<= CAPTURE_CONST_MAX_BYTES`) into the immutable pinned [`CaptureConstSlab`] and enqueues
+    /// `hipMemcpyAsync` on `self.stream`, or fails closed with a descriptive error.
+    pub fn clone_htod_async<T: Clone>(&self, src: &[T]) -> Result<SendSyncDeviceMemory<T>> {
+        let bytes = std::mem::size_of_val(src);
+        match crate::dsl_graph_guard::decide_rocm_capture_htod(self.is_graph_capturing(), bytes)? {
+            crate::dsl_graph_guard::RocmHtodAction::ZeroLen => self.alloc::<T>(src.len()),
+            crate::dsl_graph_guard::RocmHtodAction::NormalHtod => self.clone_htod(src),
+            crate::dsl_graph_guard::RocmHtodAction::CaptureAsyncPinned { .. } => {
+                let dst = self.alloc::<T>(src.len())?;
+                self.ensure_capture_const_slab()?;
+                let mut slab = self.capture_const_slab.lock().unwrap();
+                let raw = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, bytes) };
+                unsafe {
+                    slab.as_mut().unwrap().upload_async(
+                        dst.as_ptr(),
+                        raw,
+                        self.stream.0.as_raw(),
+                    )?;
+                }
+                Ok(dst)
+            }
+        }
+    }
+
+    /// Uploads through the pinned ring, so the host does not wait for the queue to drain.
+    /// Under a `hipGraph` capture, routes through [`Self::clone_htod_async`] (immutable pinned
+    /// `hipMemcpyAsync` or fail-closed) instead of calling blocking `hipMemcpy` (which trips HIP 906).
     pub fn clone_htod<T: Clone>(&self, src: &[T]) -> Result<SendSyncDeviceMemory<T>> {
-        let count = src.len();
-        let mut dst = self.alloc::<T>(count)?;
-        dst.copy_from_host(src)
-            .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
+        let bytes = std::mem::size_of_val(src);
+        if bytes == 0 {
+            return self.alloc::<T>(src.len());
+        }
+        if capturing(&self.pool) {
+            return self.clone_htod_async(src);
+        }
+        let mut dst = self.alloc::<T>(src.len())?;
+        if bytes > Staging::CHUNK {
+            dst.copy_from_host(src)
+                .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
+            return Ok(dst);
+        }
+        let mut staging = self.staging.lock().unwrap();
+        if staging.is_none() {
+            *staging = Some(
+                Staging::new()
+                    .map_err(|e| crate::Error::Msg(format!("Failed to pin staging: {e}")))?,
+            );
+        }
+        let src = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, bytes) };
+        unsafe {
+            staging
+                .as_mut()
+                .unwrap()
+                .upload(dst.as_ptr(), src, self.stream.0.as_raw())
+        }
+        .map_err(|e| crate::Error::Msg(format!("Failed to copy host to device: {}", e)))?;
         Ok(dst)
     }
 
@@ -350,6 +464,11 @@ impl RocmDevice {
         if let Ok(mut inner) = self.pool.lock() {
             inner.end_capture();
         }
+    }
+
+    /// True while a hipGraph-capture reservation scope is open on this device.
+    pub(crate) fn is_graph_capturing(&self) -> bool {
+        super::wrappers::capturing(&self.pool)
     }
 
     /// Give the caching pool's idle buffers back to the driver, keeping what decode reuses.
@@ -492,6 +611,12 @@ macro_rules! dispatch_cpu_storage {
             CpuStorage::F64($data) => {
                 let mem = $self.clone_htod($data.as_slice())?;
                 let $variant = RocmStorageSlice::F64(mem);
+                $body
+            }
+            CpuStorage::F8E4M3($data) => {
+                let bytes: Vec<u8> = $data.iter().map(|v| v.to_bits()).collect();
+                let mem = $self.clone_htod(bytes.as_slice())?;
+                let $variant = RocmStorageSlice::F8E4M3(mem);
                 $body
             }
             _ => {

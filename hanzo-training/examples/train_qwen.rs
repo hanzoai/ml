@@ -4,8 +4,7 @@ use anyhow::Result;
 use hanzo_training::{init_logging, Trainer, TrainingConfig};
 use tracing::info;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Initialize logging
     init_logging()?;
 

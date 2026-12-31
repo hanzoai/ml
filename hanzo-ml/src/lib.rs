@@ -61,6 +61,7 @@ pub mod cuda_backend;
 mod custom_op;
 mod device;
 pub mod display;
+pub(crate) mod dsl_graph_guard;
 mod dtype;
 pub mod dummy_cuda_backend;
 pub mod dummy_dtype;
@@ -69,6 +70,9 @@ pub mod dummy_vulkan_backend;
 pub mod dummy_wgpu_backend;
 pub mod error;
 pub mod fattn_decode;
+pub mod flash_attn;
+pub mod fwht;
+pub mod gdn;
 mod hc_sinkhorn;
 mod indexer;
 pub mod layout;
@@ -82,8 +86,10 @@ pub mod npy;
 pub mod op;
 pub mod pickle;
 pub mod quantized;
+pub mod resident;
 #[cfg(feature = "rocm")]
 pub mod rocm_backend;
+pub(crate) mod rocm_pool;
 pub mod safetensors;
 pub mod scalar;
 pub mod shape;
@@ -95,11 +101,29 @@ mod tensor;
 mod tensor_cat;
 pub mod test_utils;
 pub mod utils;
+#[allow(unused_imports)]
+pub(crate) use utils::{ml_env_os, ml_env_var};
+pub mod act;
+pub mod autograd_live;
+pub mod dflash2_qsa;
+mod dflash2_qsa_dispatch;
+pub mod moe;
+pub mod moe_grouped;
+pub mod nullspace;
+pub mod ple_ngram;
+pub mod qsa;
+pub mod ttt;
 mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
+#[cfg(feature = "vulkan")]
+mod vulkan_dsl_qsa;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;
+pub mod zen;
+pub mod zen6;
+pub mod zen7;
+pub mod zen8;
 
 #[cfg(feature = "cudnn")]
 pub use cuda_backend::cudnn;
@@ -121,7 +145,7 @@ pub use shape::{Shape, D};
 pub use storage::{Storage, StorageMutRef, StorageRef};
 pub use streaming::{StreamTensor, StreamingBinOp, StreamingModule};
 pub use strided_index::{StridedBlocks, StridedIndex};
-pub use tensor::{Tensor, TensorId};
+pub use tensor::{Tensor, TensorId, WeakTensor};
 pub use variable::Var;
 
 #[cfg(feature = "cuda")]
@@ -133,7 +157,7 @@ pub use dummy_cuda_backend as cuda;
 pub use cuda::{CudaDevice, CudaStorage};
 
 #[cfg(feature = "metal")]
-pub use metal_backend::{MetalDevice, MetalError, MetalStorage};
+pub use metal_backend::{MetalDevice, MetalError, MetalGraphBatchGuard, MetalStorage};
 
 #[cfg(not(feature = "metal"))]
 pub use dummy_metal_backend::{MetalDevice, MetalError, MetalStorage};

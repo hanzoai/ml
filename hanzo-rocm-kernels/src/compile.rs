@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Single unified cache for compiled kernel modules.
 ///
@@ -59,12 +62,13 @@ impl KernelCache {
         source: &'static str,
         func_name: &str,
     ) -> Result<usize, KernelError> {
+        let cache_key = format!("{module_name}::{func_name}");
         {
             let funcs = self
                 .functions
                 .lock()
                 .map_err(|_| KernelError::Internal("Failed to lock functions cache".to_string()))?;
-            if let Some(&ptr) = funcs.get(func_name) {
+            if let Some(&ptr) = funcs.get(&cache_key) {
                 return Ok(ptr);
             }
         }
@@ -76,7 +80,7 @@ impl KernelCache {
         self.functions
             .lock()
             .map_err(|_| KernelError::Internal("Failed to lock functions cache".to_string()))?
-            .insert(func_name.to_string(), raw);
+            .insert(cache_key, raw);
         Ok(raw)
     }
 
@@ -114,15 +118,7 @@ impl KernelCache {
                 ))
             })?
         } else {
-            let binary = compile_kernel(name, source, &self.arch, &cache_file)?;
-            fs::write(&cache_file, &binary).map_err(|e| {
-                KernelError::Io(format!(
-                    "Failed to write cache file {}: {}",
-                    cache_file.display(),
-                    e
-                ))
-            })?;
-            binary
+            compile_kernel(name, source, &self.arch, &cache_file)?
         };
 
         // Load module from binary
@@ -165,12 +161,13 @@ impl KernelCache {
 
 /// Detect the GPU architecture (e.g., "gfx908", "gfx90a", "gfx942")
 fn detect_gpu_arch(_device: &Device) -> Result<String, KernelError> {
-    // First try the environment (useful for build machines and for Windows, where rocminfo is
-    // typically absent). ROCM_GFX_ARCH matches hanzo-engine's build.rs.
-    if let Ok(arch) = std::env::var("ROCM_GFX_ARCH") {
-        let arch = arch.trim();
-        if !arch.is_empty() {
-            return Ok(arch.to_string());
+    // Check canonical ML_ROCM_ARCH first, then ROCM_GFX_ARCH / legacy HANZO_ROCM_ARCH.
+    for var in ["ML_ROCM_ARCH", "ROCM_GFX_ARCH", "HANZO_ROCM_ARCH"] {
+        if let Ok(arch) = std::env::var(var) {
+            let arch = arch.trim();
+            if !arch.is_empty() {
+                return Ok(arch.to_string());
+            }
         }
     }
 
@@ -200,11 +197,11 @@ fn detect_gpu_arch(_device: &Device) -> Result<String, KernelError> {
     // Try hipcc to get default arch
     match Command::new("hipcc").args(&["--version"]).output() {
         Ok(_) => {
-            eprintln!("Warning: Could not detect GPU architecture, defaulting to gfx1151 (set ROCM_GFX_ARCH to override)");
+            eprintln!("Warning: Could not detect GPU architecture, defaulting to gfx1151 (set ML_ROCM_ARCH to override)");
             Ok("gfx1151".to_string())
         }
         Err(e) => Err(KernelError::Compilation(format!(
-            "hipcc not found: {}. Please install ROCm or set ROCM_GFX_ARCH environment variable",
+            "hipcc not found: {}. Please install ROCm or set ML_ROCM_ARCH environment variable",
             e
         ))),
     }
@@ -212,9 +209,14 @@ fn detect_gpu_arch(_device: &Device) -> Result<String, KernelError> {
 
 /// Detect ROCm version
 fn detect_rocm_version() -> Result<String, KernelError> {
-    // Try to get from environment variable first
-    if let Ok(version) = std::env::var("ROCM_VERSION") {
-        return Ok(version);
+    // Check canonical ML_ROCM_VERSION first, then ROCM_VERSION / legacy HANZO_ROCM_VERSION.
+    for var in ["ML_ROCM_VERSION", "ROCM_VERSION", "HANZO_ROCM_VERSION"] {
+        if let Ok(version) = std::env::var(var) {
+            let version = version.trim();
+            if !version.is_empty() {
+                return Ok(version.to_string());
+            }
+        }
     }
 
     // Try to get from hipcc --version
@@ -234,7 +236,7 @@ fn detect_rocm_version() -> Result<String, KernelError> {
             Ok("6.0".to_string())
         }
         Err(e) => Err(KernelError::Compilation(format!(
-            "hipcc not found: {}. Please install ROCm or set ROCM_VERSION environment variable",
+            "hipcc not found: {}. Please install ROCm or set ML_ROCM_VERSION environment variable",
             e
         ))),
     }
@@ -267,10 +269,16 @@ fn compile_kernel(
 ) -> Result<Vec<u8>, KernelError> {
     let temp_dir = std::env::temp_dir();
     let source_hash = compute_source_hash(source);
-    let source_file = temp_dir.join(format!("hanzo_{}_{}.hip", name, source_hash));
-    let obj_file = temp_dir.join(format!("hanzo_{}_{}.o", name, source_hash));
-    let fatbin_file = temp_dir.join(format!("hanzo_{}_{}.fatbin", name, source_hash));
-    let hsaco_file = temp_dir.join(format!("hanzo_{}_{}.hsaco", name, source_hash));
+    let unique = format!(
+        "{}_{}_{}",
+        source_hash,
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let source_file = temp_dir.join(format!("hanzo_{}_{}.hip", name, unique));
+    let obj_file = temp_dir.join(format!("hanzo_{}_{}.o", name, unique));
+    let fatbin_file = temp_dir.join(format!("hanzo_{}_{}.fatbin", name, unique));
+    let hsaco_file = temp_dir.join(format!("hanzo_{}_{}.hsaco", name, unique));
 
     // Clean up temp files on any error
     let _cleanup = TempFileCleanup {
@@ -358,14 +366,25 @@ fn compile_kernel(
         ))
     })?;
 
-    // Write to cache location
-    fs::write(output_path, &binary).map_err(|e| {
+    // Atomically write to cache location (content-addressed, safe under parallel compiles).
+    let tmp_cache = output_path.with_extension(format!("cso.tmp.{unique}"));
+    fs::write(&tmp_cache, &binary).map_err(|e| {
         KernelError::Io(format!(
-            "Failed to write cache file {}: {}",
-            output_path.display(),
+            "Failed to write temp cache file {}: {}",
+            tmp_cache.display(),
             e
         ))
     })?;
+    if let Err(e) = fs::rename(&tmp_cache, output_path) {
+        let _ = fs::remove_file(&tmp_cache);
+        if !output_path.exists() {
+            return Err(KernelError::Io(format!(
+                "Failed to move cache file to {}: {}",
+                output_path.display(),
+                e
+            )));
+        }
+    }
 
     Ok(binary)
 }

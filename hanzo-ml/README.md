@@ -30,9 +30,13 @@ println!("{}", a.matmul(&b)?); // Tensor[[2, 4], f32]
 | Crate | What |
 |---|---|
 | **hanzo-ml** | this crate — the multi-backend tensor + ML framework |
-| [**hanzo-kernel**](https://crates.io/crates/hanzo-kernel) | the first-party GPU kernel DSL: write a kernel once, lower it to CUDA/ROCm/Vulkan/Metal/CPU |
-| [**hanzo-flash-attn**](https://crates.io/crates/hanzo-flash-attn) | flash-attention-2 CUDA kernels |
-| [**hanzo-kernels**](https://crates.io/crates/hanzo-kernels) | the hand-tuned CUDA quant kernels |
+| [**hanzo-nn**](https://crates.io/crates/hanzo-nn) | neural network layers, norms, T-MAC ternary CPU LUT, and loss functions |
+| [**hanzo-kernel**](https://crates.io/crates/hanzo-kernel) | first-party GPU kernel DSL: write a kernel once, lower it to CUDA/ROCm/Vulkan/Metal/CPU |
+| [**hanzo-kernels**](https://crates.io/crates/hanzo-kernels) | hand-tuned CUDA quant, MoE, and vectorized elementwise/reduction kernels |
+| [**hanzo-metal-kernels**](https://crates.io/crates/hanzo-metal-kernels) | Apple Silicon Metal quantized, SDPA, and MoE kernels |
+| [**hanzo-rocm-kernels**](https://crates.io/crates/hanzo-rocm-kernels) | AMD ROCm / HIP quantized and FlashAttention kernels |
+| [**hanzo-flash-attn**](https://crates.io/crates/hanzo-flash-attn) | FlashAttention-2 CUDA kernels |
+| [**hanzo-transformers**](https://crates.io/crates/hanzo-transformers) | reference model implementations (LLMs, vision, audio, multimodal) |
 | [Hanzo Engine](https://github.com/hanzoai/engine) | the serving engine on top: OpenAI + Anthropic + MCP APIs |
 
 ## Install
@@ -59,5 +63,5 @@ See the [repository](https://github.com/hanzoai/ml) for examples, the guide book
 
 ---
 
-Derived from `candle` and rebuilt for the Hanzo stack. Dual-licensed MIT / Apache-2.0.
+Dual-licensed MIT / Apache-2.0 — see `LICENSE` and `NOTICE`.
 Models and weights: [huggingface.co/hanzoai](https://huggingface.co/hanzoai) · [huggingface.co/zenlm](https://huggingface.co/zenlm).

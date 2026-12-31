@@ -1473,6 +1473,39 @@ impl Map2 for ConvTranspose2D<'_> {
     }
 }
 
+/// Below this many multiply-adds a projection is not worth a parallel region.
+#[cfg(target_arch = "x86_64")]
+const ROWDOT_PAR_MIN: usize = 1 << 16;
+
+/// The row kernels need rows long enough to fill their vectors. Above a few thousand input
+/// rows the packed product has the better cache behavior. An empty input has an empty
+/// output, which leaves no room for the per-block output offsets.
+#[cfg(target_arch = "x86_64")]
+fn rowdot_wanted(m: usize, k: usize) -> bool {
+    k >= 128 && (1..=2048).contains(&m)
+}
+
+/// The lhs and destination of a row-major `(m, n, k)` projection, checked before a kernel
+/// takes raw pointers to them. Panics if either buffer is too short.
+#[cfg(all(not(feature = "mkl"), not(feature = "accelerate")))]
+fn projection<'a, T>(
+    lhs: &'a [T],
+    dst: &'a mut [T],
+    (m, n, k): (usize, usize, usize),
+) -> (&'a [T], &'a mut [T]) {
+    assert!(
+        lhs.len() >= m * k,
+        "matmul: lhs holds {} values, needs m*k = {m}*{k}",
+        lhs.len()
+    );
+    assert!(
+        dst.len() >= m * n,
+        "matmul: dst holds {} values, needs m*n = {m}*{n}",
+        dst.len()
+    );
+    (&lhs[..m * k], &mut dst[..m * n])
+}
+
 struct MatMul((usize, usize, usize, usize));
 
 impl MatMul {
@@ -1558,14 +1591,129 @@ impl Map2 for MatMul {
             Parallelism::None
         };
         let (b, m, n, k) = if b_skip == 0 && a_skip == m * k {
+            // A batch-invariant rhs lets the batches of lhs stack into the rows of a single
+            // (b * m, k) matrix, which the destination already matches row for row.
             // a_skip and c_skip should be updated but step is always 0 so
             // it wouldn't matter.
             (1, b * m, n, k)
-        } else if a_skip == 0 && b_skip == n * k {
-            (1, m, b * n, k)
         } else {
+            // There is deliberately no mirrored fold for a batch-invariant lhs. Stacking the
+            // batches of rhs into the columns of a (k, b * n) matrix would need those columns
+            // to be adjacent, but rhs is batch-major, and the destination rows would still be
+            // n apart while each merged row is b * n wide. Both make the merged gemm write
+            // over itself, so a stride-zero batch on lhs goes through the loop below.
             (b, m, n, k)
         };
+        let row_major = (lhs_rs, lhs_cs) == (k, 1) && (rhs_rs, rhs_cs) == (1, k);
+        // A linear projection: both operands are row-major along the reduction axis, so the
+        // product is a grid of row dot products that needs no packing.
+        #[cfg(target_arch = "x86_64")]
+        if T::DTYPE == DType::F32 && b == 1 && row_major && rowdot_wanted(m, k) {
+            if let Some(isa) = crate::cpu::rowdot::Isa::detect() {
+                let cols = isa.weight_block(k);
+                // `b == 1` (see the guard), so `dst` is one row-major (m, n) matrix.
+                let (lhs, out) = projection(lhs, &mut dst, (m, n, k));
+                let (lhs_len, out_len) = (lhs.len(), out.len());
+                let dst_addr = out.as_mut_ptr().expose_provenance();
+                let lhs_addr = lhs.as_ptr().expose_provenance();
+                let run = |(block, weights): (usize, &[T])| {
+                    // SAFETY: T is f32 (checked above). Each task writes the disjoint columns
+                    // [block*cols, block*cols + weights.len()/k) of every n-wide row, and the
+                    // allocations stay live until all tasks have joined.
+                    unsafe {
+                        crate::cpu::rowdot::rows_dot(
+                            isa,
+                            (m, weights.len() / k, k),
+                            std::ptr::slice_from_raw_parts(
+                                std::ptr::with_exposed_provenance::<f32>(lhs_addr),
+                                lhs_len,
+                            ),
+                            std::ptr::slice_from_raw_parts(
+                                weights.as_ptr().cast::<f32>(),
+                                weights.len(),
+                            ),
+                            std::ptr::slice_from_raw_parts_mut(
+                                std::ptr::with_exposed_provenance_mut::<f32>(dst_addr)
+                                    .add(block * cols),
+                                out_len - block * cols,
+                            ),
+                            n,
+                        );
+                    }
+                };
+                let weights = &rhs[..n * k];
+                if num_threads > 1 && m * n * k >= ROWDOT_PAR_MIN {
+                    // The tensor storage locks are held here, so the caller must not pick
+                    // up other queued jobs while it waits. The barrier pool has its own
+                    // threads and no queue; a nested call runs inline.
+                    let (span, blocks) = (cols * k, n.div_ceil(cols));
+                    crate::utils::barrier_pool().execute_chunked(blocks, |range| {
+                        for block in range {
+                            let lo = block * span;
+                            run((block, &weights[lo..weights.len().min(lo + span)]));
+                        }
+                    });
+                } else {
+                    weights.chunks(cols * k).enumerate().for_each(run);
+                }
+                return Ok(dst);
+            }
+        }
+        // For short projections each depth panel would start another parallel packing and
+        // compute pass. Give each task whole weight rows and let it finish the reduction.
+        const COLS: usize = 32;
+        // F16 packing widens the left panel per task. Share that work on taller inputs.
+        let max_rows = match T::DTYPE {
+            DType::F32 => 512,
+            DType::F16 => 64,
+            _ => 0,
+        };
+        if cfg!(target_arch = "x86_64")
+            && num_threads > 1
+            && b == 1
+            && (2..=max_rows).contains(&m)
+            && n >= 1024
+            && k >= 1024
+            && row_major
+        {
+            // `b == 1` (see the guard), so `dst` is one row-major (m, n) matrix.
+            let (lhs, out) = projection(lhs, &mut dst, (m, n, k));
+            let dst_addr = out.as_mut_ptr().expose_provenance();
+            rhs[..n * k]
+                .par_chunks(COLS * k)
+                .enumerate()
+                .for_each(|(block, weights)| {
+                    let cols = weights.len() / k;
+                    // SAFETY: each task writes disjoint columns [block*COLS, block*COLS+cols)
+                    // of every n-wide row. The allocation stays live until all tasks have joined.
+                    unsafe {
+                        let out =
+                            std::ptr::with_exposed_provenance_mut::<T>(dst_addr).add(block * COLS);
+                        gemm(
+                            m,
+                            cols,
+                            k,
+                            out,
+                            1,
+                            n as isize,
+                            false,
+                            lhs.as_ptr(),
+                            1,
+                            k as isize,
+                            weights.as_ptr(),
+                            k as isize,
+                            1,
+                            T::zero(),
+                            T::one(),
+                            false,
+                            false,
+                            false,
+                            Parallelism::None,
+                        );
+                    }
+                });
+            return Ok(dst);
+        }
         for step in 0..b {
             let lhs_p = &lhs[step * a_skip..];
             let rhs_p = &rhs[step * b_skip..];
@@ -1815,7 +1963,35 @@ fn elu<T: num_traits::Float>(v: T, alpha: T) -> T {
     }
 }
 
+#[inline]
+fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
+    let byte_len = std::mem::size_of_val(slice);
+    // SAFETY: T is a plain numerical type (u32, i32, f32, f16, bf16, etc.) with no uninitialized
+    // padding bytes. Any aligned &[T] is a valid &[u8] of length len * size_of::<T>().
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, byte_len) }
+}
+
 impl CpuStorage {
+    /// Returns the underlying storage buffer as a raw byte slice.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::U8(v) => v.as_slice(),
+            Self::U32(v) => slice_as_bytes(v),
+            Self::I16(v) => slice_as_bytes(v),
+            Self::I32(v) => slice_as_bytes(v),
+            Self::I64(v) => slice_as_bytes(v),
+            Self::BF16(v) => slice_as_bytes(v),
+            Self::F16(v) => slice_as_bytes(v),
+            Self::F32(v) => slice_as_bytes(v),
+            Self::F64(v) => slice_as_bytes(v),
+            Self::F8E4M3(v) => slice_as_bytes(v),
+            Self::F6E2M3(v) => v.as_slice(),
+            Self::F6E3M2(v) => v.as_slice(),
+            Self::F4(v) => v.as_slice(),
+            Self::F8E8M0(v) => v.as_slice(),
+        }
+    }
+
     pub fn as_slice<D: WithDType>(&self) -> Result<&[D]> {
         D::cpu_storage_as_slice(self)
     }
@@ -3227,6 +3403,37 @@ impl BackendStorage for CpuStorage {
     }
 }
 
+const DEFAULT_CPU_SEED: u64 = 299_792_458;
+static CPU_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(DEFAULT_CPU_SEED);
+static CPU_SEED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+std::thread_local! {
+    static CPU_THREAD_RNG: std::cell::RefCell<Option<(u64, rand::rngs::StdRng)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_cpu_rng<R, F: FnOnce(&mut dyn rand::RngCore) -> R>(f: F) -> R {
+    use rand::SeedableRng;
+    let epoch = CPU_SEED_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if epoch == 0 {
+        let mut rng = rand::rng();
+        return f(&mut rng);
+    }
+    CPU_THREAD_RNG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let needs_reseed = match slot.as_ref() {
+            Some((local_epoch, _)) => *local_epoch != epoch,
+            None => true,
+        };
+        if needs_reseed {
+            let seed = CPU_SEED.load(std::sync::atomic::Ordering::Acquire);
+            *slot = Some((epoch, rand::rngs::StdRng::seed_from_u64(seed)));
+        }
+        let (_, rng) = slot.as_mut().unwrap();
+        f(rng)
+    })
+}
+
 impl BackendDevice for CpuDevice {
     type Storage = CpuStorage;
 
@@ -3254,20 +3461,25 @@ impl BackendDevice for CpuDevice {
         Ok(Self)
     }
 
-    fn set_seed(&self, _seed: u64) -> Result<()> {
-        crate::bail!("cannot seed the CPU rng with set_seed")
+    fn set_seed(&self, seed: u64) -> Result<()> {
+        use rand::SeedableRng;
+        CPU_SEED.store(seed, std::sync::atomic::Ordering::Release);
+        let epoch = CPU_SEED_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        CPU_THREAD_RNG.with(|cell| {
+            *cell.borrow_mut() = Some((epoch, rand::rngs::StdRng::seed_from_u64(seed)));
+        });
+        Ok(())
     }
 
     fn get_current_seed(&self) -> Result<u64> {
-        crate::bail!("cannot get the CPU rng seed with get_current_seed")
+        Ok(CPU_SEED.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn rand_uniform(&self, shape: &Shape, dtype: DType, min: f64, max: f64) -> Result<CpuStorage> {
         use rand::prelude::*;
 
         let elem_count = shape.elem_count();
-        let mut rng = rand::rng();
-        match dtype {
+        with_cpu_rng(|rng| match dtype {
             DType::U8
             | DType::U32
             | DType::I16
@@ -3282,7 +3494,7 @@ impl BackendDevice for CpuDevice {
                 let uniform = rand::distr::Uniform::new(bf16::from_f64(min), bf16::from_f64(max))
                     .map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(rng.sample::<bf16, _>(uniform))
+                    data.push(uniform.sample(rng))
                 }
                 Ok(CpuStorage::BF16(data))
             }
@@ -3291,7 +3503,7 @@ impl BackendDevice for CpuDevice {
                 let uniform = rand::distr::Uniform::new(f16::from_f64(min), f16::from_f64(max))
                     .map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(rng.sample::<f16, _>(uniform))
+                    data.push(uniform.sample(rng))
                 }
                 Ok(CpuStorage::F16(data))
             }
@@ -3301,7 +3513,7 @@ impl BackendDevice for CpuDevice {
                     rand::distr::Uniform::new(F8E4M3::from_f64(min), F8E4M3::from_f64(max))
                         .map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(rng.sample::<F8E4M3, _>(uniform))
+                    data.push(uniform.sample(rng))
                 }
                 Ok(CpuStorage::F8E4M3(data))
             }
@@ -3310,7 +3522,7 @@ impl BackendDevice for CpuDevice {
                 let uniform =
                     rand::distr::Uniform::new(min as f32, max as f32).map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(rng.sample::<f32, _>(uniform))
+                    data.push(uniform.sample(rng))
                 }
                 Ok(CpuStorage::F32(data))
             }
@@ -3318,19 +3530,18 @@ impl BackendDevice for CpuDevice {
                 let mut data = Vec::with_capacity(elem_count);
                 let uniform = rand::distr::Uniform::new(min, max).map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(rng.sample::<f64, _>(uniform))
+                    data.push(uniform.sample(rng))
                 }
                 Ok(CpuStorage::F64(data))
             }
-        }
+        })
     }
 
     fn rand_normal(&self, shape: &Shape, dtype: DType, mean: f64, std: f64) -> Result<CpuStorage> {
         use rand::prelude::*;
 
         let elem_count = shape.elem_count();
-        let mut rng = rand::rng();
-        match dtype {
+        with_cpu_rng(|rng| match dtype {
             DType::U8
             | DType::U32
             | DType::I16
@@ -3345,7 +3556,7 @@ impl BackendDevice for CpuDevice {
                 let normal = rand_distr::Normal::new(bf16::from_f64(mean), bf16::from_f64(std))
                     .map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(normal.sample(&mut rng))
+                    data.push(normal.sample(rng))
                 }
                 Ok(CpuStorage::BF16(data))
             }
@@ -3354,7 +3565,7 @@ impl BackendDevice for CpuDevice {
                 let normal = rand_distr::Normal::new(f16::from_f64(mean), f16::from_f64(std))
                     .map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(normal.sample(&mut rng))
+                    data.push(normal.sample(rng))
                 }
                 Ok(CpuStorage::F16(data))
             }
@@ -3363,7 +3574,7 @@ impl BackendDevice for CpuDevice {
                 let normal = rand_distr::Normal::new(F8E4M3::from_f64(mean), F8E4M3::from_f64(std))
                     .map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(normal.sample(&mut rng))
+                    data.push(normal.sample(rng))
                 }
                 Ok(CpuStorage::F8E4M3(data))
             }
@@ -3372,7 +3583,7 @@ impl BackendDevice for CpuDevice {
                 let normal =
                     rand_distr::Normal::new(mean as f32, std as f32).map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(normal.sample(&mut rng))
+                    data.push(normal.sample(rng))
                 }
                 Ok(CpuStorage::F32(data))
             }
@@ -3380,11 +3591,11 @@ impl BackendDevice for CpuDevice {
                 let mut data = Vec::with_capacity(elem_count);
                 let normal = rand_distr::Normal::new(mean, std).map_err(Error::wrap)?;
                 for _i in 0..elem_count {
-                    data.push(normal.sample(&mut rng))
+                    data.push(normal.sample(rng))
                 }
                 Ok(CpuStorage::F64(data))
             }
-        }
+        })
     }
 
     #[allow(clippy::uninit_vec)]
@@ -3485,4 +3696,55 @@ macro_rules! map_dtype {
             s => Err(Error::UnsupportedDTypeForOp(s.dtype(), $name).bt())?,
         }
     };
+}
+
+#[cfg(all(test, not(feature = "mkl"), not(feature = "accelerate")))]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "matmul: lhs holds 5 values, needs m*k = 2*3")]
+    fn short_lhs_is_refused() {
+        projection(&[0f32; 5], &mut [0f32; 8], (2, 4, 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "matmul: dst holds 7 values, needs m*n = 2*4")]
+    fn short_dst_is_refused() {
+        projection(&[0f32; 6], &mut [0f32; 7], (2, 4, 3));
+    }
+
+    /// A projection large enough for the x86-64 kernels, with one lhs value missing.
+    #[cfg(target_arch = "x86_64")]
+    fn short_projection<T: WithDType + num_traits::Num>() {
+        // With one thread the split path is not taken, and nothing here would check.
+        assert!(
+            crate::utils::get_num_threads() > 1,
+            "this test needs two threads"
+        );
+        let (m, n, k) = (2usize, 1024usize, 1024usize);
+        let lhs = vec![T::zero(); m * k - 1];
+        let rhs = vec![T::zero(); n * k];
+        let _ = MatMul((1, m, n, k)).f(
+            &lhs,
+            &Layout::contiguous((m, k)),
+            &rhs,
+            &Layout::new((k, n).into(), vec![1, k], 0),
+        );
+    }
+
+    // f32 takes the row-dot kernel where the CPU has one, f16 the split path.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "matmul: lhs holds 2047 values")]
+    fn matmul_refuses_a_short_f32_lhs() {
+        short_projection::<f32>()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "matmul: lhs holds 2047 values")]
+    fn matmul_refuses_a_short_f16_lhs() {
+        short_projection::<half::f16>()
+    }
 }

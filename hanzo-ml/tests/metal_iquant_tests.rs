@@ -78,7 +78,7 @@ fn synth(dtype: GgmlDType, nout: usize, k: usize) -> Vec<u8> {
             }
         }
         GgmlDType::PQ2_0 => (0..nblk).for_each(|_| emit_d_then(0.03, 32, &mut out, &mut c)),
-        // K-quants: quantize random f32 (candle's CPU quantizer) to valid blocks, then reuse the
+        // K-quants: quantize random f32 (the CPU quantizer) to valid blocks, then reuse the
         // identical bytes on both devices. block_q4_K = 144 B, block_q6_K = 210 B.
         GgmlDType::Q4K | GgmlDType::Q6K => {
             let w: Vec<f32> = (0..nblk * be).map(|i| pseudo(i) * 0.5).collect();
@@ -419,7 +419,7 @@ fn metal_mm_q6k_bf16_matches_f32() {
 // scale-relative deviation max|half - f32tile| / max|f32tile|. The f32-tile path (`QMatMul::forward`
 // on a bf16 activation) is the reference -- itself proven bit-exact to CPU by
 // `metal_mm_q*k_bf16_matches_f32` above. Driving the half kernel directly (src1_half = true) keeps
-// the accuracy gate on the KERNEL, orthogonal to the `HANZO_METAL_MM_F16` routing policy, and avoids
+// the accuracy gate on the KERNEL, orthogonal to the `ML_METAL_MM_F16` routing policy, and avoids
 // mutating a process-global env flag from a parallel test. A wrong stride here diverges loudly (the
 // two kernels see the same weights + activation), so this also guards the direct invocation.
 fn check_bf16_half_mm_bounded(dtype: GgmlDType) {

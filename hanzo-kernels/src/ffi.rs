@@ -810,6 +810,38 @@ extern "C" {
         warp_size: i32,
         stream: *mut c_void,
     );
+    pub fn launch_mmq_gguf_q1_0(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmq_gguf_q2_0(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        stride_row_x: i64,
+        stride_col_dst: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
 
     // Expert-grouped MoE prefill launchers (llama mul_mat_id). Same int8 MMQ core as the dense
     // launchers above; experts ride the channel dim. `ids_dst[col]` scatters sorted column `col` to its
@@ -1195,6 +1227,118 @@ extern "C" {
         nsm: i32,
         smpbo: i64,
         warp_size: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmq_gguf_moe_q1_0(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const c_void,
+        expert_bounds: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        ncols_max: i64,
+        stride_row_x: i64,
+        stride_channel_x: i64,
+        n_experts: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmq_gguf_moe_q2_0(
+        tmp_fixup: *mut c_void,
+        x: *const c_void,
+        y: *const c_void,
+        ids_dst: *const c_void,
+        expert_bounds: *const c_void,
+        dst: *mut c_void,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_dst: i64,
+        ncols_max: i64,
+        stride_row_x: i64,
+        stride_channel_x: i64,
+        n_experts: i64,
+        cc: i32,
+        nsm: i32,
+        smpbo: i64,
+        warp_size: i32,
+        stream: *mut c_void,
+    );
+
+    // Native Blackwell SM120a/SM121a packed ternary (PQ2_0 / PTQ1_0) -> register-local FP4
+    // block-scaled Tensor Core MMA (`OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`).
+    pub fn hanzo_blackwell_fp4_ternary_compiled() -> i32;
+    pub fn hanzo_blackwell_fp4_ternary_compiled_for_cc(cc: i32) -> i32;
+    pub fn hanzo_blackwell_fp4_ternary_scratch_bytes(m: i64, k: i64) -> usize;
+    pub fn launch_blackwell_fp4_pq2_0(
+        w_pq2: *const c_void,
+        a_f32: *const f32,
+        scratch: *mut c_void,
+        dst_f32: *mut f32,
+        m: i64,
+        n: i64,
+        k: i64,
+        stream: *mut c_void,
+    );
+    pub fn launch_blackwell_fp4_ptq1_0(
+        w_ptq1: *const c_void,
+        a_f32: *const f32,
+        scratch: *mut c_void,
+        dst_f32: *mut f32,
+        m: i64,
+        n: i64,
+        k: i64,
+        stream: *mut c_void,
+    );
+
+    // SOTA fused GGUF MoE kernels (from src/moe/moe_fused_gguf.cu)
+    // quant_type: 0 = Q8_0, 1 = Q4_K, 5 = Q6_K
+    // io_dtype:   0 = F32,  1 = F16,  2 = BF16
+    pub fn hanzo_moe_quantize_q8_1(
+        x: *const c_void,
+        vy: *mut c_void,
+        k: i32,
+        num_rows: i32,
+        io_dtype: i32,
+        stream: *mut c_void,
+    );
+    pub fn hanzo_moe_gate_up_silu_gguf(
+        gate_weights: *const c_void,
+        up_weights: *const c_void,
+        x_q8_1: *const c_void,
+        ids: *const u32,
+        out: *mut c_void,
+        num_experts: i32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        input_dim1: i32,
+        quant_type: i32,
+        io_dtype: i32,
+        stream: *mut c_void,
+    );
+    pub fn hanzo_moe_down_weighted_combine_gguf(
+        down_weights: *const c_void,
+        x_q8_1: *const c_void,
+        ids: *const u32,
+        weights: *const f32,
+        published: *mut f32,
+        arrivals: *mut u32,
+        out: *mut c_void,
+        num_experts: i32,
+        n: i32,
+        k: i32,
+        batch: i32,
+        topk: i32,
+        input_dim1: i32,
+        quant_type: i32,
+        io_dtype: i32,
         stream: *mut c_void,
     );
 }

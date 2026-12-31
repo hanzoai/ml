@@ -1,28 +1,29 @@
 <p align="center"><img src=".github/hero.svg" alt="ml" width="880"></p>
 
 # Hanzo ML
+
+[![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/ml&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/ml&ref=main&action=edit) [![Deploy with Hanzo](https://hanzo.app/badges/deploy-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/ml&ref=main&action=deploy)
+
 [![crates.io](https://img.shields.io/crates/v/hanzo-ml.svg?style=flat-square&color=black)](https://crates.io/crates/hanzo-ml)
 [![docs.rs](https://img.shields.io/docsrs/hanzo-ml?style=flat-square&color=black)](https://docs.rs/hanzo-ml)
 [![license](https://img.shields.io/badge/license-MIT%2FApache--2.0-black?style=flat-square)](https://github.com/hanzoai/ml)
 
 **Fast, multi-backend tensor & ML for Rust — CPU · CUDA · Metal · ROCm · Vulkan, with quantization built in.**
 
-Built on [candle](https://github.com/huggingface/candle) by Hugging Face, which is licensed MIT or Apache-2.0. See [NOTICE](NOTICE).
-
 Hanzo ML is a lightweight, memory-safe machine-learning framework for Rust, tuned for performance and
-built for real deployment — the compute core beneath [Hanzo](https://hanzo.ai) inference. Rebuilt for the
+built for real deployment — the compute core beneath [Hanzo](https://hanzo.ai) inference. Built for the
 Hanzo stack with optimizations for Edge AI, quantization, multimodal workloads, and NVIDIA GB10 / DGX
-Spark unified memory. It's the canonical Rust implementation of the Hanzo compute substrate: one core,
+Spark unified memory. It is the canonical Rust implementation of the Hanzo compute substrate: one core,
 every backend, from a browser tab to a datacenter GPU.
 
 ## Key Features
 
-- **High Performance**: GPU acceleration via CUDA (incl. unified/managed memory for NVIDIA GB10 / DGX Spark), Metal (Apple Silicon), ROCm (AMD RDNA3.5 APUs), Vulkan, and CPU optimizations
-- **Edge AI Optimized**: Quantization support (GGUF, GGML, AFQ, GPTQ, AWQ). On AMD `gfx1151` the full GGUF quant zoo (22 types: Q/K, legacy, IQ1-4, TQ) decodes resident + bit-exact through one unified compute core -- prefill beats llama.cpp (1.1-1.26x), decode at HIP parity.
-- **Multimodal**: Text, vision, audio, and 3D model support
-- **WebAssembly**: Run models in the browser with WASM support
-- **Rust Native**: Memory-safe, zero-cost abstractions
-- **Hanzo Integration**: Works seamlessly with Hanzo Engine for inference
+- **Six Backends, One API**: GPU acceleration via CUDA (incl. unified/managed memory for NVIDIA GB10 / DGX Spark and Blackwell `sm_121`, plus vectorized BF16/F32 kernels), Metal (Apple Silicon), ROCm (AMD RDNA3.5 `gfx1151` & `gfx1201`), Vulkan (incl. AMD Wave64), WebAssembly, and CPU (AVX2/AVX-512/AMX/NEON repacked kernels, Intel MKL, Apple Accelerate, T-MAC ternary CPU LUT).
+- **Portable GPU Kernel DSL (`hanzo-kernel`)**: Write a kernel once in Rust and lower it to CUDA, ROCm, Vulkan, Metal, and CPU — including canonical 2-pass Split-KV FlashAttention decode, phase/shape/backend-aware kernel selection policy, and fused Hadamard FWHT.
+- **Full Quantization Zoo**: GGUF/GGML (22+ formats: Q4/Q5/Q8, K-quants Q2_K–Q6_K, IQ1–IQ4, ternary TQ1_0/TQ2_0, plus Bonsai-2 1-bit/ternary `PQ2_0`/`PTQ1_0`/`Q1_0`/`Q2_0` and `BITCOS` sparse ternary IR), AFQ, GPTQ, AWQ, MXFP4. On AMD `gfx1151` the full GGUF quant zoo decodes resident + bit-exact through one unified compute core.
+- **Multimodal & Scientific Computing**: Text, vision, audio, 3D (`hanzo-3d`), ONNX evaluation (`hanzo-onnx`), finite-state active inference (`hanzo-active-inference`), and distributed/multi-stage training (`hanzo-train`, `hanzo-seneca`).
+- **Canonical `ML_*` Configuration**: Unified environment-variable switches across all backends and runtime policies.
+- **Rust Native & Hanzo Engine Ready**: Memory-safe, zero-cost abstractions powering [Hanzo Engine](https://github.com/hanzoai/engine).
 
 ## Get started
 
@@ -183,11 +184,20 @@ And then head over to
 - Simple syntax, looks and feels like PyTorch.
     - Model training.
     - Embed user-defined ops/kernels, such as [flash-attention v2](https://github.com/hanzoai/ml/blob/89ba005962495f2bfbda286e185e9c3c7f5300a3/hanzo-flash-attn/src/lib.rs#L152).
-- Backends.
-    - Optimized CPU backend, with MKL on x86 and Accelerate on macOS.
-    - CUDA, including unified memory on NVIDIA GB10 / DGX Spark, and multi-GPU via NCCL.
-    - Metal on Apple Silicon, ROCm on AMD, and Vulkan.
-    - WASM support, run your models in a browser.
+- Backends & Hardware Targets.
+    - **CPU**: Optimized SIMD kernels (AVX-512/AVX2/MKL on x86_64, NEON dotprod/i8mm + Accelerate on ARM64/Apple Silicon).
+    - **CUDA**: Blackwell/Hopper/Ampere/Ada including FP4/NVFP4 Tensor Core MMA, FlashAttention, unified memory on DGX Spark GB10, and multi-GPU via NCCL.
+    - **ROCm**: Instinct CDNA2/3/4 and RDNA 3/3.5/4 native WMMA, dp4a, and grouped MoE prefill/decode kernels.
+    - **Metal**: Apple Silicon unified-memory native quantized matvec, tiled prefill, grouped MoE, and GDN kernels.
+    - **Vulkan**: Portable compute backend across discrete GPUs, desktop/mobile APUs (RDNA 3.5, Intel Xe2/Xe3), and 16 GB RDNA 2 console APUs (`GFX1013`):
+        - Native zero-padding 17-word (`68 B`) paired `PQ2_0` ternary decode, MoE matvec, and small-batch GEMM with 256-entry LDS lookup tables (`q2tab`) and 16-lane cooperative K-reduction.
+        - Persistent CSR-grouped `moe_grouped_pq2_0` and `mmq_q4k_id` Vulkan DSL kernels (`hanzo-kernel`, Wave32 & Wave64) sharing GPU CSR bins across gate and up projections.
+        - Quantized on-GPU row gather (`gather_qrows`) avoiding full-table FP32 dequantization.
+        - Automatic dedicated compute-queue (ACE) selection, persistent on-disk `VkPipelineCache` validated by `(vendorID, deviceID, pipelineCacheUUID)`, userspace fence spin, and hardware-guarded `int_dot8` / cooperative-matrix probing (`GFX1013` safe).
+    - **WASM**: Browser execution support.
+- Low-Memory MoE Streaming (`hanzo_ml::quantized::expert_stream`).
+    - Streams stacked `[E, N, K]` GGUF routed-expert banks directly from NVMe under a bounded LRU cache (`set_budget_bytes`, `set_no_page_cache`) across Linux (`pread` + `POSIX_FADV_DONTNEED`), macOS/iOS (`pread` + `F_NOCACHE`), and Windows (`seek_read`).
+    - Lock-free concurrent batch reads (`fetch_batch`) with batch-slot eviction protection, post-prefill union demotion (`demote`), learned hot-expert pinning, and `StreamStats` telemetry.
 - Included models.
     - Language Models.
         - LLaMA v1, v2, and v3 with variants such as SOLAR-10.7B.
@@ -232,7 +242,7 @@ And then head over to
         - SegFormer.
 - File formats: load models from safetensors, npz, ggml, or PyTorch files.
 - Serverless (on CPU), small and fast deployments.
-- Quantization support using the llama.cpp quantized types.
+- Quantization support across GGUF `Q2_K`–`Q8_0`, `IQ1`–`IQ4`, `TQ2_0`, native `PQ2_0` / `PTQ1_0` ternary (with importance-matrix Lloyd-Max quantization and routing-aware mixed-precision budget planning), `MXFP4`, `NVFP4`, and `AFQ`.
 
 <!--- ANCHOR_END: features --->
 
@@ -259,20 +269,25 @@ Cheatsheet:
 
 ## Structure
 
-- [hanzo-ml](./hanzo-ml): core ops, devices, and the `Tensor` type
-- [hanzo-nn](./hanzo-nn/): layers to build real models
-- [hanzo-transformers](./hanzo-transformers): transformer building blocks
-- [hanzo-kernel](./hanzo-kernel/): the portable kernel DSL, one source lowered to every backend
-- [hanzo-kernels](./hanzo-kernels/): CUDA kernels
-- [hanzo-rocm-kernels](./hanzo-rocm-kernels/): ROCm kernels
-- [hanzo-metal-kernels](./hanzo-metal-kernels/): Metal kernels
-- [hanzo-flash-attn](./hanzo-flash-attn): flash attention v2, with v3 in [hanzo-flash-attn-v3](./hanzo-flash-attn-v3)
-- [hanzo-3d](./hanzo-3d/): 3D model support
-- [hanzo-train](./hanzo-train/): one model trained across heterogeneous machines (DiLoCo local SGD, bf16 deltas, bit-identical resume) behind a small `Model` trait, and the DSpark draft trainer on it; [hanzo-training](./hanzo-training/): config-driven training loops
+- [hanzo-ml](./hanzo-ml): core ops, devices, quantization, and the `Tensor` type
+- [hanzo-nn](./hanzo-nn/): neural network layers, norms, and opt-in T-MAC ternary CPU LUT inference
+- [hanzo-transformers](./hanzo-transformers): transformer and multimodal model building blocks
+- [hanzo-kernel](./hanzo-kernel/) + [hanzo-kernel-macros](./hanzo-kernel-macros/): the portable GPU kernel DSL, one Rust source lowered to CUDA, ROCm, Vulkan, Metal, and CPU
+- [hanzo-kernels](./hanzo-kernels/): hand-tuned CUDA quantization, MoE, and vectorized elementwise/reduction kernels
+- [hanzo-rocm-kernels](./hanzo-rocm-kernels/): AMD ROCm / HIP quantized and FlashAttention kernels
+- [hanzo-metal-kernels](./hanzo-metal-kernels/): Apple Silicon Metal kernels
+- [hanzo-flash-attn](./hanzo-flash-attn): FlashAttention-2, with v3 in [hanzo-flash-attn-v3](./hanzo-flash-attn-v3)
+- [hanzo-3d](./hanzo-3d/): 3D representations, geometry, and mesh/point-cloud I/O
+- [hanzo-active-inference](./hanzo-active-inference/): finite-state active inference with exact expected free energy (EFE) and Bayesian learning
+- [hanzo-learn](./hanzo-learn/): classical statistical learning and ONNX-aligned estimators
+- [hanzo-train](./hanzo-train/): distributed heterogeneous training (DiLoCo local SGD, bf16 deltas, bit-identical resume) and DSpark draft trainer; [hanzo-training](./hanzo-training/): config-driven training loops
+- [hanzo-seneca](./hanzo-seneca/): multi-stage training pipeline cache allocator and scheduling
+- [hanzo-research](./hanzo-research/): crash-safe WAL/spool experiment protocol and autonomous research controller
 - [hanzo-datasets](./hanzo-datasets/): datasets and data loaders
 - [hanzo-onnx](./hanzo-onnx/): ONNX model evaluation
 - [hanzo-ml-pyo3](./hanzo-ml-pyo3/): Python bindings
-- [hanzo-ml-examples](./hanzo-ml-examples/): the library in realistic settings
+- [hanzo-ml-examples](./hanzo-ml-examples/) & [hanzo-ml-wasm-examples](./hanzo-ml-wasm-examples/): native and browser examples
+- [hanzo-ml-book](./hanzo-ml-book/): user and reference guide book
 
 ## FAQ
 
@@ -302,9 +317,9 @@ or for accelerate:
 ```
 Undefined symbols for architecture arm64:
             "_dgemm_", referenced from:
-                hanzo_core::accelerate::dgemm::h1b71a038552bcabe in libhanzo_core...
+                hanzo_ml::accelerate::dgemm::...
             "_sgemm_", referenced from:
-                hanzo_core::accelerate::sgemm::h2cf21c592cba3c47 in libhanzo_core...
+                hanzo_ml::accelerate::sgemm::...
           ld: symbol(s) not found for architecture arm64
 ```
 
@@ -327,8 +342,7 @@ Error: request error: https://huggingface.co/meta-llama/Llama-2-7b-hf/resolve/ma
 This is likely because you're not permissioned for the LLaMA-v2 model. To fix
 this, you have to register on the huggingface-hub, accept the [LLaMA-v2 model
 conditions](https://huggingface.co/meta-llama/Llama-2-7b-hf), and set up your
-authentication token. See issue
-[#350](https://github.com/hanzoai/ml/issues/350) for more details.
+authentication token via `HF_TOKEN` or `huggingface-cli login`.
 
 #### Missing cute/cutlass headers when compiling flash-attn
 
@@ -391,6 +405,10 @@ If you encounter an error like this one `called `Result::unwrap()` on an `Err` v
 `c:\Windows\System32\nvcuda.dll` -> `cuda.dll`
 `c:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin\cublas64_12.dll` -> `cublas.dll`
 `c:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin\curand64_10.dll` -> `curand.dll`
+
+## License
+
+Hanzo ML is dual-licensed under **MIT OR Apache-2.0**. See [LICENSE](LICENSE), [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and [NOTICE](NOTICE) for full license texts and third-party attributions.
 
 ## Hanzo — the Open AI Cloud
 
