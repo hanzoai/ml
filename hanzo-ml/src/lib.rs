@@ -117,6 +117,8 @@ mod variable;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
 #[cfg(feature = "vulkan")]
+pub mod vulkan_subgroup;
+#[cfg(feature = "vulkan")]
 mod vulkan_dsl_qsa;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_backend;

@@ -24,6 +24,16 @@ fn test_device() -> Option<Device> {
     None
 }
 
+// `try_gdn_decode_mixer_128` declines where the block modules cannot load.
+fn gdn_declines(dev: &Device) -> bool {
+    #[cfg(feature = "vulkan")]
+    if let Device::Vulkan(vk) = dev {
+        return !vk.vk_dsl_loadable("gdn_decode_mixer_128_f32");
+    }
+    let _ = dev;
+    false
+}
+
 fn supported_dtypes(dev: &Device) -> Vec<(DType, f32)> {
     if dev.is_vulkan() {
         vec![(DType::F32, 1e-4)]
@@ -393,6 +403,9 @@ fn qwen4_zen7_qk_norm_partial_rope_parity() {
 #[test]
 fn qwen4_zen7_gdn_decode_mixer_128_parity() {
     let Some(dev) = test_device() else { return };
+    if gdn_declines(&dev) {
+        return;
+    }
     let (nk, nv, d) = (4usize, 8usize, 128usize);
     let eps = 1e-6f32;
     let qkv_v = det_vec((2 * nk + nv) * d, 11.0);
@@ -516,6 +529,9 @@ fn qwen4_zen7_gdn_decode_mixer_128_parity() {
 #[test]
 fn qwen4_zen7_gdn_decode_mixer_128_batched_parity() {
     let Some(dev) = test_device() else { return };
+    if gdn_declines(&dev) {
+        return;
+    }
     let (batch, nk, nv, d) = (4usize, 4usize, 8usize, 128usize);
     let eps = 1e-6f32;
     let qkv_stride = (2 * nk + nv) * d;

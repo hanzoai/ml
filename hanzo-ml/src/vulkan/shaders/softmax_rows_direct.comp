@@ -1,0 +1,31 @@
+#version 450
+// Softmax over the last dim, one row per invocation: the hand fallback for `softmax_rows_blk`
+// (the DSL block-per-row kernel), which declares WorkgroupMemoryExplicitLayoutKHR. A device that
+// does not expose VK_KHR_workgroup_memory_explicit_layout refuses that module at pipeline
+// creation (Arm Mali r53p0: VK_ERROR_INITIALIZATION_FAILED), so every softmax failed there.
+// A row's running max starts at -inf, as on the CPU: a row masked throughout is uniform.
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly  buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Y { float y[]; };
+layout(push_constant) uniform Pc { uint nrows; uint m; };
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= nrows) { return; }
+    uint base = row * m;
+    float mx = uintBitsToFloat(0xff800000u);
+    for (uint i = 0u; i < m; i++) { mx = max(mx, x[base + i]); }
+    // Compensated sum: on a wide row the terms far below the running sum's last place would
+    // otherwise be dropped one by one (131,072 terms of exp(-17) next to a 1 are 0.5% of it).
+    precise float s = 0.0;
+    precise float comp = 0.0;
+    for (uint i = 0u; i < m; i++) {
+        float e = exp(x[base + i] - mx);
+        y[base + i] = e;
+        precise float t = e - comp;
+        precise float u = s + t;
+        comp = (u - s) - t;
+        s = u;
+    }
+    float inv = 1.0 / s;
+    for (uint i = 0u; i < m; i++) { y[base + i] *= inv; }
+}

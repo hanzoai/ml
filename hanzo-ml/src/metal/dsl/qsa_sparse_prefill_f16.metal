@@ -22,12 +22,12 @@ void qsa_sparse_prefill_f_(
     uint simd_size [[threads_per_simdgroup]]
 ) {
 uint threads_per_simdgroup_checked = min(simd_size, threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z);
-threadgroup uchar dynamic_shared_mem[100];
+threadgroup uchar dynamic_shared_mem[292];
 // Shared array size: 8, 32 bytes
 threadgroup uint* shared_memory_56 = reinterpret_cast<threadgroup uint*>(&dynamic_shared_mem[0]);
 // Shared array size: 1, 4 bytes
 threadgroup uint* shared_memory_57 = reinterpret_cast<threadgroup uint*>(&dynamic_shared_mem[32]);
-// Shared array size: 16, 64 bytes
+// Shared array size: 64, 256 bytes
 threadgroup float* shared_memory_58 = reinterpret_cast<threadgroup float*>(&dynamic_shared_mem[36]);
 float l_mut_26;
 float l_mut_32;
@@ -47,7 +47,7 @@ uint l_mut_97;
 float l_mut_102;
 uint l_mut_109;
 uint l_mut_122;
-float l_mut_221;
+float l_mut_220;
 const uint l_0 = buffer_6[uint(0)];
 const uint l_1 = buffer_6[uint(1)];
 const uint l_2 = buffer_6[uint(2)];
@@ -375,28 +375,28 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 l_mut_102 = float(-3.3999999521443642e38);
 
 for (uint l_mut_219 = uint(0); l_mut_219 < l_93; ++l_mut_219) {
-const float l_220 = shared_memory_58[l_mut_219];
-l_mut_221 = l_220;
-const bool l_222 = l_14 > uint(1);
-if (l_222) {
-const uint l_223 = uint(8) + l_mut_219;
+l_mut_220 = float(0.0);
+
+for (uint l_mut_221 = uint(0); l_mut_221 < l_14; ++l_mut_221) {
+const uint l_222 = l_mut_221 * uint(8);
+const uint l_223 = l_222 + l_mut_219;
 const float l_224 = shared_memory_58[l_223];
-l_mut_221 = l_mut_221 + l_224;
+l_mut_220 = l_mut_220 + l_224;
 }
-const bool l_225 = l_mut_221 > l_mut_102;
+const bool l_225 = l_mut_220 > l_mut_102;
 if (l_225) {
-l_mut_102 = l_mut_221;
+l_mut_102 = l_mut_220;
 }
 }
-l_mut_221 = l_mut_102;
-const bool l_226 = l_mut_54 > l_mut_221;
+l_mut_220 = l_mut_102;
+const bool l_226 = l_mut_54 > l_mut_220;
 if (l_226) {
-l_mut_221 = l_mut_54;
+l_mut_220 = l_mut_54;
 }
 l_mut_102 = float(0.0);
 const bool l_227 = l_mut_54 > float(-3.0000000054977558e38);
 if (l_227) {
-const float l_228 = l_mut_54 - l_mut_221;
+const float l_228 = l_mut_54 - l_mut_220;
 const float l_229 = exp(l_228);
 l_mut_102 = l_229;
 }
@@ -407,15 +407,15 @@ l_mut_52 = l_mut_52 * l_mut_102;
 l_mut_53 = l_mut_53 * l_mut_102;
 
 for (uint l_mut_230 = uint(0); l_mut_230 < l_93; ++l_mut_230) {
-const float l_231 = shared_memory_58[l_mut_230];
-l_mut_102 = l_231;
-const bool l_232 = l_14 > uint(1);
-if (l_232) {
-const uint l_233 = uint(8) + l_mut_230;
+l_mut_102 = float(0.0);
+
+for (uint l_mut_231 = uint(0); l_mut_231 < l_14; ++l_mut_231) {
+const uint l_232 = l_mut_231 * uint(8);
+const uint l_233 = l_232 + l_mut_230;
 const float l_234 = shared_memory_58[l_233];
 l_mut_102 = l_mut_102 + l_234;
 }
-const float l_235 = l_mut_102 - l_mut_221;
+const float l_235 = l_mut_102 - l_mut_220;
 const float l_236 = exp(l_235);
 l_mut_55 = l_mut_55 + l_236;
 const uint l_237 = shared_memory_56[l_mut_230];
@@ -570,41 +570,41 @@ const float l_329 = l_236 * l_328;
 l_mut_53 = l_mut_53 + l_329;
 }
 }
-l_mut_54 = l_mut_221;
+l_mut_54 = l_mut_220;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 }
-l_mut_221 = float(0.0);
+l_mut_220 = float(0.0);
 const bool l_330 = l_mut_55 > float(0.0);
 if (l_330) {
 const float l_331 = float(1.0) / l_mut_55;
-l_mut_221 = l_331;
+l_mut_220 = l_331;
 }
 const bool l_332 = thread_index_in_threadgroup < l_3;
 if (l_332) {
 const uint l_333 = l_22 + thread_index_in_threadgroup;
-const float l_334 = l_mut_50 * l_mut_221;
+const float l_334 = l_mut_50 * l_mut_220;
 const half l_335 = half(l_334);
 buffer_5[l_333] = l_335;
 }
 const bool l_336 = l_23 < l_3;
 if (l_336) {
 const uint l_337 = l_22 + l_23;
-const float l_338 = l_mut_51 * l_mut_221;
+const float l_338 = l_mut_51 * l_mut_220;
 const half l_339 = half(l_338);
 buffer_5[l_337] = l_339;
 }
 const bool l_340 = l_24 < l_3;
 if (l_340) {
 const uint l_341 = l_22 + l_24;
-const float l_342 = l_mut_52 * l_mut_221;
+const float l_342 = l_mut_52 * l_mut_220;
 const half l_343 = half(l_342);
 buffer_5[l_341] = l_343;
 }
 const bool l_344 = l_25 < l_3;
 if (l_344) {
 const uint l_345 = l_22 + l_25;
-const float l_346 = l_mut_53 * l_mut_221;
+const float l_346 = l_mut_53 * l_mut_220;
 const half l_347 = half(l_346);
 buffer_5[l_345] = l_347;
 }

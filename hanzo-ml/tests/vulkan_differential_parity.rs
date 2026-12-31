@@ -676,6 +676,49 @@ fn vulkan_differential_op_suite() -> Result<()> {
         }
     }
 
+    // 5. Narrow planes (8 lanes: Mesa lavapipe under ML_VK_ALLOW_CPU=1; 16 lanes: Mali):
+    //    run ONLY the plane-32 allowlist (`hanzo_ml::vulkan_subgroup`) against the CPU, and
+    //    require every fixed-32-lane kernel to decline (fall back) instead of computing.
+    if let Device::Vulkan(vk) = &vk_dev {
+        let sg = vk.subgroup_size();
+        if sg == 8 || sg == 16 {
+            let allow = hanzo_ml::vulkan_subgroup::NARROW_PLANE_ALLOWLIST.to_vec();
+            let (rows, heads, dim, groups) = (4usize, 8usize, 128usize, 16usize);
+            let q_data = det_vec(rows * heads * dim, 601, 1.0);
+            let kc_data = det_vec(groups * dim, 602, 1.0);
+            let q_c = Tensor::from_vec(q_data.clone(), (rows, heads, dim), &Device::Cpu)?;
+            let kc_c = Tensor::from_vec(kc_data.clone(), (groups, dim), &Device::Cpu)?;
+            let q_v = Tensor::from_vec(q_data, (rows, heads, dim), &vk_dev)?;
+            let kc_v = Tensor::from_vec(kc_data, (groups, dim), &vk_dev)?;
+            let q_ref = q_c.reshape((rows * heads, dim))?.t()?.contiguous()?;
+            let want = kc_c
+                .matmul(&q_ref)?
+                .relu()?
+                .reshape((groups, rows, heads))?
+                .sum(2)?
+                .t()?
+                .contiguous()?;
+            let want = (want / (dim as f64).sqrt())?;
+            let got = hanzo_ml::dflash2_qsa::try_qsa_index_score(&q_v, &kc_v)?;
+            if vk.vk_dsl_loadable("qsa_index_score_f32") {
+                let got_r: hanzo_ml::Result<Tensor> = match got {
+                    Some(t) => Ok(t),
+                    None => {
+                        hanzo_ml::bail!("qsa_index_score unexpectedly declined on narrow plane")
+                    }
+                };
+                record("qsa_index_score_f32", Ok(want), got_r, 2e-3);
+            } else {
+                // Without the block-module features the entry point declines.
+                assert!(got.is_none(), "an unloadable DSL kernel must decline");
+            }
+            assert!(
+                allow.contains(&"qsa_index_score_f32"),
+                "qsa_index_score_f32 is on the narrow-plane allowlist"
+            );
+        }
+    }
+
     assert!(
         failures.is_empty(),
         "Vulkan differential verifier caught {} divergence(s):\n  - {}",
