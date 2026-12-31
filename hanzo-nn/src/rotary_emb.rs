@@ -258,6 +258,20 @@ impl hanzo_ml::CustomOp3 for RotaryEmbI {
         let out = hanzo_ml::MetalStorage::new(output, device.clone(), el, src.dtype());
         Ok((out, l_src.shape().clone()))
     }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        s1: &hanzo_ml::WgpuStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::WgpuStorage,
+        l2: &Layout,
+        s3: &hanzo_ml::WgpuStorage,
+        l3: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
+        let out = s1.rope_i(l1, s2, l2, s3, l3)?;
+        Ok((out, l1.shape().clone()))
+    }
 }
 
 fn rope_check_cs(cs: &Tensor, b_sz: usize) -> Result<(usize, usize)> {
@@ -922,6 +936,20 @@ impl hanzo_ml::CustomOp3 for RotaryEmbThd {
         .map_err(hanzo_ml::Error::wrap)?;
         let out = hanzo_ml::MetalStorage::new(output, device.clone(), el, src.dtype());
         Ok((out, l_src.shape().clone()))
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        s1: &hanzo_ml::WgpuStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::WgpuStorage,
+        l2: &Layout,
+        s3: &hanzo_ml::WgpuStorage,
+        l3: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
+        let out = s1.rope_thd(l1, s2, l2, s3, l3)?;
+        Ok((out, l1.shape().clone()))
     }
 }
 

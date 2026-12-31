@@ -11,6 +11,7 @@ pub mod onnx {
 
 pub mod eval;
 mod ml;
+pub mod quantized;
 pub mod value;
 pub use eval::{dtype, simple_eval, Domain};
 pub use value::{Key, Labels, Table, Text, Value};

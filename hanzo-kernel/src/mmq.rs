@@ -694,7 +694,10 @@ pub fn mmq_q8_wmma_blk_run_with<R: Runtime>(
     iters: usize,
     target: Target,
 ) -> (Vec<f32>, f64) {
+    let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max;
+    mmq_validate_fixed(&profile, "mmq_q8_wmma_blk", plane as usize)
+        .unwrap_or_else(|e| panic!("{e}"));
     let xqh = client.create_from_slice(i8::as_bytes(xq));
     let xsh = client.create_from_slice(f32::as_bytes(xs));
     let wqh = client.create_from_slice(i8::as_bytes(wq));
@@ -730,6 +733,47 @@ pub fn mmq_q8_wmma_blk_run_with<R: Runtime>(
     let _ = client.read_one_unchecked(oh);
     let ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
     (out, ms)
+}
+
+/// Validate a fixed 32x64 MMQ kernel launch against `profile`.
+pub fn mmq_validate_fixed(
+    profile: &crate::target::TargetProfile,
+    kernel: &'static str,
+    plane: usize,
+) -> Result<(), crate::target::LaunchValidationError> {
+    let spec = crate::target::LaunchSpec::new_1d(
+        kernel,
+        (8 * plane) as u32,
+        crate::target::MMQ_FIXED_32X64_SHARED_BYTES,
+    );
+    profile.validate_launch(&spec)
+}
+
+/// Validate a parameterized MMQ tile (`wm x wn` warps, `rm x rn` 16x16 fragments per warp) against
+/// `profile` workgroup and shared-memory (`<= 32 KiB` on Vulkan/Metal/WGPU) limits.
+#[allow(clippy::too_many_arguments)]
+pub fn mmq_validate_tile(
+    profile: &crate::target::TargetProfile,
+    kernel: &'static str,
+    wm: usize,
+    wn: usize,
+    rm: usize,
+    rn: usize,
+    plane: usize,
+    coopmat_f16: bool,
+) -> Result<(), crate::target::LaunchValidationError> {
+    let bm = wm * rm * 16;
+    let bn = wn * rn * 16;
+    let lds = if coopmat_f16 {
+        crate::target::mmq_coopmat_shared_bytes(bm, bn)
+    } else {
+        crate::target::mmq_wmma_shared_bytes(bm, bn)
+    };
+    let mut spec = crate::target::LaunchSpec::new_1d(kernel, (wm * wn * plane) as u32, lds);
+    if coopmat_f16 {
+        spec.requires_tensor_core_f16 = profile.target != Target::Cpu;
+    }
+    profile.validate_launch(&spec)
 }
 
 /// Deterministic MMQ test data: random int8 X/W in [-127,127], positive f32 block scales.
@@ -951,7 +995,10 @@ pub fn mmq_q4k_wmma_blk_run<R: Runtime>(
     iters: usize,
 ) -> (Vec<f32>, f64) {
     let target = Target::of(client);
+    let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max;
+    mmq_validate_fixed(&profile, "mmq_q4k_wmma_blk", plane as usize)
+        .unwrap_or_else(|e| panic!("{e}"));
     let xqh = client.create_from_slice(i8::as_bytes(xq));
     let xsh = client.create_from_slice(f32::as_bytes(xs));
     let xsumh = client.create_from_slice(f32::as_bytes(xsum));
@@ -1160,7 +1207,10 @@ pub fn mmq_q4k_wmma_rt_run<R: Runtime>(
     iters: usize,
 ) -> (Vec<f32>, f64) {
     let target = Target::of(client);
+    let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max;
+    mmq_validate_fixed(&profile, "mmq_q4k_wmma_rt", plane as usize)
+        .unwrap_or_else(|e| panic!("{e}"));
     let meta = [m as u32, n as u32, k as u32];
     let xqh = client.create_from_slice(i8::as_bytes(xq));
     let xsh = client.create_from_slice(f32::as_bytes(xs));
@@ -1503,7 +1553,10 @@ pub fn mmq_q4k_id_run<R: Runtime>(
     iters: usize,
 ) -> (Vec<f32>, f64) {
     let target = Target::of(client);
+    let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max;
+    mmq_validate_fixed(&profile, "mmq_q4k_id", plane as usize)
+        .unwrap_or_else(|e| panic!("{e}"));
     let xqh = client.create_from_slice(i8::as_bytes(xq));
     let xsh = client.create_from_slice(f32::as_bytes(xs));
     let xsumh = client.create_from_slice(f32::as_bytes(xsum));
@@ -1961,7 +2014,19 @@ pub fn mmq_q4k_wmma_tile_run<R: Runtime>(
     iters: usize,
 ) -> (Vec<f32>, f64) {
     let target = Target::of(client);
+    let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max as usize;
+    mmq_validate_tile(
+        &profile,
+        "mmq_q4k_wmma_tile",
+        wm,
+        wn,
+        rm,
+        rn,
+        plane,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     let bm = wm * rm * 16;
     let bn = wn * rn * 16;
     let xqh = client.create_from_slice(i8::as_bytes(xq));
@@ -2297,7 +2362,19 @@ pub fn mmq_q4k_coopmat_tile_run<R: Runtime>(
     iters: usize,
 ) -> (Vec<f32>, f64) {
     let target = Target::of(client);
+    let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max as usize;
+    mmq_validate_tile(
+        &profile,
+        "mmq_q4k_coopmat_tile",
+        wm,
+        wn,
+        rm,
+        rn,
+        plane,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     let bm = wm * rm * 16;
     let bn = wn * rn * 16;
     let xh = client.create_from_slice(f32::as_bytes(x));
@@ -2471,6 +2548,7 @@ impl<'a, R: Runtime> MmqQ4kEval<'a, R> {
         let outh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; m * n]));
         let oracle = mmq_q4k_ref(xq, xs, xsum, &wqs_banks[0], wsc, wd, wdm, m, n, k);
         let maxref = oracle.iter().fold(0f32, |a, &v| a.max(v.abs())).max(1e-30);
+        let profile = crate::target::TargetProfile::from_runtime(client);
         let plane = client.properties().hardware.plane_size_max as usize;
         Self {
             client,
@@ -2494,8 +2572,8 @@ impl<'a, R: Runtime> MmqQ4kEval<'a, R> {
             n,
             k,
             plane,
-            lds_budget: 48 * 1024, // gfx1151 LDS is 64 KB; 48 KB keeps a spare wave resident
-            reg_budget: 16, // accumulator fragments per warp (rm*rn), the hand kernel's budget
+            lds_budget: profile.mmq_lds_budget(),
+            reg_budget: 16,
             oracle,
             maxref,
             repeats,
@@ -2554,9 +2632,10 @@ impl<'a, R: Runtime> Evaluator for MmqQ4kEval<'a, R> {
     fn static_check(&self, cfg: &Config) -> Verdict {
         let (bm, bn, nwarp) = mmq_geom(cfg, self.space);
         let wg = nwarp * self.plane;
-        if wg > 1024 {
+        let max_wg = self.client.properties().hardware.max_units_per_cube as usize;
+        if wg > max_wg {
             return Verdict::Reject(format!(
-                "workgroup width {wg} = nwarp {nwarp} x plane {} > 1024",
+                "workgroup width {wg} = nwarp {nwarp} x plane {} > {max_wg}",
                 self.plane
             ));
         }
@@ -2784,7 +2863,7 @@ impl<'a, R: Runtime> CoopmatF16Eval<'a, R> {
             n,
             k,
             plane,
-            lds_budget: 48 * 1024,
+            lds_budget: crate::target::TargetProfile::from_runtime(client).mmq_lds_budget(),
             reg_budget: 16,
             oracle,
             maxref,
@@ -2839,9 +2918,10 @@ impl<'a, R: Runtime> Evaluator for CoopmatF16Eval<'a, R> {
     fn static_check(&self, cfg: &Config) -> Verdict {
         let (bm, bn, nwarp) = mmq_geom(cfg, self.space);
         let wg = nwarp * self.plane;
-        if wg > 1024 {
+        let max_wg = self.client.properties().hardware.max_units_per_cube as usize;
+        if wg > max_wg {
             return Verdict::Reject(format!(
-                "workgroup width {wg} = nwarp {nwarp} x plane {} > 1024",
+                "workgroup width {wg} = nwarp {nwarp} x plane {} > {max_wg}",
                 self.plane
             ));
         }

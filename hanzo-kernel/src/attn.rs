@@ -236,8 +236,33 @@ pub fn sdpa_blk<F: Float>(
 }
 
 /// Host launch for the block flash SDPA (one workgroup per (head,query), `nt` threads split the keys).
+/// Launch descriptor for [`sdpa_blk`].
+pub fn sdpa_blk_spec(nt: usize) -> crate::target::LaunchSpec {
+    crate::target::LaunchSpec::new_1d(
+        "sdpa_blk",
+        nt as u32,
+        crate::target::sdpa_blk_shared_bytes(nt),
+    )
+}
+
+/// Validate that `sdpa_blk` with `nt` threads fits `profile`'s workgroup and shared-memory caps.
+pub fn sdpa_blk_validate(
+    profile: &crate::target::TargetProfile,
+    nt: usize,
+) -> Result<(), crate::target::LaunchValidationError> {
+    profile.validate_launch(&sdpa_blk_spec(nt))
+}
+
+/// Return the largest valid `nt` (`<= requested_nt`) for [`sdpa_blk`] on `client`'s target
+/// (for instance clamping `nt=256` -> `128` on 32 KiB Vulkan/Metal/DX12/WebGPU devices).
+pub fn sdpa_blk_safe_nt<R: Runtime>(client: &ComputeClient<R>, requested_nt: usize) -> usize {
+    crate::target::TargetProfile::from_runtime(client).recommended_sdpa_blk_nt(requested_nt)
+}
+
+/// Target-validated host launch for [`sdpa_blk`]. Refuses schedules that exceed the runtime's
+/// workgroup thread or shared-memory ceiling (e.g. `nt=256` on 32 KiB Vulkan/Metal/DX12 targets).
 #[allow(clippy::too_many_arguments)]
-pub fn sdpa_blk_run<R: Runtime>(
+pub fn try_sdpa_blk_run<R: Runtime>(
     client: &ComputeClient<R>,
     q: &[f32],
     k: &[f32],
@@ -246,11 +271,13 @@ pub fn sdpa_blk_run<R: Runtime>(
     n_kv: usize,
     seq_q: usize,
     seq_k: usize,
-    kv_seq_pad: usize, // physical seq dim of the k/v buffers (>= seq_k); models the max_seq-sized cache
+    kv_seq_pad: usize,
     d: usize,
     causal: bool,
     nt: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, crate::target::LaunchValidationError> {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    sdpa_blk_validate(&profile, nt)?;
     let scale = 1.0f32 / (d as f32).sqrt();
     // KV strides for a [b, n_kv, kv_seq_pad, d] contiguous buffer read as [b, n_kv, seq_k, d]: heads are
     // kv_seq_pad*d apart (the padding gap), keys d apart, d contiguous. kv_seq_pad==seq_k is the packed case.
@@ -285,7 +312,28 @@ pub fn sdpa_blk_run<R: Runtime>(
             nt,
         );
     }
-    f32::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+    Ok(f32::from_bytes(&client.read_one_unchecked(oh)).to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_blk_run<R: Runtime>(
+    client: &ComputeClient<R>,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n_heads: usize,
+    n_kv: usize,
+    seq_q: usize,
+    seq_k: usize,
+    kv_seq_pad: usize, // physical seq dim of the k/v buffers (>= seq_k); models the max_seq-sized cache
+    d: usize,
+    causal: bool,
+    nt: usize,
+) -> Vec<f32> {
+    try_sdpa_blk_run(
+        client, q, k, v, n_heads, n_kv, seq_q, seq_k, kv_seq_pad, d, causal, nt,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// CPU oracle: full-precision two-pass softmax attention, the reference the DSL kernel is gated against.

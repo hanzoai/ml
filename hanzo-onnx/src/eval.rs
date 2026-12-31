@@ -34,9 +34,11 @@ impl Edges {
 pub fn dtype(dt: DataType) -> Option<DType> {
     match dt {
         DataType::Uint8 => Some(DType::U8),
+        DataType::Int16 => Some(DType::I16),
         DataType::Uint32 => Some(DType::U32),
         DataType::Int64 => Some(DType::I64),
         DataType::Float16 => Some(DType::F16),
+        DataType::Bfloat16 => Some(DType::BF16),
         DataType::Float => Some(DType::F32),
         DataType::Double => Some(DType::F64),
         DataType::Bool => Some(DType::U8),
@@ -59,6 +61,9 @@ pub enum Domain {
     /// `ai.onnx.ml` — the classical (non-neural) operator set: tree ensembles,
     /// linear models, and the feature transforms that feed them.
     Ml,
+    /// `com.microsoft` — ONNX Runtime contrib operators (`GatherBlockQuantized`,
+    /// `MatMulNBits`, etc.).
+    Microsoft,
 }
 
 impl Domain {
@@ -66,6 +71,7 @@ impl Domain {
         match node.domain.as_str() {
             "" | "ai.onnx" => Ok(Self::Standard),
             "ai.onnx.ml" => Ok(Self::Ml),
+            "com.microsoft" => Ok(Self::Microsoft),
             other => bail!(
                 "unsupported operator domain {other:?} for op_type {} in {}",
                 node.op_type,
@@ -333,9 +339,15 @@ pub fn simple_eval<V: Into<Value>>(
 }
 
 fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<String, Value>> {
+    let mut quant_tensors: HashMap<String, crate::quantized::RawQuantTensor> = HashMap::new();
     for t in graph.initializer.iter() {
-        let tensor = get_tensor(t, t.name.as_str())?;
-        values.insert(t.name.to_string(), tensor);
+        if let Some(qt) = crate::quantized::RawQuantTensor::from_proto(t)? {
+            values.insert(t.name.to_string(), qt.placeholder_tensor()?);
+            quant_tensors.insert(t.name.to_string(), qt);
+        } else {
+            let tensor = get_tensor(t, t.name.as_str())?;
+            values.insert(t.name.to_string(), tensor);
+        }
     }
     for input in graph.input.iter() {
         let input_type = match &input.r#type {
@@ -402,19 +414,29 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
         // The domain selects the operator set; `op_type` names an operator
         // inside it. Reading them together is what lets `ai.onnx.ml` exist
         // alongside `ai.onnx` without either shadowing the other.
-        if Domain::of(node)? == Domain::Ml {
-            let outputs = {
-                let inputs = node
-                    .input
-                    .iter()
-                    .map(|name| edge(name).cloned())
-                    .collect::<Result<Vec<Value>>>()?;
-                crate::ml::eval(node, &inputs)?
-            };
-            for (name, value) in node.output.iter().zip(outputs) {
-                values.insert(name.clone(), value);
+        match Domain::of(node)? {
+            Domain::Ml => {
+                let outputs = {
+                    let inputs = node
+                        .input
+                        .iter()
+                        .map(|name| edge(name).cloned())
+                        .collect::<Result<Vec<Value>>>()?;
+                    crate::ml::eval(node, &inputs)?
+                };
+                for (name, value) in node.output.iter().zip(outputs) {
+                    values.insert(name.clone(), value);
+                }
+                continue;
             }
-            continue;
+            Domain::Microsoft => {
+                let outputs = crate::quantized::eval_microsoft(node, &values.0, &quant_tensors)?;
+                for (name, value) in node.output.iter().zip(outputs) {
+                    values.insert(name.clone(), value);
+                }
+                continue;
+            }
+            Domain::Standard => {}
         }
 
         // TODO: Validate node.input for each operator.
@@ -789,21 +811,23 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 // some workarounds must be done.
                 let xs = match indices.dims() {
                     [] => {
-                        let index = indices.to_vec0::<i64>()? as usize;
-                        xs.narrow(axis, index, 1)?.squeeze(axis)?
+                        let index = read_i64_scalar(indices)?;
+                        if index < 0 {
+                            bail!("Gather negative scalar index {index} after normalization");
+                        }
+                        xs.narrow(axis, index as usize, 1)?.squeeze(axis)?
                     }
                     [_] => xs.index_select(indices, axis)?,
-                    [first, _] => {
-                        let mut v = Vec::with_capacity(*first);
-                        for i in 0..*first {
-                            v.push(xs.index_select(&indices.get(i)?, axis)?)
-                        }
-                        Tensor::stack(&v, axis)?
-                    }
-                    _ => {
-                        // TODO: Provide an op to handle the ONNX generalized gather op ideally in a
-                        // differentiable way.
-                        todo!("implement gather for {xs:?} {indices:?} axis {axis}")
+                    idx_dims => {
+                        let flat_idx = indices.flatten_all()?;
+                        let gathered = xs.index_select(&flat_idx, axis)?;
+                        let xs_dims = xs.dims();
+                        let mut out_dims =
+                            Vec::with_capacity(xs_dims.len() - 1 + idx_dims.len());
+                        out_dims.extend_from_slice(&xs_dims[..axis]);
+                        out_dims.extend_from_slice(idx_dims);
+                        out_dims.extend_from_slice(&xs_dims[axis + 1..]);
+                        gathered.reshape(out_dims)?
                     }
                 };
                 values.insert(node.output[0].clone(), xs);
@@ -1205,7 +1229,13 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 let output = match value.r#type() {
                     AttributeType::Tensor => {
                         let t = value.t.as_ref().unwrap();
-                        get_tensor(t, &node.name)?
+                        if let Some(qt) = crate::quantized::RawQuantTensor::from_proto(t)? {
+                            let placeholder = qt.placeholder_tensor()?;
+                            quant_tensors.insert(node.output[0].clone(), qt);
+                            placeholder
+                        } else {
+                            get_tensor(t, &node.name)?
+                        }
                     }
                     rtype => bail!("unsupported 'value' type {rtype:?} for {}", node.name),
                 };
@@ -1214,7 +1244,6 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Cast
             "Cast" => {
-                let input = get(&node.input[0])?;
                 let dt: i64 = *get_attr(node, "to")?;
                 let dtype = match DataType::try_from(dt as i32) {
                     Ok(DataType::Int32) => DType::I64,
@@ -1228,7 +1257,11 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                         bail!("unsupported 'to' value {dt:?} for cast {}", node.name)
                     }
                 };
-                let output = input.to_dtype(dtype)?;
+                let output = if let Some(qt) = quant_tensors.get(&node.input[0]) {
+                    qt.to_f32_tensor(&Device::Cpu)?.to_dtype(dtype)?
+                } else {
+                    get(&node.input[0])?.to_dtype(dtype)?
+                };
                 values.insert(node.output[0].clone(), output);
             }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#CumSum
@@ -1237,15 +1270,10 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                     .copied()
                     .unwrap_or(0);
                 let reverse = get_attr_opt::<i64>(node, "reverse")?.copied().unwrap_or(0);
-                if exclusive != 0 {
-                    bail!("only exclusive == 0 is supported in CumSum")
-                }
-                if reverse != 0 {
-                    bail!("only reverse == 0 is supported in CumSum")
-                }
                 let input = get(&node.input[0])?;
-                let axis = to_vec0_flexible::<u32>(&get(&node.input[1])?.to_dtype(DType::U32)?)?;
-                let output = input.cumsum(axis as usize)?;
+                let raw_axis = read_i64_scalar(get(&node.input[1])?)?;
+                let axis = input.normalize_axis(raw_axis)?;
+                let output = input.cumsum_with_options(axis, exclusive != 0, reverse != 0)?;
                 values.insert(node.output[0].clone(), output);
             }
             //  https://github.com/onnx/onnx/blob/main/docs/Operators.md#flatten
@@ -1435,7 +1463,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
 
                 let axes = if let Some(Ok(axes)) = axes {
                     // Satisfies version 18+
-                    axes.to_vec1::<i64>().ok()
+                    read_i64_vec(axes).ok()
                 } else if let Ok(Some(axes)) = get_attr_opt::<[i64]>(node, "axes") {
                     // Backward compatibility with version 13 and below
                     Some(axes.to_vec())
@@ -1513,23 +1541,57 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
 
                 values.insert(node.output[0].clone(), output);
             }
-            // https://onnx.ai/onnx/operators/onnx__ReduceMean.html#reducemean-13
-            // TODO: This version is only compatible with ReduceMean V13 and below.
+            // https://onnx.ai/onnx/operators/onnx__ReduceMean.html#reducemean
             "ReduceMean" => {
                 let input = get(&node.input[0])?;
-                let axes = get_attr_opt::<[i64]>(node, "axes")?;
-                let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
+                let axes_t = get_opt(1);
+                let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1) == 1;
+                let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
+                    .copied()
+                    .unwrap_or(0);
 
-                let n_dims = input.dims().len();
+                let raw_axes = if let Some(Ok(axes)) = axes_t {
+                    Some(read_i64_vec(axes)?)
+                } else if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
+                    Some(axes.to_vec())
+                } else {
+                    None
+                };
 
-                let axes: Vec<usize> = if let Some(axes) = axes {
-                    axes.iter()
-                        .map(|e| (if e < &0 { (n_dims as i64) + *e } else { *e }) as usize)
-                        .collect()
+                let n_dims = input.rank();
+                let axes: Vec<usize> = if let Some(axes) = raw_axes {
+                    if axes.is_empty() {
+                        if noop_with_empty_axes == 1 {
+                            vec![]
+                        } else {
+                            (0..n_dims).collect()
+                        }
+                    } else {
+                        normalize_axes(&axes, n_dims)?
+                    }
+                } else if noop_with_empty_axes == 1 && axes_t.is_some() {
+                    vec![]
                 } else {
                     (0..n_dims).collect()
                 };
-                let output = if keepdims == 1 {
+
+                let output = if axes.is_empty() {
+                    input.clone()
+                } else if input.dtype().is_int() {
+                    let count: usize = axes.iter().map(|&a| input.dims()[a]).product();
+                    let summed = if keepdims {
+                        input.sum_keepdim(axes)?
+                    } else {
+                        input.sum(axes)?
+                    };
+                    let shape = summed.shape().clone();
+                    let dev = summed.device().clone();
+                    let orig_dtype = input.dtype();
+                    let count_i64 = count.max(1) as i64;
+                    let vals = read_i64_vec(&summed.flatten_all()?)?;
+                    let means: Vec<i64> = vals.into_iter().map(|v| v / count_i64).collect();
+                    Tensor::from_vec(means, shape, &dev)?.to_dtype(orig_dtype)?
+                } else if keepdims {
                     input.mean_keepdim(axes)?
                 } else {
                     input.mean(axes)?
@@ -1544,7 +1606,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
 
                 let axes = if let Some(Ok(axes)) = axes {
                     // Satisfies version 18+
-                    axes.to_vec1::<i64>().ok()
+                    read_i64_vec(axes).ok()
                 } else if let Ok(Some(axes)) = get_attr_opt::<[i64]>(node, "axes") {
                     // Backward compatibility with version 13 and below
                     Some(axes.to_vec())
@@ -1715,23 +1777,37 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 values.insert(node.output[0].clone(), result);
             }
             //https://github.com/onnx/onnx/blob/main/docs/Operators.md#ReduceSum
-            // Version 13 impl
+            // Version 13+ (and opset <=11 `axes` attribute fallback)
             "ReduceSum" => {
                 let input = get(&node.input[0])?;
-                let axes = get_opt(1);
+                let axes_t = get_opt(1);
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
                 let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
                     .copied()
                     .unwrap_or(0);
 
-                let axes = match axes {
-                    Some(Ok(axes)) => axes
-                        .to_vec1::<i64>()?
-                        .into_iter()
-                        .map(|x| x as usize)
-                        .collect::<Vec<_>>(),
-                    Some(Err(_)) | None => {
-                        if noop_with_empty_axes == 1 {
+                let raw_axes = if let Some(Ok(axes)) = axes_t {
+                    Some(read_i64_vec(axes)?)
+                } else if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
+                    Some(axes.to_vec())
+                } else {
+                    None
+                };
+
+                let axes: Vec<usize> = match raw_axes {
+                    Some(axes) => {
+                        if axes.is_empty() {
+                            if noop_with_empty_axes == 1 {
+                                vec![]
+                            } else {
+                                (0..input.rank()).collect()
+                            }
+                        } else {
+                            normalize_axes(&axes, input.rank())?
+                        }
+                    }
+                    None => {
+                        if noop_with_empty_axes == 1 && axes_t.is_some() {
                             vec![]
                         } else {
                             (0..input.rank()).collect()
@@ -1739,7 +1815,9 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                     }
                 };
 
-                let output = if keepdims == 1 {
+                let output = if axes.is_empty() {
+                    input.clone()
+                } else if keepdims == 1 {
                     input.sum_keepdim(axes)?
                 } else {
                     input.sum(axes)?
@@ -1751,7 +1829,8 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
             // Version 18 impl
             "ReduceL2" => {
                 let input = get(&node.input[0])?;
-                let axes = get_opt(1);
+                let axes_t = get_opt(1);
+                let has_axes_input = axes_t.is_some();
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
                 let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
                     .copied()
@@ -1759,14 +1838,28 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
 
                 let input_sq = input.sqr()?;
 
-                let axes = match axes {
-                    Some(axes) => axes?
-                        .to_vec1::<i64>()?
-                        .into_iter()
-                        .map(|x| x as usize)
-                        .collect::<Vec<_>>(),
+                let raw_axes = if let Some(axes) = axes_t {
+                    Some(read_i64_vec(axes?)?)
+                } else if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
+                    Some(axes.to_vec())
+                } else {
+                    None
+                };
+
+                let axes: Vec<usize> = match raw_axes {
+                    Some(axes) => {
+                        if axes.is_empty() {
+                            if noop_with_empty_axes == 1 {
+                                vec![]
+                            } else {
+                                (0..input_sq.rank()).collect()
+                            }
+                        } else {
+                            normalize_axes(&axes, input_sq.rank())?
+                        }
+                    }
                     None => {
-                        if noop_with_empty_axes == 1 {
+                        if noop_with_empty_axes == 1 && has_axes_input {
                             vec![]
                         } else {
                             (0..input_sq.rank()).collect()
@@ -1774,7 +1867,9 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                     }
                 };
 
-                let output = if keepdims == 1 {
+                let output = if axes.is_empty() {
+                    input_sq.sqrt()?
+                } else if keepdims == 1 {
                     input_sq.sum_keepdim(axes)?.sqrt()?
                 } else {
                     input_sq.sum(axes)?.sqrt()?
@@ -2685,6 +2780,11 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
 
                 values.insert(node.output[0].clone(), output);
             }
+            "DequantizeLinear" => {
+                let output =
+                    crate::quantized::eval_dequantize_linear(node, &values.0, &quant_tensors)?;
+                values.insert(node.output[0].clone(), output);
+            }
             // Named WITH its domain: `ai.onnx` and `ai.onnx.ml` both define a `Cast`,
             // so an operator name alone does not say which operator is missing.
             op_type => bail!("unsupported ai.onnx op_type {op_type} for op {node:?}"),
@@ -2782,4 +2882,39 @@ fn to_vec0_flexible<T: hanzo_ml::WithDType>(t: &Tensor) -> Result<T> {
     } else {
         t.to_vec0::<T>()
     }
+}
+
+pub(crate) fn read_i64_scalar(t: &Tensor) -> Result<i64> {
+    match t.dtype() {
+        DType::I64 => to_vec0_flexible::<i64>(t),
+        DType::I32 | DType::I16 | DType::U32 | DType::U8 => {
+            to_vec0_flexible::<i64>(&t.to_dtype(DType::I64)?)
+        }
+        other => bail!("expected integer scalar tensor, got {other:?}"),
+    }
+}
+
+pub(crate) fn read_i64_vec(t: &Tensor) -> Result<Vec<i64>> {
+    match t.dtype() {
+        DType::I64 => t.to_vec1::<i64>(),
+        DType::I32 | DType::I16 | DType::U32 | DType::U8 => {
+            t.to_dtype(DType::I64)?.to_vec1::<i64>()
+        }
+        other => bail!("expected integer 1D tensor, got {other:?}"),
+    }
+}
+
+pub(crate) fn normalize_axes(axes: &[i64], rank: usize) -> Result<Vec<usize>> {
+    let mut out = Vec::with_capacity(axes.len());
+    for &a in axes {
+        let norm = if a < 0 { rank as i64 + a } else { a };
+        if norm < 0 || norm >= rank as i64 {
+            bail!("axis {a} out of bounds for rank {rank}");
+        }
+        let u = norm as usize;
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    Ok(out)
 }

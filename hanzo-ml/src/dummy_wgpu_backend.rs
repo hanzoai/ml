@@ -13,8 +13,13 @@ pub struct WgpuAdapterInfo {
     pub driver: String,
     pub is_integrated: bool,
     pub shader_f16: bool,
+    pub supports_subgroups: bool,
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
     pub max_buffer_size: u64,
     pub max_storage_buffer_binding_size: u32,
+    pub max_compute_workgroup_storage_size: u32,
+    pub max_compute_invocations_per_workgroup: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +61,21 @@ impl WgpuDevice {
     }
     pub fn supports_shader_f16(&self) -> bool {
         false
+    }
+    pub fn supports_subgroups(&self) -> bool {
+        false
+    }
+    pub fn subgroup_size_range(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    pub fn max_compute_workgroup_storage_size(&self) -> u32 {
+        0
+    }
+    pub fn max_compute_invocations_per_workgroup(&self) -> u32 {
+        0
+    }
+    pub fn safe_workgroup_storage_bytes(&self) -> usize {
+        0
     }
     pub fn max_storage_buffer_binding_size(&self) -> u32 {
         0

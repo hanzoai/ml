@@ -240,7 +240,11 @@ pub fn rms_norm_run<R: Runtime>(
     let wh = client.create_from_slice(f32::as_bytes(w));
     let eph = client.create_from_slice(f32::as_bytes(&[eps]));
     let oh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; rows * n]));
-    let block = 64u32;
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    let block = profile.recommended_rope_block();
+    profile
+        .validate_launch(&crate::target::LaunchSpec::new_1d("layer_norm", block, 0))
+        .unwrap_or_else(|e| panic!("{e}"));
     let grid = (rows as u32).div_ceil(block);
     unsafe {
         rms_norm::launch_unchecked::<f32, R>(
@@ -269,6 +273,8 @@ pub fn rms_norm_blk_run<E: Float + CubeElement + Default, R: Runtime>(
     eps: f32,
     nt: usize,
 ) -> Vec<E> {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    norm_blk_validate(&profile, "rms_norm_blk", nt).unwrap_or_else(|e| panic!("{e}"));
     let xh = client.create_from_slice(E::as_bytes(x));
     let wh = client.create_from_slice(E::as_bytes(w));
     let eph = client.create_from_slice(f32::as_bytes(&[eps]));
@@ -303,6 +309,8 @@ pub fn rms_norm_blk_bench<R: Runtime>(
     nt: usize,
     iters: usize,
 ) -> (Vec<f32>, f64) {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    norm_blk_validate(&profile, "rms_norm_blk", nt).unwrap_or_else(|e| panic!("{e}"));
     let xh = client.create_from_slice(f32::as_bytes(x));
     let wh = client.create_from_slice(f32::as_bytes(w));
     let eph = client.create_from_slice(f32::as_bytes(&[eps]));
@@ -350,7 +358,11 @@ pub fn layer_norm_run<R: Runtime>(
     let bh = client.create_from_slice(f32::as_bytes(b));
     let eph = client.create_from_slice(f32::as_bytes(&[eps]));
     let oh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; rows * n]));
-    let block = 64u32;
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    let block = profile.recommended_rope_block();
+    profile
+        .validate_launch(&crate::target::LaunchSpec::new_1d("layer_norm", block, 0))
+        .unwrap_or_else(|e| panic!("{e}"));
     let grid = (rows as u32).div_ceil(block);
     unsafe {
         layer_norm::launch_unchecked::<f32, R>(
@@ -409,6 +421,20 @@ pub fn add_rmsnorm_ref(
     (s, y)
 }
 
+/// Launch descriptor for block norm kernels (`rms_norm_blk`, `add_rmsnorm_blk`).
+pub fn norm_blk_spec(kernel: &'static str, nt: usize) -> crate::target::LaunchSpec {
+    crate::target::LaunchSpec::new_1d(kernel, nt as u32, crate::target::norm_blk_shared_bytes(nt))
+}
+
+/// Validate block norm workgroup size and shared-memory footprint against `profile`.
+pub fn norm_blk_validate(
+    profile: &crate::target::TargetProfile,
+    kernel: &'static str,
+    nt: usize,
+) -> Result<(), crate::target::LaunchValidationError> {
+    profile.validate_launch(&norm_blk_spec(kernel, nt))
+}
+
 /// Host launch for the block add+RMSNorm (GPU-only). Returns `(s, y)`.
 pub fn add_rmsnorm_blk_run<R: Runtime>(
     client: &ComputeClient<R>,
@@ -420,6 +446,8 @@ pub fn add_rmsnorm_blk_run<R: Runtime>(
     eps: f32,
     nt: usize,
 ) -> (Vec<f32>, Vec<f32>) {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    norm_blk_validate(&profile, "add_rmsnorm_blk", nt).unwrap_or_else(|e| panic!("{e}"));
     let xh = client.create_from_slice(f32::as_bytes(x));
     let rh = client.create_from_slice(f32::as_bytes(res));
     let ah = client.create_from_slice(f32::as_bytes(alpha));
@@ -523,6 +551,10 @@ pub fn rms_norm_tuned_bench<R: Runtime>(
     block: u32,
     iters: usize,
 ) -> (Vec<f32>, f64) {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    let mut spec = crate::target::LaunchSpec::new_1d("rms_norm_tuned", block, 0);
+    spec.requires_coop_block = false;
+    profile.validate_launch(&spec).unwrap_or_else(|e| panic!("{e}"));
     let xh = client.create_from_slice(f32::as_bytes(x));
     let wh = client.create_from_slice(f32::as_bytes(w));
     let eph = client.create_from_slice(f32::as_bytes(&[eps]));

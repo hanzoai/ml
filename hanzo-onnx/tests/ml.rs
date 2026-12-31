@@ -360,6 +360,12 @@ fn the_default_domain_is_the_standard_one() -> Result<()> {
         ..Default::default()
     };
     assert_eq!(Domain::of(&node)?, Domain::Ml);
+    let node = onnx::NodeProto {
+        domain: "com.microsoft".to_string(),
+        op_type: "GatherBlockQuantized".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(Domain::of(&node)?, Domain::Microsoft);
     Ok(())
 }
 
@@ -367,7 +373,7 @@ fn the_default_domain_is_the_standard_one() -> Result<()> {
 fn an_unknown_domain_is_refused_by_name() {
     use hanzo_onnx::onnx;
     let node = onnx::NodeProto {
-        domain: "com.microsoft".to_string(),
+        domain: "com.example.unknown".to_string(),
         op_type: "FusedMatMul".to_string(),
         name: "n0".to_string(),
         ..Default::default()
@@ -375,7 +381,7 @@ fn an_unknown_domain_is_refused_by_name() {
     let err =
         Domain::of(&node).expect_err("an unknown domain must not be served by the ai.onnx table");
     let msg = err.to_string();
-    assert!(msg.contains("com.microsoft"), "{msg}");
+    assert!(msg.contains("com.example.unknown"), "{msg}");
     assert!(msg.contains("FusedMatMul"), "{msg}");
 }
 

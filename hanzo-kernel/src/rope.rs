@@ -59,8 +59,29 @@ pub fn rope_interleaved<F: Float>(
     }
 }
 
-/// Host launch. `interleaved` picks the GPT-J style; otherwise GPT-NeoX half-split.
-pub fn rope_run<R: Runtime>(
+/// Launch descriptor for RoPE (`rope_half` / `rope_interleaved`).
+pub fn rope_spec(interleaved: bool, block: u32) -> crate::target::LaunchSpec {
+    let kernel = if interleaved {
+        "rope_interleaved"
+    } else {
+        "rope_half"
+    };
+    let mut spec = crate::target::LaunchSpec::new_1d(kernel, block, 0);
+    spec.requires_coop_block = false;
+    spec
+}
+
+/// Validate RoPE workgroup size against `profile`.
+pub fn rope_validate(
+    profile: &crate::target::TargetProfile,
+    interleaved: bool,
+    block: u32,
+) -> Result<(), crate::target::LaunchValidationError> {
+    profile.validate_launch(&rope_spec(interleaved, block))
+}
+
+/// Target-validated host launch for RoPE.
+pub fn try_rope_run<R: Runtime>(
     client: &ComputeClient<R>,
     x: &[f32],
     cos: &[f32],
@@ -68,12 +89,14 @@ pub fn rope_run<R: Runtime>(
     rows: usize,
     d: usize,
     interleaved: bool,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, crate::target::LaunchValidationError> {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    let block = profile.recommended_rope_block();
+    rope_validate(&profile, interleaved, block)?;
     let xh = client.create_from_slice(f32::as_bytes(x));
     let ch = client.create_from_slice(f32::as_bytes(cos));
     let sh = client.create_from_slice(f32::as_bytes(sin));
     let oh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; rows * d]));
-    let block = 64u32;
     let grid = (rows as u32).div_ceil(block);
     unsafe {
         let (g, b) = (Grid::Static(grid, 1, 1), Block::new_1d(block));
@@ -89,7 +112,20 @@ pub fn rope_run<R: Runtime>(
             rope_half::launch_unchecked::<f32, R>(client, g, b, xa, ca, sa, oa, d);
         }
     }
-    f32::from_bytes(&client.read_one_unchecked(oh)).to_vec()
+    Ok(f32::from_bytes(&client.read_one_unchecked(oh)).to_vec())
+}
+
+/// Host launch. `interleaved` picks the GPT-J style; otherwise GPT-NeoX half-split.
+pub fn rope_run<R: Runtime>(
+    client: &ComputeClient<R>,
+    x: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    rows: usize,
+    d: usize,
+    interleaved: bool,
+) -> Vec<f32> {
+    try_rope_run(client, x, cos, sin, rows, d, interleaved).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// CPU oracle for RoPE (both styles), the reference the DSL kernel is gated against.

@@ -32,6 +32,7 @@ fn kernel_wgsl(name: &str) -> Result<&'static str> {
         "moe_matvec_q8_0" => include_str!("wgpu/shaders/moe_matvec_q8_0.wgsl"),
         "moe_matvec_q4k" => include_str!("wgpu/shaders/moe_matvec_q4k.wgsl"),
         "flash_attn" => include_str!("wgpu/shaders/flash_attn.wgsl"),
+        "flash_attn_gqa" => include_str!("wgpu/shaders/flash_attn_gqa.wgsl"),
         "strided_copy" => include_str!("wgpu/shaders/strided_copy.wgsl"),
         "copy" => include_str!("wgpu/shaders/copy.wgsl"),
         "copy2d" => include_str!("wgpu/shaders/copy2d.wgsl"),
@@ -87,7 +88,10 @@ fn kernel_wgsl(name: &str) -> Result<&'static str> {
         // fused transformer ops
         "softmax_rows" => include_str!("wgpu/shaders/softmax_rows.wgsl"),
         "rms_norm" => include_str!("wgpu/shaders/rms_norm.wgsl"),
+        "layer_norm" => include_str!("wgpu/shaders/layer_norm.wgsl"),
         "rope" => include_str!("wgpu/shaders/rope.wgsl"),
+        "rope_i" => include_str!("wgpu/shaders/rope_i.wgsl"),
+        "rope_thd" => include_str!("wgpu/shaders/rope_thd.wgsl"),
         _ => crate::bail!("wgpu: no WGSL kernel for `{name}`"),
     };
     Ok(s)
@@ -126,8 +130,13 @@ pub struct WgpuAdapterInfo {
     pub driver: String,
     pub is_integrated: bool,
     pub shader_f16: bool,
+    pub supports_subgroups: bool,
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
     pub max_buffer_size: u64,
     pub max_storage_buffer_binding_size: u32,
+    pub max_compute_workgroup_storage_size: u32,
+    pub max_compute_invocations_per_workgroup: u32,
 }
 
 /// Resolve the zero-env, hardware-optimal `wgpu::Backends` bitmask for a target `(os, arch)`.
@@ -216,12 +225,15 @@ fn adapter_selection_rank(
 
 /// Select the hardware-probed `wgpu::Features` to request on `adapter`.
 ///
-/// Enables `SHADER_F16` whenever supported by the adapter so FP16 WGSL compute paths can execute
-/// natively without runtime feature failures on older drivers.
+/// Enables `SHADER_F16` and `SUBGROUP` whenever supported by the adapter so FP16 and subgroup WGSL
+/// compute paths (DX12, Xbox, Vulkan, Metal, WebGPU) execute cleanly without driver errors.
 pub fn resolve_wgpu_features(supported: wgpu::Features) -> wgpu::Features {
     let mut req = wgpu::Features::empty();
     if supported.contains(wgpu::Features::SHADER_F16) {
         req |= wgpu::Features::SHADER_F16;
+    }
+    if supported.contains(wgpu::Features::SUBGROUP) {
+        req |= wgpu::Features::SUBGROUP;
     }
     req
 }
@@ -358,6 +370,35 @@ impl WgpuDevice {
     /// Whether `wgpu::Features::SHADER_F16` was supported by the adapter and enabled on this device.
     pub fn supports_shader_f16(&self) -> bool {
         self.inner.adapter_info.shader_f16
+    }
+
+    /// Whether `wgpu::Features::SUBGROUP` was supported by the adapter and enabled on this device.
+    pub fn supports_subgroups(&self) -> bool {
+        self.inner.adapter_info.supports_subgroups
+    }
+
+    /// Reported hardware `(subgroup_min_size, subgroup_max_size)`.
+    pub fn subgroup_size_range(&self) -> (u32, u32) {
+        (
+            self.inner.adapter_info.subgroup_min_size,
+            self.inner.adapter_info.subgroup_max_size,
+        )
+    }
+
+    /// Maximum compute workgroup shared storage size (bytes) reported by the adapter.
+    pub fn max_compute_workgroup_storage_size(&self) -> u32 {
+        self.inner.adapter_info.max_compute_workgroup_storage_size
+    }
+
+    /// Maximum compute invocations per workgroup reported by the adapter.
+    pub fn max_compute_invocations_per_workgroup(&self) -> u32 {
+        self.inner.adapter_info.max_compute_invocations_per_workgroup
+    }
+
+    /// Strict conservative workgroup storage ceiling (`<= 32 KiB`) matching portable DX12 / WebGPU /
+    /// Vulkan SPIR-V / Metal threadgroup limits.
+    pub fn safe_workgroup_storage_bytes(&self) -> usize {
+        (self.inner.adapter_info.max_compute_workgroup_storage_size as usize).min(32 * 1024)
     }
 
     /// Maximum single storage buffer binding size (bytes) enabled on this device.
@@ -776,6 +817,55 @@ impl WgpuDevice {
             .to_vec_f32()
     }
 
+    /// GQA-capable fused online-softmax attention on `WgpuDevice`:
+    /// `q` is `[B, H, Lq, D]`, `k`/`v` are `[B, Hkv, Lk, D]` (`H % Hkv == 0`, `D <= 256`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attn_gqa_gpu(
+        &self,
+        q: &WgpuStorage,
+        k: &WgpuStorage,
+        v: &WgpuStorage,
+        b: usize,
+        h: usize,
+        hkv: usize,
+        lq: usize,
+        lk: usize,
+        d: usize,
+        scale: f32,
+        causal: bool,
+        softcap: f32,
+    ) -> Result<WgpuStorage> {
+        if d > 256 {
+            crate::bail!("flash_attn_gqa_gpu: head_dim {d} > 256 (kernel limit)");
+        }
+        if hkv == 0 || !h.is_multiple_of(hkv) {
+            crate::bail!("flash_attn_gqa_gpu: q heads {h} not a multiple of kv heads {hkv}");
+        }
+        if q.count < b * h * lq * d || k.count < b * hkv * lk * d || v.count < b * hkv * lk * d {
+            crate::bail!("flash_attn_gqa_gpu: q/k/v storage smaller than tensor shape");
+        }
+        let out = self.alloc_f32(b * h * lq * d)?;
+        let mut params = pack_u32(&[
+            b as u32,
+            h as u32,
+            hkv as u32,
+            lq as u32,
+            lk as u32,
+            d as u32,
+        ]);
+        params.extend_from_slice(&scale.to_ne_bytes());
+        params.extend_from_slice(&(causal as u32).to_ne_bytes());
+        params.extend_from_slice(&softcap.to_ne_bytes());
+        let total = b * h * lq;
+        self.dispatch(
+            "flash_attn_gqa",
+            &[&q.buffer, &k.buffer, &v.buffer, &out.buffer],
+            &params,
+            ((total as u32).div_ceil(WG1D), 1, 1),
+        )?;
+        Ok(out)
+    }
+
     // Read `count` 4-byte words out of `src` to the host: copy to a MAP_READ staging buffer,
     // map_async, then block on device.poll(Wait). This is the one new mechanism vs the Vulkan
     // backend's direct host map. Returns the raw bytes (caller reinterprets as f32/u32).
@@ -1004,6 +1094,68 @@ impl WgpuStorage {
         Ok(out)
     }
 
+    /// layer-norm over the last dim: `self`=x, `alpha`=scale [m], `beta`=bias [m].
+    pub fn layer_norm(
+        &self,
+        layout: &Layout,
+        alpha: &WgpuStorage,
+        alpha_l: &Layout,
+        beta: &WgpuStorage,
+        beta_l: &Layout,
+        eps: f32,
+    ) -> Result<WgpuStorage> {
+        let mut xk = None;
+        let mut ak = None;
+        let mut bk = None;
+        let xb = self.contig_buf(layout, &mut xk)?;
+        let ab = alpha.contig_buf(alpha_l, &mut ak)?;
+        let bb = beta.contig_buf(beta_l, &mut bk)?;
+        let dims = layout.dims();
+        let m = *dims.last().unwrap_or(&1);
+        let nrows = layout.shape().elem_count() / m.max(1);
+        let out = self.device.alloc_f32(nrows * m)?;
+        let mut params = pack_u32(&[nrows as u32, m as u32]);
+        params.extend_from_slice(&eps.to_ne_bytes());
+        self.device.dispatch(
+            "layer_norm",
+            &[&xb, &ab, &bb, &out.buffer],
+            &params,
+            Self::groups_1d(nrows),
+        )?;
+        Ok(out)
+    }
+
+    /// GQA fused SDPA over WgpuStorage handles (`hanzo-nn` CustomOp3 `Sdpa` hook).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_gqa(
+        &self,
+        q_l: &Layout,
+        k: &WgpuStorage,
+        k_l: &Layout,
+        v: &WgpuStorage,
+        v_l: &Layout,
+        scale: f32,
+        causal: bool,
+        softcap: f32,
+    ) -> Result<WgpuStorage> {
+        let (b, h, lq, d) = q_l.shape().dims4()?;
+        let (bk, hkv, lk, dk) = k_l.shape().dims4()?;
+        let (bv, hv, lv, dv) = v_l.shape().dims4()?;
+        if b != bk || b != bv || hkv != hv || lk != lv || d != dk || d != dv {
+            crate::bail!(
+                "sdpa_gqa: incompatible shapes q={:?} k={:?} v={:?}",
+                q_l.dims(),
+                k_l.dims(),
+                v_l.dims()
+            );
+        }
+        let qc = self.contiguous(q_l)?;
+        let kc = k.contiguous(k_l)?;
+        let vc = v.contiguous(v_l)?;
+        self.device
+            .flash_attn_gqa_gpu(&qc, &kc, &vc, b, h, hkv, lq, lk, d, scale, causal, softcap)
+    }
+
     /// GPT-NeoX rotary embedding. `self`=src [b,h,t,d], cos/sin [t,d/2] or [b,t,d/2].
     pub fn rope(
         &self,
@@ -1027,6 +1179,62 @@ impl WgpuStorage {
             "rope",
             &[&srcb, &cb, &sb, &out.buffer],
             &pack_u32(&[b as u32, h as u32, t as u32, d as u32, unbatched]),
+            Self::groups_1d(pairs),
+        )?;
+        Ok(out)
+    }
+
+    /// Interleaved GPT-J rotary embedding. `self`=src [b,h,t,d], cos/sin [t,d/2] or [b,t,d/2].
+    pub fn rope_i(
+        &self,
+        layout: &Layout,
+        cos: &WgpuStorage,
+        cos_l: &Layout,
+        sin: &WgpuStorage,
+        sin_l: &Layout,
+    ) -> Result<WgpuStorage> {
+        let mut srck = None;
+        let mut ck = None;
+        let mut sk = None;
+        let srcb = self.contig_buf(layout, &mut srck)?;
+        let cb = cos.contig_buf(cos_l, &mut ck)?;
+        let sb = sin.contig_buf(sin_l, &mut sk)?;
+        let (b, h, t, d) = layout.shape().dims4()?;
+        let batched_cs = (cos_l.dims().len() == 3 && sin_l.dims().len() == 3) as u32;
+        let out = self.device.alloc_f32(b * h * t * d)?;
+        let pairs = b * h * t * (d / 2);
+        self.device.dispatch(
+            "rope_i",
+            &[&srcb, &cb, &sb, &out.buffer],
+            &pack_u32(&[b as u32, h as u32, t as u32, d as u32, batched_cs]),
+            Self::groups_1d(pairs),
+        )?;
+        Ok(out)
+    }
+
+    /// `[b, t, h, d]` layout GPT-NeoX rotary embedding. `cos`/`sin` are `[t, d/2]` or `[b, t, d/2]`.
+    pub fn rope_thd(
+        &self,
+        layout: &Layout,
+        cos: &WgpuStorage,
+        cos_l: &Layout,
+        sin: &WgpuStorage,
+        sin_l: &Layout,
+    ) -> Result<WgpuStorage> {
+        let mut srck = None;
+        let mut ck = None;
+        let mut sk = None;
+        let srcb = self.contig_buf(layout, &mut srck)?;
+        let cb = cos.contig_buf(cos_l, &mut ck)?;
+        let sb = sin.contig_buf(sin_l, &mut sk)?;
+        let (b, t, h, d) = layout.shape().dims4()?;
+        let batched_cs = (cos_l.dims().len() == 3 && sin_l.dims().len() == 3) as u32;
+        let out = self.device.alloc_f32(b * t * h * d)?;
+        let pairs = b * t * h * (d / 2);
+        self.device.dispatch(
+            "rope_thd",
+            &[&srcb, &cb, &sb, &out.buffer],
+            &pack_u32(&[b as u32, t as u32, h as u32, d as u32, batched_cs]),
             Self::groups_1d(pairs),
         )?;
         Ok(out)
@@ -1161,8 +1369,14 @@ impl BackendDevice for WgpuDevice {
         let required_limits = adapter.limits();
         let required_features = resolve_wgpu_features(adapter.features());
         let shader_f16 = required_features.contains(wgpu::Features::SHADER_F16);
+        let supports_subgroups = required_features.contains(wgpu::Features::SUBGROUP);
         let max_buffer_size = required_limits.max_buffer_size;
         let max_storage_buffer_binding_size = required_limits.max_storage_buffer_binding_size;
+        let max_compute_workgroup_storage_size = required_limits.max_compute_workgroup_storage_size;
+        let max_compute_invocations_per_workgroup =
+            required_limits.max_compute_invocations_per_workgroup;
+        let subgroup_min_size = required_limits.min_subgroup_size;
+        let subgroup_max_size = required_limits.max_subgroup_size;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("hanzo-ml-wgpu"),
@@ -1183,8 +1397,13 @@ impl BackendDevice for WgpuDevice {
             driver: info.driver,
             is_integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             shader_f16,
+            supports_subgroups,
+            subgroup_min_size,
+            subgroup_max_size,
             max_buffer_size,
             max_storage_buffer_binding_size,
+            max_compute_workgroup_storage_size,
+            max_compute_invocations_per_workgroup,
         };
 
         let inner = WgpuInner {
@@ -2059,6 +2278,14 @@ mod tests {
         assert_eq!(
             resolve_wgpu_features(wgpu::Features::SHADER_F16 | wgpu::Features::TIMESTAMP_QUERY),
             wgpu::Features::SHADER_F16
+        );
+        assert_eq!(
+            resolve_wgpu_features(
+                wgpu::Features::SHADER_F16
+                    | wgpu::Features::SUBGROUP
+                    | wgpu::Features::TIMESTAMP_QUERY
+            ),
+            wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP
         );
     }
 }

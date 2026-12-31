@@ -251,6 +251,34 @@ pub fn gdn_gating_run<R: Runtime>(
     (beta, g)
 }
 
+/// Launch descriptor for GDN recurrence kernels (`gdn_scan` / `gdn_scan_lanes`).
+pub fn gdn_spec(block: u32, lanes: usize) -> crate::target::LaunchSpec {
+    let mut spec = crate::target::LaunchSpec::new_1d(
+        if lanes > 1 { "gdn_scan_lanes" } else { "gdn_scan" },
+        block,
+        0,
+    );
+    spec.requires_coop_block = false;
+    spec
+}
+
+/// Validate a GDN launch against `profile` workgroup and subgroup limits.
+pub fn gdn_validate(
+    profile: &crate::target::TargetProfile,
+    block: u32,
+    lanes: usize,
+) -> Result<(), crate::target::LaunchValidationError> {
+    if lanes > 1 && lanes as u32 > profile.subgroup.min_width {
+        return Err(crate::target::LaunchValidationError::IncompatiblePlaneWidth {
+            kernel: "gdn_scan_lanes",
+            required: lanes as u32,
+            supported_min: profile.subgroup.min_width,
+            supported_max: profile.subgroup.max_width,
+        });
+    }
+    profile.validate_launch(&gdn_spec(block, lanes))
+}
+
 /// Host launch for `gdn_scan`. `q`/`k`: `[bh, seq, k_dim]` (`q` pre-scaled by `1/sqrt(k_dim)`);
 /// `v`: `[bh, seq, v_dim]`; `g`/`beta`: `[bh, seq]`; `state`: `[bh, k_dim, v_dim]`. Returns
 /// `(out [bh, seq, v_dim], new_state [bh, k_dim, v_dim])`.
@@ -268,6 +296,9 @@ pub fn gdn_scan_run<R: Runtime>(
     k_dim: usize,
     v_dim: usize,
 ) -> (Vec<f32>, Vec<f32>) {
+    let profile = crate::target::TargetProfile::from_runtime(client);
+    let block = profile.recommended_rope_block();
+    gdn_validate(&profile, block, 1).unwrap_or_else(|e| panic!("{e}"));
     let out_len = bh * seq * v_dim;
     let qh = client.create_from_slice(f32::as_bytes(q));
     let kh = client.create_from_slice(f32::as_bytes(k));
@@ -277,7 +308,6 @@ pub fn gdn_scan_run<R: Runtime>(
     let sh = client.create_from_slice(f32::as_bytes(state));
     let oh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; out_len]));
     let dh = client.create_from_slice(u32::as_bytes(&[bh as u32, seq as u32]));
-    let block = 64u32;
     let grid = ((bh * v_dim) as u32).div_ceil(block);
     unsafe {
         gdn_scan::launch_unchecked::<f32, R>(
@@ -709,20 +739,11 @@ impl<'a, R: Runtime> GdnLanesEval<'a, R> {
 impl<'a, R: Runtime> Evaluator for GdnLanesEval<'a, R> {
     fn static_check(&self, cfg: &Config) -> Verdict {
         let (lanes, block, _) = self.cfg(cfg);
-        let hw = &self.client.properties().hardware;
-        if lanes as u32 > hw.plane_size_min {
-            return Verdict::Reject(format!(
-                "{lanes} lanes exceed the device's {}-wide plane",
-                hw.plane_size_min
-            ));
+        let profile = crate::target::TargetProfile::from_runtime(self.client);
+        match gdn_validate(&profile, block as u32, lanes) {
+            Ok(()) => Verdict::Pass,
+            Err(e) => Verdict::Reject(e.to_string()),
         }
-        if block as u32 > hw.max_units_per_cube {
-            return Verdict::Reject(format!(
-                "block {block} exceeds {} units per cube",
-                hw.max_units_per_cube
-            ));
-        }
-        Verdict::Pass
     }
 
     fn measure(&self, cfg: &Config, iters: usize) -> f64 {

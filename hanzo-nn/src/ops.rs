@@ -1546,6 +1546,20 @@ impl hanzo_ml::CustomOp3 for LayerNorm {
         Ok((newstorage, l1.shape().clone()))
     }
 
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        s1: &hanzo_ml::WgpuStorage,
+        l1: &Layout,
+        s2: &hanzo_ml::WgpuStorage,
+        l2: &Layout,
+        s3: &hanzo_ml::WgpuStorage,
+        l3: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
+        let out = s1.layer_norm(l1, s2, l2, s3, l3, self.eps)?;
+        Ok((out, l1.shape().clone()))
+    }
+
     /// With `x̂ = (x − μ) r`, `r = (var + eps)^-½` and `u = dy ⊙ α`:
     /// `dx = r (u − mean(u) − x̂ mean(u ⊙ x̂))`, `dα = Σ_rows dy ⊙ x̂`, `dβ = Σ_rows dy`.
     /// Accumulated in `F32`.
@@ -2314,6 +2328,25 @@ impl hanzo_ml::CustomOp3 for Sdpa {
 
         let newstorage = hanzo_ml::MetalStorage::new(output, device.clone(), elem_count, q.dtype());
         Ok((newstorage, out_shape))
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn wgpu_fwd(
+        &self,
+        q: &hanzo_ml::WgpuStorage,
+        q_l: &Layout,
+        k: &hanzo_ml::WgpuStorage,
+        k_l: &Layout,
+        v: &hanzo_ml::WgpuStorage,
+        v_l: &Layout,
+    ) -> Result<(hanzo_ml::WgpuStorage, Shape)> {
+        if self.mask.is_some() {
+            hanzo_ml::bail!("sdpa wgpu: explicit attention mask is not supported");
+        }
+        let (b, h, lq, _) = q_l.shape().dims4()?;
+        let (_, _, _, dv) = v_l.shape().dims4()?;
+        let out = q.sdpa_gqa(q_l, k, k_l, v, v_l, self.scale, self.do_causal, self.softcapping)?;
+        Ok((out, Shape::from_dims(&[b, h, lq, dv])))
     }
 }
 

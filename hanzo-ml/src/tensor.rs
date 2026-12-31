@@ -2906,22 +2906,156 @@ impl Tensor {
     /// Returns the cumulative sum of elements of the input tensor summed over the specified
     /// dimension.
     ///
-    /// This operation is most efficient when dim is the last dimension of the tensor.
+    /// Preserves exact integer accumulation for `I64`/`I32`/`I16`/`U32`/`U8` without narrowing to
+    /// floating-point or failing on integer `matmul`.
     pub fn cumsum<D: Dim>(&self, dim: D) -> Result<Self> {
+        self.cumsum_with_options(dim, false, false)
+    }
+
+    /// Cumulative sum over `dim` with optional ONNX `exclusive` and `reverse` modes.
+    pub fn cumsum_with_options<D: Dim>(&self, dim: D, exclusive: bool, reverse: bool) -> Result<Self> {
         let dim = dim.to_index(self.shape(), "cumsum")?;
         let rank = self.rank();
         if rank == 0 {
-            return Ok(self.clone());
+            return if exclusive {
+                self.zeros_like()
+            } else {
+                Ok(self.clone())
+            };
         }
         let n_axis = self.dim(dim)?;
-        let triu = Tensor::triu2(n_axis, self.dtype(), self.device())?;
-        if rank == 1 {
-            self.unsqueeze(0)?.matmul(&triu)?.squeeze(0)
+        if self.elem_count() == 0 || n_axis == 0 {
+            return Ok(self.clone());
+        }
+        if !exclusive && !reverse && !self.dtype().is_int() {
+            let triu = Tensor::triu2(n_axis, self.dtype(), self.device())?;
+            return if rank == 1 {
+                self.unsqueeze(0)?.matmul(&triu)?.squeeze(0)
+            } else {
+                let last = rank - 1;
+                let t = self.transpose(dim, last)?;
+                let t = t.broadcast_matmul(&triu)?;
+                t.transpose(dim, last)
+            };
+        }
+
+        fn scan_1d<T: Copy>(
+            src: &[T],
+            outer: usize,
+            n_axis: usize,
+            exclusive: bool,
+            reverse: bool,
+            zero: T,
+            add: impl Fn(T, T) -> T,
+        ) -> Vec<T> {
+            let mut dst = vec![zero; src.len()];
+            for o in 0..outer {
+                let base = o * n_axis;
+                let mut acc = zero;
+                if reverse {
+                    for i in (0..n_axis).rev() {
+                        let v = src[base + i];
+                        if exclusive {
+                            dst[base + i] = acc;
+                            acc = add(acc, v);
+                        } else {
+                            acc = add(acc, v);
+                            dst[base + i] = acc;
+                        }
+                    }
+                } else {
+                    for i in 0..n_axis {
+                        let v = src[base + i];
+                        if exclusive {
+                            dst[base + i] = acc;
+                            acc = add(acc, v);
+                        } else {
+                            acc = add(acc, v);
+                            dst[base + i] = acc;
+                        }
+                    }
+                }
+            }
+            dst
+        }
+
+        let last = rank - 1;
+        let t = if dim == last {
+            self.contiguous()?
         } else {
-            let last = rank - 1;
-            let t = self.transpose(dim, last)?;
-            let t = t.broadcast_matmul(&triu)?;
-            t.transpose(dim, last)
+            self.transpose(dim, last)?.contiguous()?
+        };
+        let t_shape = t.shape().clone();
+        let outer = t.elem_count() / n_axis;
+        let cpu_flat = t.to_device(&Device::Cpu)?.flatten_all()?;
+        let scanned = match self.dtype() {
+            DType::U8 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<u8>()?, outer, n_axis, exclusive, reverse, 0u8, u8::wrapping_add),
+                t_shape,
+                self.device(),
+            )?,
+            DType::U32 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<u32>()?, outer, n_axis, exclusive, reverse, 0u32, u32::wrapping_add),
+                t_shape,
+                self.device(),
+            )?,
+            DType::I16 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<i16>()?, outer, n_axis, exclusive, reverse, 0i16, i16::wrapping_add),
+                t_shape,
+                self.device(),
+            )?,
+            DType::I32 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<i32>()?, outer, n_axis, exclusive, reverse, 0i32, i32::wrapping_add),
+                t_shape,
+                self.device(),
+            )?,
+            DType::I64 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<i64>()?, outer, n_axis, exclusive, reverse, 0i64, i64::wrapping_add),
+                t_shape,
+                self.device(),
+            )?,
+            DType::F16 => Tensor::from_vec(
+                scan_1d(
+                    &cpu_flat.to_vec1::<half::f16>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    half::f16::ZERO,
+                    |a, b| half::f16::from_f32(a.to_f32() + b.to_f32()),
+                ),
+                t_shape,
+                self.device(),
+            )?,
+            DType::BF16 => Tensor::from_vec(
+                scan_1d(
+                    &cpu_flat.to_vec1::<half::bf16>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    half::bf16::ZERO,
+                    |a, b| half::bf16::from_f32(a.to_f32() + b.to_f32()),
+                ),
+                t_shape,
+                self.device(),
+            )?,
+            DType::F32 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<f32>()?, outer, n_axis, exclusive, reverse, 0.0f32, |a, b| a + b),
+                t_shape,
+                self.device(),
+            )?,
+            DType::F64 => Tensor::from_vec(
+                scan_1d(&cpu_flat.to_vec1::<f64>()?, outer, n_axis, exclusive, reverse, 0.0f64, |a, b| a + b),
+                t_shape,
+                self.device(),
+            )?,
+            dt => bail!("cumsum is not supported for dtype {dt:?}"),
+        };
+        if dim == last {
+            Ok(scanned)
+        } else {
+            scanned.transpose(dim, last)?.contiguous()
         }
     }
 
