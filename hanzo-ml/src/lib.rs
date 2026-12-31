@@ -78,6 +78,7 @@ mod indexer;
 pub mod layout;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
+pub(crate) mod metal_pool;
 #[cfg(feature = "mkl")]
 mod mkl;
 pub mod model_delta;

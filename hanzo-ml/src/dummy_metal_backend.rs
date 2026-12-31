@@ -9,6 +9,10 @@ impl MetalDevice {
     pub fn counts(&self) -> (u64, u64) {
         (0, 0)
     }
+
+    pub fn clear_buffer_cache(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

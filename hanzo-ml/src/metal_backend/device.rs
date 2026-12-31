@@ -1,8 +1,9 @@
+use crate::metal_pool::{buf_size, MetalBufferCache, PoolKind};
 use crate::{DType, Result};
 
 use hanzo_metal_kernels::{
     metal::{
-        BlitCommandsGuard, Buffer, BufferMap, Commands, CommandsGuard, Device, MTLResourceOptions,
+        BlitCommandsGuard, Buffer, Commands, CommandsGuard, Device, MTLResourceOptions,
         MetalGraphBatchGuard, ResidencySet,
     },
     Kernels,
@@ -41,24 +42,18 @@ pub struct MetalDevice {
 
     pub(crate) commands: Arc<Commands>,
 
-    /// Simple allocator struct.
-    /// The buffers are stored in size buckets since ML tends to use similar shapes over and over.
-    /// We store the buffers in [`Arc`] because it's much faster than Obj-c internal ref counting
-    /// (could be linked to FFI communication overhead).
+    /// Bounded buffer pool covering both `StorageModeShared` (`RESOURCE_OPTIONS`) and
+    /// `StorageModePrivate` (`PRIVATE_RESOURCE_OPTIONS`) allocations.
     ///
-    /// Whenever a buffer has a strong_count==1, we can reuse it, it means it was dropped in the
-    /// graph calculation, and only we the allocator kept a reference to it, therefore it's free
-    /// to be reused. However, in order for this to work, we need to guarantee the order of
-    /// operation, so that this buffer is not being used by another kernel at the same time.
-    /// Arc is the CPU reference count, it doesn't mean anything on the GPU side of things.
+    /// Buffers are stored in `BTreeMap` size buckets wrapped in [`Arc`]. Whenever a buffer has
+    /// sole ownership (`Arc::strong_count == 1`, checked via `Arc::get_mut`), it is idle and
+    /// eligible for bounded size-ratio reuse (`<= 2 * requested`) or LRU/oversized eviction
+    /// once combined idle bytes exceed the configured cap (`HANZO_METAL_BUFFER_CACHE_MB`,
+    /// default 512 MiB; `0` disables caching).
     ///
-    /// Whenever we actually allocate a new buffer, we make a full sweep to clean up unused buffers
-    /// (strong_count = 1).
-    pub(crate) buffers: Arc<RwLock<BufferMap>>,
-
-    /// Same as `buffers` but uses `PRIVATE_RESOURCE_OPTIONS` (StorageModePrivate on macOS).
-    /// Intermediate compute buffers don't need CPU access so Private avoids coherency overhead.
-    pub(crate) private_buffers: Arc<RwLock<BufferMap>>,
+    /// Lock discipline: `buffer_cache` is NEVER held while calling Metal allocation APIs,
+    /// `residency_set`, or `commands` (`retire_buffers` runs after dropping the pool lock).
+    pub(crate) buffer_cache: Arc<Mutex<MetalBufferCache<Buffer>>>,
 
     /// Simple keeper struct to keep track of the already compiled kernels so we can reuse them.
     /// Heavily used by [`hanzo_metal_kernels`]
@@ -147,30 +142,54 @@ impl MetalDevice {
         &self.device
     }
 
+    fn retire_buffers(&self, evicted: Vec<Arc<Buffer>>) {
+        if !evicted.is_empty() {
+            self.commands.retire_buffers(evicted, &self.residency_set);
+        }
+    }
+
     fn drop_unused_buffers(&self) -> Result<()> {
-        let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-        for subbuffers in buffers.values_mut() {
-            subbuffers.retain(|s| {
-                if Arc::strong_count(s) == 1 {
-                    self.residency_set.remove(s);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let mut private_buffers = self.private_buffers.write().map_err(MetalError::from)?;
-        for subbuffers in private_buffers.values_mut() {
-            subbuffers.retain(|s| {
-                if Arc::strong_count(s) == 1 {
-                    self.residency_set.remove(s);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        let evicted = {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            cache.drain_all_idle()
+        };
+        self.retire_buffers(evicted);
         Ok(())
+    }
+
+    /// Synchronize all pending GPU work and release every unreferenced cached Metal
+    /// buffer (shared and private) back to macOS.
+    ///
+    /// Safe to call after dropping frozen model layers, after scoring passes, or
+    /// periodically between training steps. Live tensors and in-flight GPU work
+    /// are never disturbed.
+    pub fn clear_buffer_cache(&self) -> Result<()> {
+        self.wait_until_completed()
+    }
+
+    /// Configured idle buffer-pool byte cap (`0` = caching disabled).
+    pub fn buffer_cache_cap_bytes(&self) -> usize {
+        self.buffer_cache
+            .lock()
+            .map(|c| c.max_cached_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Update the idle buffer-pool byte cap and safely retire any idle buffers
+    /// exceeding the new cap.
+    pub fn set_buffer_cache_cap_bytes(&self, max_cached_bytes: usize) -> Result<()> {
+        let evicted = {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            cache.set_max_cached_bytes(max_cached_bytes)
+        };
+        self.retire_buffers(evicted);
+        Ok(())
+    }
+
+    /// Current idle (`strong_count == 1`) bytes retained across shared and private pools.
+    pub fn cached_idle_bytes(&self) -> Result<usize> {
+        let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+        Ok(cache.idle_bytes())
     }
 
     pub fn command_encoder<'a>(&'a self) -> Result<CommandsGuard<'a>> {
@@ -297,20 +316,27 @@ impl MetalDevice {
         _name: &str,
     ) -> Result<Arc<Buffer>> {
         let size = element_count * dtype.size_in_bytes();
-        let mut buffers = self.private_buffers.write().map_err(MetalError::from)?;
-        if let Some(b) = find_available_buffer(size, &buffers) {
-            return Ok(b.clone());
-        }
-        let size = buf_size(size);
-        let subbuffers = buffers.entry(size).or_insert(vec![]);
+        let evicted = {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            if let Some(b) = cache.find_available(PoolKind::Private, size) {
+                return Ok(b);
+            }
+            cache.evict_excess_idle()
+        };
+        self.retire_buffers(evicted);
 
+        let alloc_size = buf_size(size);
         let new_buffer = self
             .device
-            .new_buffer(size, PRIVATE_RESOURCE_OPTIONS)
+            .new_buffer(alloc_size, PRIVATE_RESOURCE_OPTIONS)
             .map_err(MetalError::from)?;
+        let actual_len = new_buffer.length();
         let new_buffer = Arc::new(new_buffer);
         self.residency_set.insert(&new_buffer);
-        subbuffers.push(new_buffer.clone());
+        {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            cache.insert(PoolKind::Private, actual_len, new_buffer.clone());
+        }
         Ok(new_buffer)
     }
 
@@ -344,17 +370,23 @@ impl MetalDevice {
         if size == 0 {
             return self.allocate_buffer(0);
         }
+        let evicted = {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            cache.evict_excess_idle()
+        };
+        self.retire_buffers(evicted);
+
         let new_buffer = self
             .device
             .new_buffer_with_data(data.as_ptr().cast(), size, RESOURCE_OPTIONS)
             .map_err(MetalError::from)?;
-        let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-
-        let subbuffers = buffers.entry(size).or_insert(vec![]);
-
+        let actual_len = new_buffer.length();
         let new_buffer = Arc::new(new_buffer);
         self.residency_set.insert(&new_buffer);
-        subbuffers.push(new_buffer.clone());
+        {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            cache.insert(PoolKind::Shared, actual_len, new_buffer.clone());
+        }
         Ok(new_buffer)
     }
 
@@ -384,21 +416,27 @@ impl MetalDevice {
 
     /// The critical allocator algorithm
     pub fn allocate_buffer(&self, size: usize) -> Result<Arc<Buffer>> {
-        let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-        if let Some(b) = find_available_buffer(size, &buffers) {
-            // Cloning also ensures we increment the strong count
-            return Ok(b.clone());
-        }
-        let size = buf_size(size);
-        let subbuffers = buffers.entry(size).or_insert(vec![]);
+        let evicted = {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            if let Some(b) = cache.find_available(PoolKind::Shared, size) {
+                return Ok(b);
+            }
+            cache.evict_excess_idle()
+        };
+        self.retire_buffers(evicted);
 
+        let alloc_size = buf_size(size);
         let new_buffer = self
             .device
-            .new_buffer(size, RESOURCE_OPTIONS)
+            .new_buffer(alloc_size, RESOURCE_OPTIONS)
             .map_err(MetalError::from)?;
+        let actual_len = new_buffer.length();
         let new_buffer = Arc::new(new_buffer);
         self.residency_set.insert(&new_buffer);
-        subbuffers.push(new_buffer.clone());
+        {
+            let mut cache = self.buffer_cache.lock().map_err(MetalError::from)?;
+            cache.insert(PoolKind::Shared, actual_len, new_buffer.clone());
+        }
         Ok(new_buffer)
     }
 
@@ -423,10 +461,6 @@ impl MetalDevice {
             .map_err(|e| MetalError::from(e.to_string()))?;
         Ok(())
     }
-}
-
-fn buf_size(size: usize) -> usize {
-    size.next_power_of_two()
 }
 
 /// Applies the [`BufferBuilder`] label, clearing any stale label on a reused pooled buffer.
@@ -528,22 +562,6 @@ impl<'a> ReadyBufferBuilder<'a> {
     }
 }
 
-fn find_available_buffer(size: usize, buffers: &BufferMap) -> Option<Arc<Buffer>> {
-    let mut best_buffer: Option<&Arc<Buffer>> = None;
-    let mut best_buffer_size = usize::MAX;
-    for (buffer_size, subbuffers) in buffers.iter() {
-        if buffer_size >= &size && buffer_size < &best_buffer_size {
-            for sub in subbuffers {
-                if Arc::strong_count(sub) == 1 {
-                    best_buffer = Some(sub);
-                    best_buffer_size = *buffer_size;
-                }
-            }
-        }
-    }
-    best_buffer.cloned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +656,203 @@ mod tests {
         assert_eq!(dev.counts().1 - comm3, 1);
 
         dev.wait_until_completed()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_metal_buffer_pool_bounded_reuse_prevents_small_pinning_large() -> Result<()> {
+        use crate::backend::BackendDevice;
+        let dev = match MetalDevice::new(0) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        dev.clear_buffer_cache()?;
+
+        // Allocate a 16 MiB shared buffer and drop it so it is idle in the pool.
+        let big = dev.allocate_buffer(16 << 20)?;
+        let big_ptr = Arc::as_ptr(&big);
+        assert_eq!(big.length(), 16 << 20);
+        drop(big);
+
+        // Small allocations must NEVER reuse/pin the 16 MiB buffer.
+        let scalar = dev.allocate_buffer(4)?;
+        assert_eq!(scalar.length(), 4);
+        assert_ne!(Arc::as_ptr(&scalar), big_ptr);
+
+        let small = dev.allocate_buffer(4096)?;
+        assert_eq!(small.length(), 4096);
+        assert_ne!(Arc::as_ptr(&small), big_ptr);
+
+        // Same-size and within-2x allocations DO hit the cached 16 MiB buffer.
+        let reused_exact = dev.allocate_buffer(16 << 20)?;
+        assert_eq!(Arc::as_ptr(&reused_exact), big_ptr);
+        drop(reused_exact);
+
+        let reused_within_2x = dev.allocate_buffer(10 << 20)?;
+        assert_eq!(Arc::as_ptr(&reused_within_2x), big_ptr);
+        drop(reused_within_2x);
+
+        // Private pool obeys the same bounded size-ratio rule.
+        let big_priv = dev.new_buffer(4 << 20, DType::F32, "big_priv")?; // 16 MiB
+        let big_priv_ptr = Arc::as_ptr(&big_priv);
+        drop(big_priv);
+
+        let small_priv = dev.new_buffer(1024, DType::F32, "small_priv")?; // 4 KiB
+        assert_eq!(small_priv.length(), 4096);
+        assert_ne!(Arc::as_ptr(&small_priv), big_priv_ptr);
+
+        let reused_priv = dev.new_buffer(4 << 20, DType::F32, "reused_priv")?;
+        assert_eq!(Arc::as_ptr(&reused_priv), big_priv_ptr);
+        drop(reused_priv);
+
+        // Clearing cache releases the idle 16 MiB buffers even while small buffers stay live.
+        dev.clear_buffer_cache()?;
+        assert_eq!(dev.cached_idle_bytes()?, 0);
+        assert_eq!(Arc::strong_count(&scalar), 2);
+        assert_eq!(Arc::strong_count(&small), 2);
+        assert_eq!(Arc::strong_count(&small_priv), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_metal_buffer_pool_cap_eviction_and_zero_cap() -> Result<()> {
+        use crate::backend::BackendDevice;
+        let dev = match MetalDevice::new(0) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        dev.clear_buffer_cache()?;
+
+        // Set cap to 4 MiB.
+        let cap = 4 << 20;
+        dev.set_buffer_cache_cap_bytes(cap)?;
+        assert_eq!(dev.buffer_cache_cap_bytes(), cap);
+
+        // Hold 6 distinct 2 MiB buffers live simultaneously (12 MiB), then drop them all.
+        let live: Vec<_> = (0..6)
+            .map(|_| dev.new_buffer(512 << 10, DType::F32, "tmp"))
+            .collect::<Result<Vec<_>>>()?;
+        drop(live);
+        assert_eq!(dev.cached_idle_bytes()?, 12 << 20);
+
+        // Next cache-miss allocation (different size class: 64 KiB) evicts excess idle buffers <= cap.
+        let probe = dev.new_buffer(16 << 10, DType::F32, "probe")?;
+        assert!(
+            dev.cached_idle_bytes()? <= cap,
+            "idle bytes {} exceeded cap {cap}",
+            dev.cached_idle_bytes()?
+        );
+        drop(probe);
+
+        // Setting cap to 0 disables caching and immediately evicts all idle buffers.
+        dev.set_buffer_cache_cap_bytes(0)?;
+        assert_eq!(dev.cached_idle_bytes()?, 0);
+
+        let a = dev.allocate_buffer(8192)?;
+        // Stamp a non-zero sentinel into shared buffer `a`; Metal zero-initializes every
+        // newly allocated MTLBuffer, so a non-reused fresh allocation will read back 0.
+        unsafe {
+            *a.contents() = 0xAA;
+        }
+        drop(a);
+        let b = dev.allocate_buffer(8192)?;
+        let first_byte = unsafe { *b.contents() };
+        assert_eq!(
+            first_byte, 0,
+            "cap=0 must disable buffer cache reuse and allocate a fresh zeroed MTLBuffer"
+        );
+        assert_eq!(dev.cached_idle_bytes()?, 0);
+        drop(b);
+
+        dev.clear_buffer_cache()?;
+        assert_eq!(dev.cached_idle_bytes()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_metal_clear_buffer_cache_and_in_flight_gpu_safety() -> Result<()> {
+        use crate::backend::BackendDevice;
+        use crate::{Device as CoreDevice, Tensor};
+
+        // CPU clear_buffer_cache is a no-op.
+        CoreDevice::Cpu.clear_buffer_cache()?;
+
+        let mdev = match MetalDevice::new(0) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        // Tight 1 MiB cap to force mid-flight evictions while GPU command buffers are pending.
+        mdev.set_buffer_cache_cap_bytes(1 << 20)?;
+        let dev = CoreDevice::Metal(mdev.clone());
+
+        // Chain GPU ops with 4 MiB intermediates (> 1 MiB cap) dropped while still in-flight.
+        let n = 1 << 20; // 1M f32 = 4 MiB
+        let mut acc = Tensor::ones((n,), DType::F32, &dev)?;
+        for _ in 0..6 {
+            let step = Tensor::full(2.0f32, (n,), &dev)?;
+            // `acc` and `step` are dropped as soon as the next op is encoded, while GPU work
+            // referencing them is still uncommitted or in-flight.
+            acc = (acc + step)?;
+        }
+        // Expected every element: 1.0 + 6 * 2.0 = 13.0.
+        dev.clear_buffer_cache()?;
+        assert_eq!(mdev.cached_idle_bytes()?, 0);
+
+        let vals = acc.to_vec1::<f32>()?;
+        assert_eq!(vals.len(), n);
+        assert!((vals[0] - 13.0).abs() < 1e-5);
+        assert!((vals[n - 1] - 13.0).abs() < 1e-5);
+
+        drop(acc);
+        dev.clear_buffer_cache()?;
+        assert_eq!(mdev.cached_idle_bytes()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_metal_buffer_pool_concurrent_threads_no_deadlock() -> Result<()> {
+        use crate::backend::BackendDevice;
+        use crate::{Device as CoreDevice, Tensor};
+        use std::thread;
+
+        let mdev = match MetalDevice::new(0) {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        mdev.set_buffer_cache_cap_bytes(2 << 20)?;
+
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let d = mdev.clone();
+            handles.push(thread::spawn(move || -> Result<()> {
+                let core_dev = CoreDevice::Metal(d.clone());
+                for iter in 0..16usize {
+                    let size = if iter % 3 == 0 { 1 << 20 } else { 4096 };
+                    let b_shared = d.allocate_buffer(size)?;
+                    let b_priv = d.new_buffer(size / 4, DType::F32, "conc")?;
+                    assert!(b_shared.length() >= size && b_shared.length() <= size * 2);
+                    assert!(b_priv.length() >= size && b_priv.length() <= size * 2);
+                    drop(b_shared);
+                    drop(b_priv);
+
+                    let t = Tensor::full((tid + 1) as f32, (256,), &core_dev)?;
+                    let doubled = (&t + &t)?;
+                    let v = doubled.to_vec1::<f32>()?;
+                    assert!((v[0] - 2.0 * (tid + 1) as f32).abs() < 1e-5);
+
+                    if iter % 5 == 0 {
+                        core_dev.clear_buffer_cache()?;
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked")?;
+        }
+        mdev.clear_buffer_cache()?;
+        assert_eq!(mdev.cached_idle_bytes()?, 0);
         Ok(())
     }
 }
