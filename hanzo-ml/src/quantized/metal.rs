@@ -584,6 +584,7 @@ impl QMetalStorage {
     /// of the resident `[E, n, k]` bank at byte offset `weight_offset` -- no dequant, no copy.
     /// Returns `[m, n]` f32. Decode (m==1) uses the matvec kernel (same as `fwd_mv`); prefill (m>1)
     /// uses the matmul kernel (same as `fwd`), each just offset into the bank by `weight_offset`.
+    #[allow(dead_code)]
     fn moe_expert_matmul(
         &self,
         x: &MetalStorage,

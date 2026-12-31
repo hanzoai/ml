@@ -532,7 +532,9 @@ pub fn flash_attn_launch<R: Runtime>(
         crate::target::flash_attn_shared_bytes(BR, BC, d),
     );
     spec.requires_tensor_core_f16 = target != Target::Cpu;
-    profile.validate_launch(&spec).unwrap_or_else(|e| panic!("{e}"));
+    profile
+        .validate_launch(&spec)
+        .unwrap_or_else(|e| panic!("{e}"));
     let scale = 1.0f32 / (d as f32).sqrt();
     let meta = [
         seq_q as u32,

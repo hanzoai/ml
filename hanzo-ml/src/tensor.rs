@@ -2913,7 +2913,12 @@ impl Tensor {
     }
 
     /// Cumulative sum over `dim` with optional ONNX `exclusive` and `reverse` modes.
-    pub fn cumsum_with_options<D: Dim>(&self, dim: D, exclusive: bool, reverse: bool) -> Result<Self> {
+    pub fn cumsum_with_options<D: Dim>(
+        &self,
+        dim: D,
+        exclusive: bool,
+        reverse: bool,
+    ) -> Result<Self> {
         let dim = dim.to_index(self.shape(), "cumsum")?;
         let rank = self.rank();
         if rank == 0 {
@@ -2990,27 +2995,67 @@ impl Tensor {
         let cpu_flat = t.to_device(&Device::Cpu)?.flatten_all()?;
         let scanned = match self.dtype() {
             DType::U8 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<u8>()?, outer, n_axis, exclusive, reverse, 0u8, u8::wrapping_add),
+                scan_1d(
+                    &cpu_flat.to_vec1::<u8>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0u8,
+                    u8::wrapping_add,
+                ),
                 t_shape,
                 self.device(),
             )?,
             DType::U32 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<u32>()?, outer, n_axis, exclusive, reverse, 0u32, u32::wrapping_add),
+                scan_1d(
+                    &cpu_flat.to_vec1::<u32>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0u32,
+                    u32::wrapping_add,
+                ),
                 t_shape,
                 self.device(),
             )?,
             DType::I16 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<i16>()?, outer, n_axis, exclusive, reverse, 0i16, i16::wrapping_add),
+                scan_1d(
+                    &cpu_flat.to_vec1::<i16>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0i16,
+                    i16::wrapping_add,
+                ),
                 t_shape,
                 self.device(),
             )?,
             DType::I32 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<i32>()?, outer, n_axis, exclusive, reverse, 0i32, i32::wrapping_add),
+                scan_1d(
+                    &cpu_flat.to_vec1::<i32>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0i32,
+                    i32::wrapping_add,
+                ),
                 t_shape,
                 self.device(),
             )?,
             DType::I64 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<i64>()?, outer, n_axis, exclusive, reverse, 0i64, i64::wrapping_add),
+                scan_1d(
+                    &cpu_flat.to_vec1::<i64>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0i64,
+                    i64::wrapping_add,
+                ),
                 t_shape,
                 self.device(),
             )?,
@@ -3041,12 +3086,28 @@ impl Tensor {
                 self.device(),
             )?,
             DType::F32 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<f32>()?, outer, n_axis, exclusive, reverse, 0.0f32, |a, b| a + b),
+                scan_1d(
+                    &cpu_flat.to_vec1::<f32>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0.0f32,
+                    |a, b| a + b,
+                ),
                 t_shape,
                 self.device(),
             )?,
             DType::F64 => Tensor::from_vec(
-                scan_1d(&cpu_flat.to_vec1::<f64>()?, outer, n_axis, exclusive, reverse, 0.0f64, |a, b| a + b),
+                scan_1d(
+                    &cpu_flat.to_vec1::<f64>()?,
+                    outer,
+                    n_axis,
+                    exclusive,
+                    reverse,
+                    0.0f64,
+                    |a, b| a + b,
+                ),
                 t_shape,
                 self.device(),
             )?,

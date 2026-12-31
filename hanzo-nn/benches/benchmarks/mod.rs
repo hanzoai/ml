@@ -22,10 +22,16 @@ impl BenchDevice for Device {
             }
             Device::Metal(device) => {
                 #[cfg(feature = "metal")]
-                return Ok(device.wait_until_completed()?);
+                return device.wait_until_completed();
                 #[cfg(not(feature = "metal"))]
                 panic!("Metal device without metal feature enabled: {:?}", device)
             }
+            #[cfg(feature = "rocm")]
+            Device::Rocm(_) => Ok(()),
+            #[cfg(feature = "vulkan")]
+            Device::Vulkan(_) => Ok(()),
+            #[cfg(feature = "wgpu")]
+            Device::Wgpu(_) => Ok(()),
         }
     }
 
@@ -43,6 +49,12 @@ impl BenchDevice for Device {
             }
             Device::Cuda(_) => format!("cuda_{}", name.into()),
             Device::Metal(_) => format!("metal_{}", name.into()),
+            #[cfg(feature = "rocm")]
+            Device::Rocm(_) => format!("rocm_{}", name.into()),
+            #[cfg(feature = "vulkan")]
+            Device::Vulkan(_) => format!("vulkan_{}", name.into()),
+            #[cfg(feature = "wgpu")]
+            Device::Wgpu(_) => format!("wgpu_{}", name.into()),
         }
     }
 }

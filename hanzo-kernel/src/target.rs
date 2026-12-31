@@ -820,7 +820,8 @@ impl TargetProfile {
         base.memory.max_bindings = hw.max_bindings.max(1);
 
         if target != Target::Cpu {
-            base.caps.shader_f16 = shader_f16 || matches!(target, Target::Cuda | Target::Rocm | Target::Metal);
+            base.caps.shader_f16 =
+                shader_f16 || matches!(target, Target::Cuda | Target::Rocm | Target::Metal);
             base.caps.dp4a_i8 = match target {
                 Target::Metal => false,
                 Target::Cuda | Target::Rocm => true,
@@ -865,37 +866,62 @@ impl TargetProfile {
         let lower_name = adapter_name.to_ascii_lowercase();
         let lower_backend = backend_name.to_ascii_lowercase();
 
-        let mut profile = if lower_backend.contains("cuda") || lower_name.contains("nvidia") && lower_backend.contains("cuda") {
+        let mut profile = if lower_backend.contains("cuda")
+            || lower_name.contains("nvidia") && lower_backend.contains("cuda")
+        {
             Self::cuda()
         } else if lower_backend.contains("hip") || lower_backend.contains("rocm") {
-            if lower_name.contains("gfx1151") || lower_name.contains("strix halo") || lower_name.contains("8060s") {
+            if lower_name.contains("gfx1151")
+                || lower_name.contains("strix halo")
+                || lower_name.contains("8060s")
+            {
                 Self::rocm_gfx1151()
-            } else if lower_name.contains("mi2") || lower_name.contains("mi3") || lower_name.contains("gfx9") {
+            } else if lower_name.contains("mi2")
+                || lower_name.contains("mi3")
+                || lower_name.contains("gfx9")
+            {
                 Self::rocm_cdna()
             } else if lower_name.contains("gfx12") || lower_name.contains("rdna4") {
                 Self::rocm_rdna4()
             } else {
                 Self::rocm_rdna3()
             }
-        } else if lower_backend.contains("metal") || lower_backend.contains("msl") || lower_name.contains("apple") {
+        } else if lower_backend.contains("metal")
+            || lower_backend.contains("msl")
+            || lower_name.contains("apple")
+        {
             Self::metal_apple_silicon()
         } else if lower_backend.contains("dx12") || lower_backend.contains("d3d12") {
-            if lower_name.contains("xbox") || lower_name.contains("scarlett") || lower_name.contains("rdna2") {
+            if lower_name.contains("xbox")
+                || lower_name.contains("scarlett")
+                || lower_name.contains("rdna2")
+            {
                 Self::wgpu_dx12_xbox()
             } else {
                 Self::wgpu_dx12_desktop()
             }
         } else if lower_backend.contains("vulkan") || lower_backend.contains("spirv") {
-            if lower_name.contains("intel") || lower_name.contains("arc") || lower_name.contains("uhd") || lower_name.contains("xe") {
+            if lower_name.contains("intel")
+                || lower_name.contains("arc")
+                || lower_name.contains("uhd")
+                || lower_name.contains("xe")
+            {
                 Self::vulkan_intel_arc()
             } else if lower_name.contains("ps5") || lower_name.contains("oberon") {
                 Self::vulkan_console_ps5()
-            } else if lower_name.contains("amd") || lower_name.contains("radeon") || lower_name.contains("radv") || lower_name.contains("gfx1151") {
+            } else if lower_name.contains("amd")
+                || lower_name.contains("radeon")
+                || lower_name.contains("radv")
+                || lower_name.contains("gfx1151")
+            {
                 Self::vulkan_radv()
             } else {
                 Self::vulkan_spirv()
             }
-        } else if lower_backend.contains("webgpu") || lower_backend.contains("wgsl") || lower_backend.contains("gl") {
+        } else if lower_backend.contains("webgpu")
+            || lower_backend.contains("wgsl")
+            || lower_backend.contains("gl")
+        {
             Self::wgpu_webgpu()
         } else {
             Self::cpu_host()
@@ -928,8 +954,6 @@ impl TargetProfile {
         }
         profile
     }
-
-
 }
 
 #[cfg(test)]

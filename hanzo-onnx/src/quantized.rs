@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use hanzo_ml::{bail, DType, Device, Result, Tensor};
+use rayon::prelude::*;
 
 use crate::eval::{get_attr, get_attr_opt, normalize_axes, read_i64_vec};
 use crate::onnx;
@@ -47,14 +48,15 @@ impl OnnxQuantDType {
     #[inline]
     pub fn decode_at(self, bytes: &[u8], elem_idx: usize) -> Result<i32> {
         match self {
-            Self::Uint8 => bytes
-                .get(elem_idx)
-                .map(|&b| b as i32)
-                .ok_or_else(|| hanzo_ml::Error::Msg(format!("uint8 offset {elem_idx} out of bounds"))),
+            Self::Uint8 => bytes.get(elem_idx).map(|&b| b as i32).ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!("uint8 offset {elem_idx} out of bounds"))
+            }),
             Self::Int8 => bytes
                 .get(elem_idx)
                 .map(|&b| (b as i8) as i32)
-                .ok_or_else(|| hanzo_ml::Error::Msg(format!("int8 offset {elem_idx} out of bounds"))),
+                .ok_or_else(|| {
+                    hanzo_ml::Error::Msg(format!("int8 offset {elem_idx} out of bounds"))
+                }),
             Self::Uint4 | Self::Int4 => {
                 let byte_idx = elem_idx / 2;
                 let b = *bytes.get(byte_idx).ok_or_else(|| {
@@ -200,7 +202,12 @@ impl QuantSource {
         }
     }
 
-    fn read_at(&self, coord: &[usize], linear_strides: &[usize], packed_strides: &[usize]) -> Result<f32> {
+    fn read_at(
+        &self,
+        coord: &[usize],
+        linear_strides: &[usize],
+        packed_strides: &[usize],
+    ) -> Result<f32> {
         match self {
             Self::LinearBytes { qtype, bytes, .. } => {
                 let idx: usize = coord.iter().zip(linear_strides).map(|(&c, &s)| c * s).sum();
@@ -319,10 +326,17 @@ fn resolve_zero_points_source(
         .ok_or_else(|| hanzo_ml::Error::Msg(format!("cannot find zero_points {name}")))?
         .tensor()?;
     let dims = tensor.dims().to_vec();
-    if tensor.dtype() == DType::U8 && bits == 4 && quantize_axis < dims.len() && quantize_axis < scale_dims.len() {
+    if tensor.dtype() == DType::U8
+        && bits == 4
+        && quantize_axis < dims.len()
+        && quantize_axis < scale_dims.len()
+    {
         let zp_q = dims[quantize_axis];
         let s_q = scale_dims[quantize_axis];
-        if s_q > 0 && zp_q == s_q.div_ceil(2) && (zp_q < s_q || s_q == 1 && tensor.elem_count() * 2 >= scale_dims.iter().product()) {
+        if s_q > 0
+            && zp_q == s_q.div_ceil(2)
+            && (zp_q < s_q || s_q == 1 && tensor.elem_count() * 2 >= scale_dims.iter().product())
+        {
             // Packed 4-bit zero_points in U8 when ceil(n_blocks/2) < n_blocks (or packed scalar/1-block).
             let packed_bytes = tensor.flatten_all()?.to_vec1::<u8>()?;
             if zp_q < s_q {
@@ -371,26 +385,29 @@ pub fn eval_dequantize_linear(
         (xt.dims().to_vec(), tensor_to_f32_vec(xt)?)
     };
 
-    let zp_vals: Option<(Vec<usize>, Vec<f32>)> = if let Some(zp_name) = node.input.get(2).filter(|s| !s.is_empty()) {
-        if let Some(qt) = quant_tensors.get(zp_name) {
-            let n: usize = qt.dims.iter().product();
-            let mut vals = Vec::with_capacity(n);
-            for i in 0..n {
-                vals.push(qt.qtype.decode_at(&qt.bytes, i)? as f32);
+    let zp_vals: Option<(Vec<usize>, Vec<f32>)> =
+        if let Some(zp_name) = node.input.get(2).filter(|s| !s.is_empty()) {
+            if let Some(qt) = quant_tensors.get(zp_name) {
+                let n: usize = qt.dims.iter().product();
+                let mut vals = Vec::with_capacity(n);
+                for i in 0..n {
+                    vals.push(qt.qtype.decode_at(&qt.bytes, i)? as f32);
+                }
+                Some((qt.dims.clone(), vals))
+            } else {
+                let zt = values
+                    .get(zp_name)
+                    .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing x_zero_point {zp_name}")))?
+                    .tensor()?;
+                Some((zt.dims().to_vec(), tensor_to_f32_vec(zt)?))
             }
-            Some((qt.dims.clone(), vals))
         } else {
-            let zt = values
-                .get(zp_name)
-                .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing x_zero_point {zp_name}")))?
-                .tensor()?;
-            Some((zt.dims().to_vec(), tensor_to_f32_vec(zt)?))
-        }
-    } else {
-        None
-    };
+            None
+        };
 
-    let block_size = get_attr_opt::<i64>(node, "block_size")?.copied().unwrap_or(0) as usize;
+    let block_size = get_attr_opt::<i64>(node, "block_size")?
+        .copied()
+        .unwrap_or(0) as usize;
     let rank = x_dims.len();
     let raw_axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(1);
     let axis = if rank == 0 {
@@ -411,7 +428,10 @@ pub fn eval_dequantize_linear(
     let mut out = Vec::with_capacity(n);
     if scale_dims.is_empty() || scales.len() == 1 {
         let s = scales[0];
-        let zp = zp_vals.as_ref().and_then(|(_, v)| v.first().copied()).unwrap_or(0.0);
+        let zp = zp_vals
+            .as_ref()
+            .and_then(|(_, v)| v.first().copied())
+            .unwrap_or(0.0);
         for v in x_vals {
             out.push((v - zp) * s);
         }
@@ -498,7 +518,9 @@ pub fn eval_gather_block_quantized(
     if bits != 4 && bits != 8 {
         bail!("GatherBlockQuantized unsupported bits={bits} (expected 4 or 8)");
     }
-    let block_size = get_attr_opt::<i64>(node, "block_size")?.copied().unwrap_or(128) as usize;
+    let block_size = get_attr_opt::<i64>(node, "block_size")?
+        .copied()
+        .unwrap_or(128) as usize;
     if block_size == 0 {
         bail!("GatherBlockQuantized block_size must be >= 1");
     }
@@ -520,8 +542,12 @@ pub fn eval_gather_block_quantized(
     if rank == 0 {
         bail!("GatherBlockQuantized scales must have rank >= 1");
     }
-    let raw_g_axis = get_attr_opt::<i64>(node, "gather_axis")?.copied().unwrap_or(0);
-    let raw_q_axis = get_attr_opt::<i64>(node, "quantize_axis")?.copied().unwrap_or(1);
+    let raw_g_axis = get_attr_opt::<i64>(node, "gather_axis")?
+        .copied()
+        .unwrap_or(0);
+    let raw_q_axis = get_attr_opt::<i64>(node, "quantize_axis")?
+        .copied()
+        .unwrap_or(1);
     let axes = normalize_axes(&[raw_g_axis, raw_q_axis], rank)?;
     let gather_axis = axes[0];
     let quantize_axis = axes[1];
@@ -604,6 +630,7 @@ pub fn eval_gather_block_quantized(
     let mut out = Vec::with_capacity(out_len);
     let mut coord = vec![0usize; rank];
     let mut block_coord = vec![0usize; rank];
+    let mut zp_coord = vec![0usize; rank];
 
     for l in 0..left_count {
         let mut rem_l = l;
@@ -615,10 +642,12 @@ pub fn eval_gather_block_quantized(
             coord[gather_axis] = g_idx;
             for r in 0..right_count {
                 let mut rem_r = r;
-                for d in (gather_axis + 1)..rank {
-                    let rd = d - (gather_axis + 1);
-                    coord[d] = rem_r / right_strides[rd];
-                    rem_r %= right_strides[rd];
+                for (c, &rs) in coord[(gather_axis + 1)..rank]
+                    .iter_mut()
+                    .zip(right_strides.iter())
+                {
+                    *c = rem_r / rs;
+                    rem_r %= rs;
                 }
                 let q_val = data_src.read_at(&coord, &linear_strides, &packed_strides)?;
 
@@ -634,7 +663,7 @@ pub fn eval_gather_block_quantized(
                     .sum();
                 let zp_val = if let Some(zp) = &zp_src {
                     let zd = zp.logical_dims();
-                    let mut zp_coord = block_coord.clone();
+                    zp_coord.copy_from_slice(&block_coord);
                     for (d, c) in zp_coord.iter_mut().enumerate() {
                         if zd.get(d).copied().unwrap_or(1) == 1 {
                             *c = 0;
@@ -684,7 +713,9 @@ pub fn eval_matmul_nbits(
     let k = *get_attr::<i64>(node, "K")? as usize;
     let n = *get_attr::<i64>(node, "N")? as usize;
     let bits = get_attr_opt::<i64>(node, "bits")?.copied().unwrap_or(4) as usize;
-    let block_size = get_attr_opt::<i64>(node, "block_size")?.copied().unwrap_or(32) as usize;
+    let block_size = get_attr_opt::<i64>(node, "block_size")?
+        .copied()
+        .unwrap_or(32) as usize;
     if !matches!(bits, 2 | 4 | 8) || block_size == 0 || k == 0 || n == 0 {
         bail!("MatMulNBits invalid parameters K={k} N={n} bits={bits} block_size={block_size}");
     }
@@ -739,7 +770,11 @@ pub fn eval_matmul_nbits(
                 .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing zero_points {zp_name}")))?
                 .tensor()?;
             let packed_row_bytes = (k_blocks * bits).div_ceil(8);
-            if zt.dtype() == DType::U8 && bits < 8 && zt.elem_count() == n * packed_row_bytes && packed_row_bytes < k_blocks {
+            if zt.dtype() == DType::U8
+                && bits < 8
+                && zt.elem_count() == n * packed_row_bytes
+                && packed_row_bytes < k_blocks
+            {
                 ZpData::Packed {
                     bytes: zt.flatten_all()?.to_vec1::<u8>()?,
                     row_bytes: packed_row_bytes,
@@ -752,40 +787,159 @@ pub fn eval_matmul_nbits(
         ZpData::Default((1u32 << (bits - 1)) as f32)
     };
 
-    let g_idx: Option<Vec<usize>> = if let Some(g_name) = node.input.get(4).filter(|s| !s.is_empty()) {
-        let gt = values
-            .get(g_name)
-            .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing g_idx {g_name}")))?
-            .tensor()?;
-        let gv = read_i64_vec(&gt.flatten_all()?)?;
-        Some(gv.into_iter().map(|v| v.max(0) as usize).collect())
-    } else {
-        None
-    };
+    let g_idx: Option<Vec<usize>> =
+        if let Some(g_name) = node.input.get(4).filter(|s| !s.is_empty()) {
+            let gt = values
+                .get(g_name)
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing g_idx {g_name}")))?
+                .tensor()?;
+            let gv = read_i64_vec(&gt.flatten_all()?)?;
+            Some(gv.into_iter().map(|v| v.max(0) as usize).collect())
+        } else {
+            None
+        };
 
-    // Dequantize B [N, K] into W_nk and transpose to [K, N].
-    let mut w_nk = Vec::with_capacity(n * k);
-    for ni in 0..n {
-        for ki in 0..k {
-            let seq_blk = ki / block_size;
-            let in_blk = ki % block_size;
-            let blob_off = (ni * k_blocks + seq_blk) * blob_bytes;
-            let q = unpack_nbits(&b_bytes[blob_off..blob_off + blob_bytes], in_blk, bits);
-            let grp = g_idx.as_ref().map(|g| g[ki]).unwrap_or(seq_blk);
-            let scale = scales[ni * k_blocks + grp];
-            let zp_val = match &zp {
-                ZpData::Default(d) => *d,
-                ZpData::Unpacked(v) => v[ni * k_blocks + grp],
-                ZpData::Packed { bytes, row_bytes } => {
-                    unpack_nbits(&bytes[ni * *row_bytes..(ni + 1) * *row_bytes], grp, bits)
-                }
-            };
-            w_nk.push((q - zp_val) * scale);
+    // Dequantize + multiply. For decode / small-M without `g_idx`, avoid materializing an [N, K]
+    // f32 matrix by accumulating dot products directly per output column in parallel.
+    let out_dtype = a.dtype();
+    let a_dims = a.dims();
+    if a_dims.is_empty() || *a_dims.last().unwrap() != k {
+        bail!("MatMulNBits input A shape {a_dims:?} incompatible with K={k}");
+    }
+    let m = a.elem_count() / k;
+
+    #[inline]
+    fn read_zp_block(zp: &ZpData, ni: usize, grp: usize, k_blocks: usize, bits: usize) -> f32 {
+        match zp {
+            ZpData::Default(d) => *d,
+            ZpData::Unpacked(v) => v[ni * k_blocks + grp],
+            ZpData::Packed { bytes, row_bytes } => {
+                unpack_nbits(&bytes[ni * *row_bytes..(ni + 1) * *row_bytes], grp, bits)
+            }
         }
     }
-    let out_dtype = a.dtype();
-    let w_t = Tensor::from_vec(w_nk, (n, k), a.device())?.t()?;
-    let mut out = a.to_dtype(DType::F32)?.broadcast_matmul(&w_t)?;
+
+    let mut out = if m <= 8 && g_idx.is_none() {
+        let a_f32 = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let compute_col = |ni: usize| -> Vec<f32> {
+            let mut col_accs = vec![0.0f32; m];
+            for seq_blk in 0..k_blocks {
+                let k_start = seq_blk * block_size;
+                let k_len = (k - k_start).min(block_size);
+                let scale = scales[ni * k_blocks + seq_blk];
+                let zp_val = read_zp_block(&zp, ni, seq_blk, k_blocks, bits);
+                let blob_off = (ni * k_blocks + seq_blk) * blob_bytes;
+                let blob = &b_bytes[blob_off..blob_off + blob_bytes];
+                if bits == 4 {
+                    let pairs = k_len / 2;
+                    for (p, &byte) in blob.iter().enumerate().take(pairs) {
+                        let w0 = ((byte & 0x0f) as f32 - zp_val) * scale;
+                        let w1 = (((byte >> 4) & 0x0f) as f32 - zp_val) * scale;
+                        let kk = k_start + p * 2;
+                        for mi in 0..m {
+                            let row = &a_f32[mi * k..mi * k + k];
+                            col_accs[mi] += row[kk] * w0 + row[kk + 1] * w1;
+                        }
+                    }
+                    if k_len % 2 == 1 {
+                        let byte = blob[pairs];
+                        let w0 = ((byte & 0x0f) as f32 - zp_val) * scale;
+                        let kk = k_start + pairs * 2;
+                        for mi in 0..m {
+                            col_accs[mi] += a_f32[mi * k + kk] * w0;
+                        }
+                    }
+                } else if bits == 8 {
+                    for (j, &byte) in blob.iter().take(k_len).enumerate() {
+                        let w = (byte as f32 - zp_val) * scale;
+                        let kk = k_start + j;
+                        for mi in 0..m {
+                            col_accs[mi] += a_f32[mi * k + kk] * w;
+                        }
+                    }
+                } else {
+                    for j in 0..k_len {
+                        let q = unpack_nbits(blob, j, bits);
+                        let w = (q - zp_val) * scale;
+                        let kk = k_start + j;
+                        for mi in 0..m {
+                            col_accs[mi] += a_f32[mi * k + kk] * w;
+                        }
+                    }
+                }
+            }
+            col_accs
+        };
+
+        let cols: Vec<Vec<f32>> = if n * k >= 16384 {
+            (0..n).into_par_iter().map(compute_col).collect()
+        } else {
+            (0..n).map(compute_col).collect()
+        };
+        let mut out_vec = vec![0.0f32; m * n];
+        for (ni, col) in cols.into_iter().enumerate() {
+            for mi in 0..m {
+                out_vec[mi * n + ni] = col[mi];
+            }
+        }
+        let mut out_shape = a_dims[..a_dims.len() - 1].to_vec();
+        out_shape.push(n);
+        Tensor::from_vec(out_vec, out_shape.as_slice(), a.device())?
+    } else {
+        let dequant_row = |ni: usize| -> Vec<f32> {
+            let mut row = Vec::with_capacity(k);
+            for seq_blk in 0..k_blocks {
+                let k_start = seq_blk * block_size;
+                let k_len = (k - k_start).min(block_size);
+                let blob_off = (ni * k_blocks + seq_blk) * blob_bytes;
+                let blob = &b_bytes[blob_off..blob_off + blob_bytes];
+                if let Some(gi) = g_idx.as_ref() {
+                    for j in 0..k_len {
+                        let ki = k_start + j;
+                        let q = unpack_nbits(blob, j, bits);
+                        let grp = gi[ki];
+                        let scale = scales[ni * k_blocks + grp];
+                        let zp_val = read_zp_block(&zp, ni, grp, k_blocks, bits);
+                        row.push((q - zp_val) * scale);
+                    }
+                } else {
+                    let scale = scales[ni * k_blocks + seq_blk];
+                    let zp_val = read_zp_block(&zp, ni, seq_blk, k_blocks, bits);
+                    if bits == 4 {
+                        let pairs = k_len / 2;
+                        for &byte in blob.iter().take(pairs) {
+                            row.push(((byte & 0x0f) as f32 - zp_val) * scale);
+                            row.push((((byte >> 4) & 0x0f) as f32 - zp_val) * scale);
+                        }
+                        if k_len % 2 == 1 {
+                            row.push(((blob[pairs] & 0x0f) as f32 - zp_val) * scale);
+                        }
+                    } else if bits == 8 {
+                        for &byte in blob.iter().take(k_len) {
+                            row.push((byte as f32 - zp_val) * scale);
+                        }
+                    } else {
+                        for j in 0..k_len {
+                            let q = unpack_nbits(blob, j, bits);
+                            row.push((q - zp_val) * scale);
+                        }
+                    }
+                }
+            }
+            row
+        };
+        let rows: Vec<Vec<f32>> = if n * k >= 16384 {
+            (0..n).into_par_iter().map(dequant_row).collect()
+        } else {
+            (0..n).map(dequant_row).collect()
+        };
+        let mut w_nk = Vec::with_capacity(n * k);
+        for r in rows {
+            w_nk.extend_from_slice(&r);
+        }
+        let w_t = Tensor::from_vec(w_nk, (n, k), a.device())?.t()?;
+        a.to_dtype(DType::F32)?.broadcast_matmul(&w_t)?
+    };
     if let Some(bias_name) = node.input.get(5).filter(|s| !s.is_empty()) {
         let bias = values
             .get(bias_name)
@@ -797,17 +951,236 @@ pub fn eval_matmul_nbits(
     out.to_dtype(out_dtype)
 }
 
+/// Evaluate `com.microsoft::MultiHeadAttention`.
+pub fn eval_multi_head_attention(
+    node: &onnx::NodeProto,
+    values: &HashMap<String, Value>,
+) -> Result<Vec<Value>> {
+    let q_in = values
+        .get(&node.input[0])
+        .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing query for {}", node.name)))?
+        .tensor()?;
+    let num_heads = *get_attr::<i64>(node, "num_heads")? as usize;
+    if num_heads == 0 {
+        bail!("MultiHeadAttention num_heads must be > 0");
+    }
+    let unidirectional = get_attr_opt::<i64>(node, "unidirectional")?
+        .copied()
+        .unwrap_or(0)
+        != 0;
+    let scale_opt = get_attr_opt::<f32>(node, "scale")?.copied();
+
+    let orig_dt = q_in.dtype();
+    let get_opt_t = |idx: usize| -> Result<Option<&Tensor>> {
+        match node.input.get(idx).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(name) => Ok(Some(
+                values
+                    .get(name)
+                    .ok_or_else(|| {
+                        hanzo_ml::Error::Msg(format!("missing input {name} for {}", node.name))
+                    })?
+                    .tensor()?,
+            )),
+        }
+    };
+
+    let k_in = get_opt_t(1)?;
+    let v_in = get_opt_t(2)?;
+    let bias_in = get_opt_t(3)?;
+    let key_pad_mask = get_opt_t(4)?;
+    let attn_mask = get_opt_t(5)?;
+    let past_k = get_opt_t(6)?;
+    let past_v = get_opt_t(7)?;
+
+    let (mut q, mut k, mut v, b_sz, sq, q_hidden) = match (q_in.dims(), k_in, v_in) {
+        ([b, s, h3], None, None) => {
+            // Packed QKV: [B, S, 3 * H]
+            let hidden = h3 / 3;
+            let chunks = q_in.to_dtype(DType::F32)?.chunk(3, 2)?;
+            (
+                chunks[0].clone(),
+                chunks[1].clone(),
+                chunks[2].clone(),
+                *b,
+                *s,
+                hidden,
+            )
+        }
+        ([b, s, h], Some(kt), Some(vt)) if kt.rank() == 3 && vt.rank() == 3 => (
+            q_in.to_dtype(DType::F32)?,
+            kt.to_dtype(DType::F32)?,
+            vt.to_dtype(DType::F32)?,
+            *b,
+            *s,
+            *h,
+        ),
+        ([b, nh, s, hd], Some(kt), Some(vt)) if kt.rank() == 4 && vt.rank() == 4 => {
+            // 4D [B, num_heads, S, head_dim]
+            if *nh != num_heads {
+                bail!("MultiHeadAttention 4D num_heads mismatch {nh} vs {num_heads}");
+            }
+            let q4 = q_in.to_dtype(DType::F32)?;
+            let k4 = kt.to_dtype(DType::F32)?;
+            let v4 = vt.to_dtype(DType::F32)?;
+            let hidden = nh * hd;
+            let q3 = q4.transpose(1, 2)?.reshape((*b, *s, hidden))?;
+            let ks = kt.dim(2)?;
+            let khid = kt.dim(1)? * kt.dim(3)?;
+            let k3 = k4.transpose(1, 2)?.reshape((*b, ks, khid))?;
+            let vs = vt.dim(2)?;
+            let vhid = vt.dim(1)? * vt.dim(3)?;
+            let v3 = v4.transpose(1, 2)?.reshape((*b, vs, vhid))?;
+            (q3, k3, v3, *b, *s, hidden)
+        }
+        ([b, s, h], Some(kt), None) if kt.rank() == 4 => {
+            // Packed KV in k_in: [B, S_k, num_heads, 2, head_dim] or similar
+            bail!(
+                "MultiHeadAttention unsupported packed KV shape {:?} with missing V in {}",
+                kt.dims(),
+                node.name
+            );
+        }
+        other => bail!("MultiHeadAttention unsupported input shapes {other:?}"),
+    };
+
+    if let Some(bias) = bias_in {
+        let bf = bias.to_dtype(DType::F32)?.flatten_all()?;
+        let kh = k.dim(2)?;
+        let vh = v.dim(2)?;
+        if bf.elem_count() == q_hidden + kh + vh {
+            q = q.broadcast_add(&bf.narrow(0, 0, q_hidden)?)?;
+            k = k.broadcast_add(&bf.narrow(0, q_hidden, kh)?)?;
+            v = v.broadcast_add(&bf.narrow(0, q_hidden + kh, vh)?)?;
+        } else if bf.elem_count() == q_hidden {
+            q = q.broadcast_add(&bf)?;
+        } else {
+            bail!(
+                "MultiHeadAttention bias len {} incompatible with Q({q_hidden})/K({kh})/V({vh})",
+                bf.elem_count()
+            );
+        }
+    }
+
+    let head_dim = q_hidden / num_heads;
+    let v_hidden = v.dim(2)?;
+    let v_head_dim = v_hidden / num_heads;
+    let sk = k.dim(1)?;
+
+    let q4 = q
+        .reshape((b_sz, sq, num_heads, head_dim))?
+        .transpose(1, 2)?
+        .contiguous()?;
+    let mut k4 = k
+        .reshape((b_sz, sk, num_heads, head_dim))?
+        .transpose(1, 2)?
+        .contiguous()?;
+    let mut v4 = v
+        .reshape((b_sz, sk, num_heads, v_head_dim))?
+        .transpose(1, 2)?
+        .contiguous()?;
+
+    if let (Some(pk), Some(pv)) = (past_k, past_v) {
+        k4 = Tensor::cat(&[&pk.to_dtype(DType::F32)?, &k4], 2)?;
+        v4 = Tensor::cat(&[&pv.to_dtype(DType::F32)?, &v4], 2)?;
+    }
+
+    let total_sk = k4.dim(2)?;
+    let scale = scale_opt.unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt()) as f64;
+    let mut scores = (q4.matmul(&k4.transpose(2, 3)?.contiguous()?)? * scale)?;
+
+    if unidirectional && sq > 1 {
+        let mut mask = vec![0.0f32; sq * total_sk];
+        let offset = total_sk.saturating_sub(sq);
+        for qi in 0..sq {
+            for ki in (qi + offset + 1)..total_sk {
+                mask[qi * total_sk + ki] = f32::NEG_INFINITY;
+            }
+        }
+        let cm = Tensor::from_vec(mask, (1, 1, sq, total_sk), q_in.device())?;
+        scores = scores.broadcast_add(&cm)?;
+    }
+
+    if let Some(kpm) = key_pad_mask {
+        let m_f = if kpm.dtype() == DType::U8 {
+            let zero = kpm.zeros_like()?;
+            let is_zero = kpm.eq(&zero)?.to_dtype(DType::F32)?;
+            (is_zero * -1e9)?
+        } else {
+            let kv_f = kpm.to_dtype(DType::F32)?;
+            let zero = kv_f.zeros_like()?;
+            let is_zero = kv_f.eq(&zero)?.to_dtype(DType::F32)?;
+            (is_zero * -1e9)?
+        };
+        let reshaped = match kpm.rank() {
+            2 => m_f.reshape((kpm.dim(0)?, 1, 1, kpm.dim(1)?))?,
+            _ => m_f,
+        };
+        scores = scores.broadcast_add(&reshaped)?;
+    }
+
+    if let Some(am) = attn_mask {
+        let mask_t = match am.dims() {
+            [b, s_q, s_k] if *b == b_sz => am.unsqueeze(1)?,
+            [b, nh, s_q, s_k] if *b == b_sz && (*nh == 1 || *nh == num_heads) => am.clone(),
+            [s_q, s_k] => am.reshape((1, 1, *s_q, *s_k))?,
+            [s_k] => am.reshape((1, 1, 1, *s_k))?,
+            _ => am.clone(),
+        };
+        let additive = if mask_t.dtype() == DType::U8 {
+            let zero = mask_t.zeros_like()?;
+            let masked = mask_t.eq(&zero)?.to_dtype(DType::F32)?;
+            (masked * -1e9)?
+        } else {
+            mask_t.to_dtype(DType::F32)?
+        };
+        scores = scores.broadcast_add(&additive)?;
+    }
+
+    let probs = hanzo_nn::ops::softmax_last_dim(&scores)?;
+    let ctx = probs.matmul(&v4)?;
+    let out = ctx
+        .transpose(1, 2)?
+        .contiguous()?
+        .reshape((b_sz, sq, v_hidden))?
+        .to_dtype(orig_dt)?;
+
+    let mut outs = vec![Value::Tensor(out)];
+    if node.output.get(1).is_some_and(|s| !s.is_empty()) {
+        outs.push(Value::Tensor(k4.to_dtype(orig_dt)?));
+    }
+    if node.output.get(2).is_some_and(|s| !s.is_empty()) {
+        outs.push(Value::Tensor(v4.to_dtype(orig_dt)?));
+    }
+    Ok(outs)
+}
+
 /// Dispatch operators in the `com.microsoft` domain.
 pub fn eval_microsoft(
     node: &onnx::NodeProto,
     values: &HashMap<String, Value>,
     quant_tensors: &HashMap<String, RawQuantTensor>,
 ) -> Result<Vec<Value>> {
-    let out = match node.op_type.as_str() {
-        "GatherBlockQuantized" => eval_gather_block_quantized(node, values, quant_tensors)?,
-        "MatMulNBits" => eval_matmul_nbits(node, values, quant_tensors)?,
-        "DequantizeLinear" => eval_dequantize_linear(node, values, quant_tensors)?,
-        other => bail!("unsupported com.microsoft op_type {other} for op {}", node.name),
-    };
-    Ok(vec![Value::Tensor(out)])
+    match node.op_type.as_str() {
+        "GatherBlockQuantized" => Ok(vec![Value::Tensor(eval_gather_block_quantized(
+            node,
+            values,
+            quant_tensors,
+        )?)]),
+        "MatMulNBits" => Ok(vec![Value::Tensor(eval_matmul_nbits(
+            node,
+            values,
+            quant_tensors,
+        )?)]),
+        "DequantizeLinear" => Ok(vec![Value::Tensor(eval_dequantize_linear(
+            node,
+            values,
+            quant_tensors,
+        )?)]),
+        "MultiHeadAttention" => eval_multi_head_attention(node, values),
+        other => bail!(
+            "unsupported com.microsoft op_type {other} for op {}",
+            node.name
+        ),
+    }
 }

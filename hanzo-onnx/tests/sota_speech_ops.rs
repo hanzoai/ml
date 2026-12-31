@@ -122,20 +122,14 @@ fn test_cast_int64_to_cumsum_large_indices_and_modes() -> Result<()> {
     assert_eq!(inc.dtype(), DType::I64);
     assert_eq!(
         inc.to_vec2::<i64>()?,
-        vec![
-            vec![base, base + 1, base + 3],
-            vec![3, base + 13, base + 9],
-        ]
+        vec![vec![base, base + 1, base + 3], vec![3, base + 13, base + 9],]
     );
 
     let exc_rev = out["exc_rev"].tensor()?;
     assert_eq!(exc_rev.dtype(), DType::I64);
     assert_eq!(
         exc_rev.to_vec2::<i64>()?,
-        vec![
-            vec![3, 2, 0],
-            vec![base + 6, -4, 0],
-        ]
+        vec![vec![3, 2, 0], vec![base + 6, -4, 0],]
     );
     Ok(())
 }
@@ -185,11 +179,26 @@ fn test_reduce_and_gather_int32_int64_handling() -> Result<()> {
             },
         ],
         output: vec![
-            ValueInfoProto { name: "rsum".into(), ..Default::default() },
-            ValueInfoProto { name: "rmean".into(), ..Default::default() },
-            ValueInfoProto { name: "rmax".into(), ..Default::default() },
-            ValueInfoProto { name: "rmin".into(), ..Default::default() },
-            ValueInfoProto { name: "gathered".into(), ..Default::default() },
+            ValueInfoProto {
+                name: "rsum".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "rmean".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "rmax".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "rmin".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "gathered".into(),
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
@@ -203,8 +212,14 @@ fn test_reduce_and_gather_int32_int64_handling() -> Result<()> {
 
     assert_eq!(out["rsum"].tensor()?.to_vec1::<i32>()?, vec![60, 150]);
     assert_eq!(out["rmean"].tensor()?.to_vec1::<i32>()?, vec![20, 50]);
-    assert_eq!(out["rmax"].tensor()?.to_vec2::<i32>()?, vec![vec![30], vec![60]]);
-    assert_eq!(out["rmin"].tensor()?.to_vec2::<i32>()?, vec![vec![10], vec![40]]);
+    assert_eq!(
+        out["rmax"].tensor()?.to_vec2::<i32>()?,
+        vec![vec![30], vec![60]]
+    );
+    assert_eq!(
+        out["rmin"].tensor()?.to_vec2::<i32>()?,
+        vec![vec![10], vec![40]]
+    );
     assert_eq!(
         out["gathered"].tensor()?.to_vec3::<i32>()?,
         vec![vec![vec![30, 10]], vec![vec![60, 40]]]
@@ -234,10 +249,7 @@ fn test_gather_block_quantized_uint4_and_int8_with_zero_points() -> Result<()> {
         .iter()
         .map(|&v| v as u8)
         .collect();
-    let zp_i8: Vec<u8> = [-2i8, 0, 2, 4, -1, 1]
-        .iter()
-        .map(|&v| v as u8)
-        .collect();
+    let zp_i8: Vec<u8> = [-2i8, 0, 2, 4, -1, 1].iter().map(|&v| v as u8).collect();
 
     let graph = GraphProto {
         initializer: vec![
@@ -313,15 +325,24 @@ fn test_gather_block_quantized_uint4_and_int8_with_zero_points() -> Result<()> {
             },
         ],
         output: vec![
-            ValueInfoProto { name: "out_u4".into(), ..Default::default() },
-            ValueInfoProto { name: "out_i8".into(), ..Default::default() },
+            ValueInfoProto {
+                name: "out_u4".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "out_i8".into(),
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
 
     // idx [-1, 0] -> row 2, row 0
     let idx = Tensor::from_vec(vec![-1i64, 0], (1, 2), &Device::Cpu)?;
-    let out = simple_eval(&model_with_graph(graph), HashMap::from([("idx".into(), idx)]))?;
+    let out = simple_eval(
+        &model_with_graph(graph),
+        HashMap::from([("idx".into(), idx)]),
+    )?;
 
     let out_u4 = out["out_u4"].tensor()?;
     assert_eq!(out_u4.dtype(), DType::F16);
@@ -425,9 +446,18 @@ fn test_gather_block_quantized_u8_packed_int4_and_matmul_nbits_and_dequant() -> 
             },
         ],
         output: vec![
-            ValueInfoProto { name: "gbq_u8".into(), ..Default::default() },
-            ValueInfoProto { name: "mm_out".into(), ..Default::default() },
-            ValueInfoProto { name: "dq_out".into(), ..Default::default() },
+            ValueInfoProto {
+                name: "gbq_u8".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "mm_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "dq_out".into(),
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
@@ -464,5 +494,374 @@ fn test_gather_block_quantized_u8_packed_int4_and_matmul_nbits_and_dequant() -> 
 
     // Silence unused helper warning cleanly by exercising `ints_attr` in ReduceSum opset-11 style check.
     let _ = ints_attr("axes", vec![-1]);
+    Ok(())
+}
+
+#[test]
+fn test_sota_speech_extended_ops_and_external_data() -> Result<()> {
+    use hanzo_onnx::onnx::StringStringEntryProto;
+    use hanzo_onnx::read_file;
+    use std::io::Write;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hanzo_onnx_ext_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let data_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut df = std::fs::File::create(tmp_dir.join("weights.onnx_data"))?;
+    df.write_all(&data_bytes)?;
+    drop(df);
+
+    // Test external_data loading + LayerNormalization + ConvTranspose 1D + AveragePool 1D ceil_mode + STFT + MultiHeadAttention + Mod + NonZero + ReduceProd + Elu + Softplus + IsNaN + Round + Reciprocal + Resize 1D + Pad constant(3 inputs)
+    let ext_init = TensorProto {
+        name: "ext_scale".into(),
+        data_type: DataType::Float as i32,
+        dims: vec![4],
+        data_location: 1, // EXTERNAL
+        external_data: vec![
+            StringStringEntryProto {
+                key: "location".into(),
+                value: "weights.onnx_data".into(),
+            },
+            StringStringEntryProto {
+                key: "offset".into(),
+                value: "0".into(),
+            },
+            StringStringEntryProto {
+                key: "length".into(),
+                value: "16".into(),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let model = model_with_graph(GraphProto {
+        initializer: vec![
+            ext_init,
+            TensorProto {
+                name: "ln_bias".into(),
+                data_type: DataType::Float as i32,
+                dims: vec![4],
+                float_data: vec![0.5, 0.5, 0.5, 0.5],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "ct_w".into(),
+                data_type: DataType::Float as i32,
+                dims: vec![1, 1, 2],
+                float_data: vec![1.0, 2.0],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "mod_div".into(),
+                data_type: DataType::Int64 as i32,
+                dims: vec![3],
+                int64_data: vec![3, 3, 3],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "mod_in".into(),
+                data_type: DataType::Int64 as i32,
+                dims: vec![3],
+                int64_data: vec![-1, 4, 7],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "pads_1d".into(),
+                data_type: DataType::Int64 as i32,
+                dims: vec![6],
+                int64_data: vec![0, 0, 1, 0, 0, 1],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "pad_val".into(),
+                data_type: DataType::Float as i32,
+                dims: vec![],
+                float_data: vec![9.0],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "stft_step".into(),
+                data_type: DataType::Int64 as i32,
+                dims: vec![],
+                int64_data: vec![2],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "stft_len".into(),
+                data_type: DataType::Int64 as i32,
+                dims: vec![],
+                int64_data: vec![4],
+                ..Default::default()
+            },
+            TensorProto {
+                name: "resize_sizes".into(),
+                data_type: DataType::Int64 as i32,
+                dims: vec![3],
+                int64_data: vec![1, 1, 4],
+                ..Default::default()
+            },
+        ],
+        node: vec![
+            NodeProto {
+                op_type: "LayerNormalization".into(),
+                input: vec!["x".into(), "ext_scale".into(), "ln_bias".into()],
+                output: vec!["ln_out".into()],
+                attribute: vec![int_attr("axis", -1)],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "ConvTranspose".into(),
+                input: vec!["c_in".into(), "ct_w".into()],
+                output: vec!["ct_out".into()],
+                attribute: vec![ints_attr("strides", vec![2]), ints_attr("pads", vec![0, 0])],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "AveragePool".into(),
+                input: vec!["pool_in".into()],
+                output: vec!["pool_out".into()],
+                attribute: vec![
+                    ints_attr("kernel_shape", vec![2]),
+                    ints_attr("strides", vec![2]),
+                    int_attr("ceil_mode", 1),
+                    int_attr("count_include_pad", 1),
+                ],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Mod".into(),
+                input: vec!["mod_in".into(), "mod_div".into()],
+                output: vec!["mod_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Pad".into(),
+                input: vec!["c_in".into(), "pads_1d".into(), "pad_val".into()],
+                output: vec!["pad_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Resize".into(),
+                input: vec!["c_in".into(), "".into(), "".into(), "resize_sizes".into()],
+                output: vec!["resize_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "STFT".into(),
+                input: vec![
+                    "sig".into(),
+                    "stft_step".into(),
+                    "".into(),
+                    "stft_len".into(),
+                ],
+                output: vec!["stft_out".into()],
+                attribute: vec![int_attr("onesided", 1)],
+                ..Default::default()
+            },
+            NodeProto {
+                domain: "com.microsoft".into(),
+                op_type: "MultiHeadAttention".into(),
+                input: vec!["qkv".into(), "qkv".into(), "qkv".into()],
+                output: vec!["mha_out".into()],
+                attribute: vec![int_attr("num_heads", 2)],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "NonZero".into(),
+                input: vec!["nz_in".into()],
+                output: vec!["nz_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "ReduceProd".into(),
+                input: vec!["nz_in".into()],
+                output: vec!["rprod_out".into()],
+                attribute: vec![int_attr("keepdims", 0)],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Softplus".into(),
+                input: vec!["c_in".into()],
+                output: vec!["sp_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Elu".into(),
+                input: vec!["c_in".into()],
+                output: vec!["elu_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Round".into(),
+                input: vec!["c_in".into()],
+                output: vec!["round_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "Reciprocal".into(),
+                input: vec!["c_in".into()],
+                output: vec!["recip_out".into()],
+                ..Default::default()
+            },
+            NodeProto {
+                op_type: "IsNaN".into(),
+                input: vec!["nan_in".into()],
+                output: vec!["nan_out".into()],
+                ..Default::default()
+            },
+        ],
+        output: vec![
+            ValueInfoProto {
+                name: "ln_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "ct_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "pool_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "mod_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "pad_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "resize_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "stft_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "mha_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "nz_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "rprod_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "sp_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "elu_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "round_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "recip_out".into(),
+                ..Default::default()
+            },
+            ValueInfoProto {
+                name: "nan_out".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    use prost::Message;
+    let model_path = tmp_dir.join("test_ext.onnx");
+    std::fs::write(&model_path, model.encode_to_vec())?;
+    let loaded = read_file(&model_path)?;
+    std::fs::remove_dir_all(&tmp_dir)?;
+
+    let out = simple_eval(
+        &loaded,
+        HashMap::from([
+            (
+                "x".into(),
+                Tensor::from_vec(vec![0.0f32, 1.0, 2.0, 3.0], (1, 4), &Device::Cpu)?,
+            ),
+            (
+                "c_in".into(),
+                Tensor::from_vec(vec![1.0f32, 2.0], (1, 1, 2), &Device::Cpu)?,
+            ),
+            (
+                "pool_in".into(),
+                Tensor::from_vec(vec![2.0f32, 4.0, 6.0], (1, 1, 3), &Device::Cpu)?,
+            ),
+            (
+                "sig".into(),
+                Tensor::from_vec(vec![1.0f32, 0.0, -1.0, 0.0], (1, 4), &Device::Cpu)?,
+            ),
+            (
+                "qkv".into(),
+                Tensor::from_vec(vec![1.0f32, 0.0, 0.0, 1.0], (1, 1, 4), &Device::Cpu)?,
+            ),
+            (
+                "nz_in".into(),
+                Tensor::from_vec(vec![0i64, 2, 0, 3], (2, 2), &Device::Cpu)?,
+            ),
+            (
+                "nan_in".into(),
+                Tensor::from_vec(vec![1.0f32, f32::NAN], (2,), &Device::Cpu)?,
+            ),
+        ]),
+    )?;
+
+    assert_eq!(
+        out["ct_out"].tensor()?.to_vec3::<f32>()?,
+        vec![vec![vec![1.0, 2.0, 2.0, 4.0]]]
+    );
+    assert_eq!(
+        out["pool_out"].tensor()?.to_vec3::<f32>()?,
+        vec![vec![vec![3.0, 3.0]]]
+    );
+    assert_eq!(out["mod_out"].tensor()?.to_vec1::<i64>()?, vec![2, 1, 1]);
+    assert_eq!(
+        out["pad_out"].tensor()?.to_vec3::<f32>()?,
+        vec![vec![vec![9.0, 1.0, 2.0, 9.0]]]
+    );
+    assert_eq!(
+        out["resize_out"].tensor()?.to_vec3::<f32>()?,
+        vec![vec![vec![1.0, 1.0, 2.0, 2.0]]]
+    );
+    assert_eq!(out["stft_out"].tensor()?.dims(), &[1, 1, 3, 2]);
+    // DFT of [1, 0, -1, 0]: bin 0 = 0+0i, bin 1 = 2+0i, bin 2 = 0+0i
+    let stft_v = out["stft_out"].tensor()?.flatten_all()?.to_vec1::<f32>()?;
+    assert!((stft_v[2] - 2.0).abs() < 1e-5);
+    assert_eq!(out["mha_out"].tensor()?.dims(), &[1, 1, 4]);
+    assert_eq!(
+        out["nz_out"].tensor()?.to_vec2::<i64>()?,
+        vec![vec![0, 1], vec![1, 1]]
+    );
+    assert_eq!(out["rprod_out"].tensor()?.to_vec0::<i64>()?, 0);
+    assert_eq!(
+        out["round_out"].tensor()?.to_vec3::<f32>()?,
+        vec![vec![vec![1.0, 2.0]]]
+    );
+    assert_eq!(
+        out["recip_out"].tensor()?.to_vec3::<f32>()?,
+        vec![vec![vec![1.0, 0.5]]]
+    );
+    assert_eq!(out["nan_out"].tensor()?.to_vec1::<u8>()?, vec![0, 1]);
+    assert_eq!(out["sp_out"].tensor()?.dims(), &[1, 1, 2]);
+    assert_eq!(out["elu_out"].tensor()?.dims(), &[1, 1, 2]);
+    assert_eq!(out["ln_out"].tensor()?.dims(), &[1, 4]);
     Ok(())
 }

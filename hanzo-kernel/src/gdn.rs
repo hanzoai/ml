@@ -254,7 +254,11 @@ pub fn gdn_gating_run<R: Runtime>(
 /// Launch descriptor for GDN recurrence kernels (`gdn_scan` / `gdn_scan_lanes`).
 pub fn gdn_spec(block: u32, lanes: usize) -> crate::target::LaunchSpec {
     let mut spec = crate::target::LaunchSpec::new_1d(
-        if lanes > 1 { "gdn_scan_lanes" } else { "gdn_scan" },
+        if lanes > 1 {
+            "gdn_scan_lanes"
+        } else {
+            "gdn_scan"
+        },
         block,
         0,
     );
@@ -269,12 +273,14 @@ pub fn gdn_validate(
     lanes: usize,
 ) -> Result<(), crate::target::LaunchValidationError> {
     if lanes > 1 && lanes as u32 > profile.subgroup.min_width {
-        return Err(crate::target::LaunchValidationError::IncompatiblePlaneWidth {
-            kernel: "gdn_scan_lanes",
-            required: lanes as u32,
-            supported_min: profile.subgroup.min_width,
-            supported_max: profile.subgroup.max_width,
-        });
+        return Err(
+            crate::target::LaunchValidationError::IncompatiblePlaneWidth {
+                kernel: "gdn_scan_lanes",
+                required: lanes as u32,
+                supported_min: profile.subgroup.min_width,
+                supported_max: profile.subgroup.max_width,
+            },
+        );
     }
     profile.validate_launch(&gdn_spec(block, lanes))
 }

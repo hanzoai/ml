@@ -31,7 +31,7 @@ fn run(dev: &Device, w0: &Tensor, c: &Tensor, steps: usize, scale: f64) -> Resul
     for _ in 0..steps {
         let loss = (w.as_tensor().sqr()? * &c)?.sum_all()?;
         let grads = loss.backward()?;
-        norm = grad_norm(&grads, &[w.clone()])?;
+        norm = grad_norm(&grads, std::slice::from_ref(&w))?;
         opt.step_scaled(&grads, scale)?;
     }
     Ok((w.as_tensor().flatten_all()?.to_vec1::<f32>()?, norm))

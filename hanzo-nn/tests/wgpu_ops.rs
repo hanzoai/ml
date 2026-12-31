@@ -81,17 +81,23 @@ fn wgpu_metal_cpu_nn_lowering_parity() -> Result<()> {
 
         // GQA SDPA parity: q [1, 4, 2, 32], k/v [1, 2, 2, 32]
         let q_cpu = Tensor::from_vec(
-            (0..(4 * 2 * 32)).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect::<Vec<_>>(),
+            (0..(4 * 2 * 32))
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+                .collect::<Vec<_>>(),
             (1, 4, 2, 32),
             &cpu,
         )?;
         let k_cpu = Tensor::from_vec(
-            (0..(2 * 2 * 32)).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect::<Vec<_>>(),
+            (0..(2 * 2 * 32))
+                .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+                .collect::<Vec<_>>(),
             (1, 2, 2, 32),
             &cpu,
         )?;
         let v_cpu = Tensor::from_vec(
-            (0..(2 * 2 * 32)).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect::<Vec<_>>(),
+            (0..(2 * 2 * 32))
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+                .collect::<Vec<_>>(),
             (1, 2, 2, 32),
             &cpu,
         )?;
@@ -106,7 +112,11 @@ fn wgpu_metal_cpu_nn_lowering_parity() -> Result<()> {
             .repeat((1, 1, 2, 1, 1))?
             .reshape((1, 4, 2, 32))?;
         let scores = (q_cpu.matmul(&k_rep.transpose(2, 3)?)? * (scale as f64))?;
-        let mask = Tensor::from_vec(vec![0.0f32, f32::NEG_INFINITY, 0.0, 0.0], (1, 1, 2, 2), &cpu)?;
+        let mask = Tensor::from_vec(
+            vec![0.0f32, f32::NEG_INFINITY, 0.0, 0.0],
+            (1, 1, 2, 2),
+            &cpu,
+        )?;
         let probs = hanzo_nn::ops::softmax_last_dim(&scores.broadcast_add(&mask)?)?;
         let sdpa_ref = probs.matmul(&v_rep)?.flatten_all()?.to_vec1::<f32>()?;
 
@@ -157,6 +167,111 @@ fn wgpu_metal_cpu_nn_lowering_parity() -> Result<()> {
         .flatten_all()?
         .to_vec1::<f32>()?;
         assert_close(&rt_m, &rope_thd_ref, 1e-5, "metal rope_thd");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn wgpu_metal_cpu_nn_throughput_bench() -> Result<()> {
+    use std::time::Instant;
+
+    let cpu = Device::Cpu;
+    let warmup = 2usize;
+    let iters = 10usize;
+
+    let bench_device = |tag: &str, dev: &Device| -> Result<()> {
+        // 1) LayerNorm: [256, 1024]
+        let x = Tensor::randn(0.0f32, 1.0, (256, 1024), dev)?;
+        let a = Tensor::ones((1024,), hanzo_ml::DType::F32, dev)?;
+        let b = Tensor::zeros((1024,), hanzo_ml::DType::F32, dev)?;
+        for _ in 0..warmup {
+            let _ = hanzo_nn::ops::layer_norm(&x, &a, &b, 1e-5)?;
+        }
+        dev.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = hanzo_nn::ops::layer_norm(&x, &a, &b, 1e-5)?;
+        }
+        dev.synchronize()?;
+        let ln_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 2) RoPE interleaved & THD: [1, 16, 256, 64]
+        let src = Tensor::randn(0.0f32, 1.0, (1, 16, 256, 64), dev)?;
+        let cos = Tensor::ones((256, 32), hanzo_ml::DType::F32, dev)?;
+        let sin = Tensor::zeros((256, 32), hanzo_ml::DType::F32, dev)?;
+        for _ in 0..warmup {
+            let _ = hanzo_nn::rotary_emb::rope_i(&src, &cos, &sin)?;
+        }
+        dev.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = hanzo_nn::rotary_emb::rope_i(&src, &cos, &sin)?;
+        }
+        dev.synchronize()?;
+        let ri_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let src_thd = Tensor::randn(0.0f32, 1.0, (1, 256, 16, 64), dev)?;
+        for _ in 0..warmup {
+            let _ = hanzo_nn::rotary_emb::rope_thd(&src_thd, &cos, &sin)?;
+        }
+        dev.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = hanzo_nn::rotary_emb::rope_thd(&src_thd, &cos, &sin)?;
+        }
+        dev.synchronize()?;
+        let rthd_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 3) GQA causal SDPA: q [1, 16, 256, 64], k/v [1, 4, 256, 64]
+        let q = Tensor::randn(0.0f32, 1.0, (1, 16, 256, 64), dev)?;
+        let k = Tensor::randn(0.0f32, 1.0, (1, 4, 256, 64), dev)?;
+        let v = Tensor::randn(0.0f32, 1.0, (1, 4, 256, 64), dev)?;
+        let scale = 1.0f32 / 8.0f32;
+        let run_sdpa = || -> Result<Tensor> {
+            if matches!(dev, Device::Cpu) {
+                let k_rep = k
+                    .unsqueeze(2)?
+                    .repeat((1, 1, 4, 1, 1))?
+                    .reshape((1, 16, 256, 64))?;
+                let v_rep = v
+                    .unsqueeze(2)?
+                    .repeat((1, 1, 4, 1, 1))?
+                    .reshape((1, 16, 256, 64))?;
+                let scores = (q.matmul(&k_rep.transpose(2, 3)?)? * (scale as f64))?;
+                let probs = hanzo_nn::ops::softmax_last_dim(&scores)?;
+                probs.matmul(&v_rep)
+            } else {
+                hanzo_nn::ops::sdpa(&q, &k, &v, None, true, scale, 1.0)
+            }
+        };
+        for _ in 0..warmup {
+            let _ = run_sdpa()?;
+        }
+        dev.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = run_sdpa()?;
+        }
+        dev.synchronize()?;
+        let sdpa_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        eprintln!(
+            "[{tag:<6}] layer_norm(256x1024)={ln_us:8.1} us | rope_i={ri_us:8.1} us | rope_thd={rthd_us:8.1} us | sdpa_gqa(16/4,256x64)={sdpa_us:8.1} us"
+        );
+        Ok(())
+    };
+
+    bench_device("cpu", &cpu)?;
+
+    #[cfg(feature = "metal")]
+    if let Ok(metal_dev) = Device::new_metal(0) {
+        bench_device("metal", &metal_dev)?;
+    }
+
+    #[cfg(feature = "wgpu")]
+    if let Ok(wgpu_dev) = Device::new_wgpu(0) {
+        bench_device("wgpu", &wgpu_dev)?;
     }
 
     Ok(())

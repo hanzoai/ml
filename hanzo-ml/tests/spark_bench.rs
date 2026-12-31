@@ -308,8 +308,8 @@ fn spark_bench() -> hanzo_ml::Result<()> {
     }
 
     println!(
-        "{:<26}  {:>12}  {:>12}  {}",
-        "kernel", "us/call", "GFLOP/s", "note"
+        "{:<26}  {:>12}  {:>12}  note",
+        "kernel", "us/call", "GFLOP/s"
     );
     println!("{}", "-".repeat(72));
     for r in &rows {

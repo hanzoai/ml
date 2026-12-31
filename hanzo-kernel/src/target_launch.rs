@@ -41,7 +41,10 @@ impl LaunchSpec {
 
     /// Total number of invocations per workgroup / cube.
     pub const fn total_threads(&self) -> u32 {
-        self.block.0.saturating_mul(self.block.1).saturating_mul(self.block.2)
+        self.block
+            .0
+            .saturating_mul(self.block.1)
+            .saturating_mul(self.block.2)
     }
 }
 
@@ -134,7 +137,6 @@ impl fmt::Display for LaunchValidationError {
 
 impl std::error::Error for LaunchValidationError {}
 
-
 impl TargetProfile {
     /// Validate a concrete [`LaunchSpec`] against this target's limits and capabilities.
     pub fn validate_launch(&self, spec: &LaunchSpec) -> Result<(), LaunchValidationError> {
@@ -204,7 +206,9 @@ impl TargetProfile {
 
     /// Conservative LDS budget (bytes) for MMQ autotuning on this target.
     pub fn mmq_lds_budget(&self) -> usize {
-        self.memory.safe_shared_memory_bytes.min(OCCUPANCY_LDS_BUDGET_BYTES)
+        self.memory
+            .safe_shared_memory_bytes
+            .min(OCCUPANCY_LDS_BUDGET_BYTES)
     }
 
     /// Choose the largest valid power-of-two `nt` (`>= 32`) for `attn::sdpa_blk` that fits both
@@ -298,7 +302,6 @@ impl TargetProfile {
 }
 
 /// Shared memory bytes used by `attn::sdpa_blk` (`rm[nt] + rl[nt] + sacc[nt * 33]` in `f32`).
-
 #[inline]
 pub const fn sdpa_blk_shared_bytes(nt: usize) -> usize {
     (2 * nt + nt * 33) * std::mem::size_of::<f32>()
@@ -344,4 +347,3 @@ pub const fn flash_attn_shared_bytes(br: usize, bc: usize, head_dim: usize) -> u
     let ovt_f32 = br * head_dim * 4;
     q_f16 + s_f32 + o_f32 + row_f32 + k_f16 + p_f16 + v_f16 + ovt_f32
 }
-

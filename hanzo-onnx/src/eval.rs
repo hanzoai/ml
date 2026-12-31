@@ -157,26 +157,6 @@ impl AttrOwned for Tensor {
                 attr.name
             ),
         };
-
-        let data_type = match DataType::try_from(tensor_proto.data_type) {
-            Ok(value) => value,
-            Err(_) => bail!(
-                "attribute {} of type TENSOR was an invalid data_type number {}",
-                attr.name,
-                tensor_proto.data_type
-            ),
-        };
-
-        let dtype = match dtype(data_type) {
-            Some(value) => value,
-            None => bail!(
-                "attribute {} of type TENSOR has an unsupported data_type {}",
-                attr.name,
-                data_type.as_str_name()
-            ),
-        };
-
-        let mut dims = Vec::with_capacity(tensor_proto.dims.len());
         for dim in &tensor_proto.dims {
             if dim < &0 {
                 bail!(
@@ -184,10 +164,8 @@ impl AttrOwned for Tensor {
                     attr.name
                 )
             }
-            dims.push(*dim as usize)
         }
-
-        Tensor::from_raw_buffer(&tensor_proto.raw_data, dtype, &dims, &Device::Cpu)
+        get_tensor(tensor_proto, &attr.name)
     }
 }
 
@@ -269,25 +247,27 @@ pub fn get_tensor(t: &onnx::TensorProto, name: &str) -> Result<Tensor> {
     let dims: Vec<usize> = t.dims.iter().map(|&x| x as usize).collect();
     match DataType::try_from(t.data_type) {
         Ok(DataType::Int32) => {
-            if t.int32_data.is_empty() {
+            let data: Vec<i64> = if t.int32_data.is_empty() {
                 // `raw_data` is a `Vec<u8>`, whose buffer is aligned for BYTES: casting its
                 // pointer to `*const i32` is undefined behaviour on the three quarters of
                 // allocations that are not 4-byte aligned, and the bytes come from a file.
                 // ONNX writes `raw_data` little-endian, so four bytes at a time is what it
                 // means — and is safe.
-                let data: Vec<i64> = t
-                    .raw_data
+                t.raw_data
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|four| i64::from(i32::from_le_bytes(*four)))
-                    .collect();
-                let len = data.len();
-                Tensor::from_vec(data, len, &Device::Cpu)
+                    .collect()
             } else {
-                let data = t.int32_data.iter().map(|v| *v as i64).collect::<Vec<_>>();
-                Tensor::from_vec(data, t.int32_data.len(), &Device::Cpu)
-            }
+                t.int32_data.iter().map(|v| *v as i64).collect()
+            };
+            let shape: Vec<usize> = if dims.iter().product::<usize>() == data.len() {
+                dims
+            } else {
+                vec![data.len()]
+            };
+            Tensor::from_vec(data, shape.as_slice(), &Device::Cpu)
         }
         Ok(dt) => match dtype(dt) {
             Some(dt) => {
@@ -618,6 +598,14 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 let kernel_shape = get_attr::<[i64]>(node, "kernel_shape")?;
                 let pads = get_attr_opt::<[i64]>(node, "pads")?;
                 let strides = get_attr_opt::<[i64]>(node, "strides")?;
+                let ceil_mode = get_attr_opt::<i64>(node, "ceil_mode")?
+                    .copied()
+                    .unwrap_or(0)
+                    != 0;
+                let count_include_pad = get_attr_opt::<i64>(node, "count_include_pad")?
+                    .copied()
+                    .unwrap_or(0)
+                    != 0;
                 let auto_pad = get_attr_opt::<str>(node, "auto_pad")?;
                 match auto_pad {
                     None | Some("NOTSET") => (),
@@ -628,22 +616,87 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                         bail!("AvgPool with dilation != 1, {dilations:?}")
                     }
                 }
-                if let Some(d) = pads {
-                    if d.iter().any(|&v| v != 0) {
-                        bail!("AvgPool with pads != 0, {pads:?}")
-                    }
-                }
                 let xs = get(&node.input[0])?;
-                let (k1, k2) = match kernel_shape {
-                    [k1, k2] => (*k1 as usize, *k2 as usize),
-                    _ => bail!("only 2d AvgPool is supported, kernel shape {kernel_shape:?}"),
-                };
-                let ys = match strides {
-                    None => xs.avg_pool2d((k1, k2))?,
-                    Some([s1, s2]) => {
-                        xs.avg_pool2d_with_stride((k1, k2), (*s1 as usize, *s2 as usize))?
+                let ys = match kernel_shape {
+                    [k1] => {
+                        let k1 = *k1 as usize;
+                        let s1 = match strides {
+                            None => 1usize,
+                            Some([s]) => *s as usize,
+                            Some(s) => bail!("invalid 1d AvgPool strides {s:?}"),
+                        };
+                        let (p_pre, p_post) = match pads {
+                            None => (0usize, 0usize),
+                            Some([p]) => (*p as usize, *p as usize),
+                            Some([p1, p2]) => (*p1 as usize, *p2 as usize),
+                            Some(p) => bail!("invalid 1d AvgPool pads {p:?}"),
+                        };
+                        let mut x = if p_pre > 0 || p_post > 0 {
+                            xs.pad_with_zeros(2, p_pre, p_post)?
+                        } else {
+                            xs.clone()
+                        };
+                        let l_eff = x.dim(2)?;
+                        let out_l = if ceil_mode {
+                            if l_eff <= k1 {
+                                1
+                            } else {
+                                (l_eff - k1).div_ceil(s1) + 1
+                            }
+                        } else {
+                            if l_eff < k1 {
+                                bail!("AvgPool 1d padded len {l_eff} < kernel {k1}");
+                            }
+                            (l_eff - k1) / s1 + 1
+                        };
+                        let needed = (out_l - 1) * s1 + k1;
+                        let tail_pad = needed.saturating_sub(l_eff);
+                        if tail_pad > 0 {
+                            x = x.pad_with_zeros(2, 0, tail_pad)?;
+                        }
+                        let mut pooled = x
+                            .unsqueeze(3)?
+                            .avg_pool2d_with_stride((k1, 1), (s1, 1))?
+                            .squeeze(3)?;
+                        if !count_include_pad && (p_pre > 0 || p_post > 0 || tail_pad > 0) {
+                            let l_orig = xs.dim(2)?;
+                            let orig_dt = pooled.dtype();
+                            let mut scale_vec = Vec::with_capacity(out_l);
+                            for oi in 0..out_l {
+                                let w_start = oi * s1;
+                                let w_end = w_start + k1;
+                                let valid_start = w_start.max(p_pre);
+                                let valid_end = w_end.min(p_pre + l_orig);
+                                let valid = valid_end.saturating_sub(valid_start).max(1);
+                                scale_vec.push((k1 as f32) / (valid as f32));
+                            }
+                            let sv = Tensor::from_vec(scale_vec, (1, 1, out_l), pooled.device())?
+                                .to_dtype(orig_dt)?;
+                            pooled = pooled.broadcast_mul(&sv)?;
+                        }
+                        pooled
                     }
-                    Some(strides) => bail!("only 2d AvgPool is supported, strides {strides:?}"),
+                    [k1, k2] => {
+                        if let Some(d) = pads {
+                            if d.iter().any(|&v| v != 0) {
+                                bail!("AvgPool 2d with pads != 0, {pads:?}")
+                            }
+                        }
+                        if ceil_mode {
+                            bail!("AvgPool 2d with ceil_mode=1 is not supported");
+                        }
+                        let (k1, k2) = (*k1 as usize, *k2 as usize);
+                        match strides {
+                            None => xs.avg_pool2d((k1, k2))?,
+                            Some([s1, s2]) => {
+                                xs.avg_pool2d_with_stride((k1, k2), (*s1 as usize, *s2 as usize))?
+                            }
+                            Some(strides) => {
+                                bail!("only 1d/2d AvgPool is supported, strides {strides:?}")
+                            }
+                        }
+                    }
+                    _ => bail!("only 1d/2d AvgPool is supported, kernel shape {kernel_shape:?}"),
                 };
                 values.insert(node.output[0].clone(), ys);
             }
@@ -822,8 +875,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                         let flat_idx = indices.flatten_all()?;
                         let gathered = xs.index_select(&flat_idx, axis)?;
                         let xs_dims = xs.dims();
-                        let mut out_dims =
-                            Vec::with_capacity(xs_dims.len() - 1 + idx_dims.len());
+                        let mut out_dims = Vec::with_capacity(xs_dims.len() - 1 + idx_dims.len());
                         out_dims.extend_from_slice(&xs_dims[..axis]);
                         out_dims.extend_from_slice(idx_dims);
                         out_dims.extend_from_slice(&xs_dims[axis + 1..]);
@@ -1039,6 +1091,17 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                                 bail!("more dilations than expected in conv1d {s:?} {}", node.name)
                             }
                         };
+                        let l_in = xs.dim(2)?;
+                        let k_size = ws.dim(2)?;
+                        let eff_k = dilations * (k_size - 1) + 1;
+                        if l_in + 2 * pads < eff_k {
+                            bail!(
+                                "Conv1D {} input len {l_in} + 2*pads ({pads}) < effective kernel {eff_k} (k={k_size}, dilation={dilations}, xs={:?}, ws={:?})",
+                                node.name,
+                                xs.dims(),
+                                ws.dims()
+                            );
+                        }
                         xs.conv1d(ws, pads, strides, dilations, groups as usize)?
                     }
                     4 => {
@@ -1060,18 +1123,10 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                                 bail!("more pads than expected in conv2d {pads:?} {}", node.name)
                             }
                         };
-                        let strides = match strides {
-                            None => 1,
-                            Some([p]) => *p as usize,
-                            Some([p1, p2]) => {
-                                if p1 != p2 {
-                                    bail!(
-                                        "strides have to be the same on both axis {pads:?} {}",
-                                        node.name
-                                    )
-                                }
-                                *p1 as usize
-                            }
+                        let (stride_h, stride_w) = match strides {
+                            None => (1usize, 1usize),
+                            Some([p]) => (*p as usize, *p as usize),
+                            Some([p1, p2]) => (*p1 as usize, *p2 as usize),
                             Some(s) => {
                                 bail!("more strides than expected in conv2d {s:?} {}", node.name)
                             }
@@ -1092,7 +1147,32 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                                 bail!("more dilations than expected in conv2d {s:?} {}", node.name)
                             }
                         };
-                        xs.conv2d(ws, pads, strides, dilations, groups as usize)?
+                        if stride_h == stride_w {
+                            xs.conv2d(ws, pads, stride_h, dilations, groups as usize)?
+                        } else {
+                            let mut conv = xs.conv2d(ws, pads, 1, dilations, groups as usize)?;
+                            if stride_h > 1 {
+                                let h = conv.dim(2)?;
+                                let ih = Tensor::arange_step(
+                                    0i64,
+                                    h as i64,
+                                    stride_h as i64,
+                                    conv.device(),
+                                )?;
+                                conv = conv.index_select(&ih, 2)?;
+                            }
+                            if stride_w > 1 {
+                                let w = conv.dim(3)?;
+                                let iw = Tensor::arange_step(
+                                    0i64,
+                                    w as i64,
+                                    stride_w as i64,
+                                    conv.device(),
+                                )?;
+                                conv = conv.index_select(&iw, 3)?;
+                            }
+                            conv
+                        }
                     }
                     rank => bail!(
                         "unsupported rank for weight matrix {rank} in conv {}",
@@ -1101,6 +1181,136 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 };
                 let ys = if node.input.len() > 2 {
                     let bs = get(&node.input[2])?;
+                    let mut bs_shape = vec![1; ys.rank()];
+                    bs_shape[1] = bs.elem_count();
+                    ys.broadcast_add(&bs.reshape(bs_shape)?)?
+                } else {
+                    ys
+                };
+                values.insert(node.output[0].clone(), ys);
+            }
+            "ConvTranspose" => {
+                // https://onnx.ai/onnx/operators/onnx__ConvTranspose.html#convtranspose
+                let dilations = get_attr_opt::<[i64]>(node, "dilations")?;
+                let groups = get_attr_opt::<i64>(node, "group")?.copied().unwrap_or(1) as usize;
+                let pads = get_attr_opt::<[i64]>(node, "pads")?;
+                let strides = get_attr_opt::<[i64]>(node, "strides")?;
+                let output_padding = get_attr_opt::<[i64]>(node, "output_padding")?;
+                let output_shape = get_attr_opt::<[i64]>(node, "output_shape")?;
+                let auto_pad = get_attr_opt::<str>(node, "auto_pad")?;
+                match auto_pad {
+                    None | Some("NOTSET") => (),
+                    Some(s) => bail!("unsupported ConvTranspose auto_pad {s}"),
+                }
+                let xs = get(&node.input[0])?;
+                let ws = get(&node.input[1])?;
+                let ys = match ws.rank() {
+                    3 => {
+                        let stride = match strides {
+                            None => 1usize,
+                            Some([s]) => *s as usize,
+                            Some(s) => bail!("ConvTranspose 1D invalid strides {s:?}"),
+                        };
+                        let dilation = match dilations {
+                            None => 1usize,
+                            Some([d]) => *d as usize,
+                            Some(d) => bail!("ConvTranspose 1D invalid dilations {d:?}"),
+                        };
+                        let opad = match output_padding {
+                            None => 0usize,
+                            Some([p]) => *p as usize,
+                            Some(p) => bail!("ConvTranspose 1D invalid output_padding {p:?}"),
+                        };
+                        let (p1, p2) = match pads {
+                            None => (0usize, 0usize),
+                            Some([p]) => (*p as usize, *p as usize),
+                            Some([a, b]) => (*a as usize, *b as usize),
+                            Some(p) => bail!("ConvTranspose 1D invalid pads {p:?}"),
+                        };
+                        if xs.dim(2)? == 0 {
+                            bail!(
+                                "ConvTranspose 1D {} received empty temporal input {:?}",
+                                node.name,
+                                xs.dims()
+                            );
+                        }
+                        if p1 == p2 && output_shape.is_none() {
+                            xs.conv_transpose1d(ws, p1, opad, stride, dilation, groups)?
+                        } else {
+                            let full =
+                                xs.conv_transpose1d(ws, 0, opad, stride, dilation, groups)?;
+                            let total_len = full.dim(2)?;
+                            let (trim_l, target_len) = if let Some([.., os]) = output_shape {
+                                let tgt = *os as usize;
+                                let total_pad = total_len.saturating_sub(tgt);
+                                (total_pad / 2, tgt)
+                            } else {
+                                (p1, total_len.saturating_sub(p1 + p2))
+                            };
+                            full.narrow(2, trim_l, target_len)?
+                        }
+                    }
+                    4 => {
+                        let (sh, sw) = match strides {
+                            None => (1usize, 1usize),
+                            Some([s]) => (*s as usize, *s as usize),
+                            Some([s1, s2]) => (*s1 as usize, *s2 as usize),
+                            Some(s) => bail!("ConvTranspose 2D invalid strides {s:?}"),
+                        };
+                        let (dh, dw) = match dilations {
+                            None => (1usize, 1usize),
+                            Some([d]) => (*d as usize, *d as usize),
+                            Some(d) => bail!("ConvTranspose 2D invalid dilations {d:?}"),
+                        };
+                        let (oph, opw) = match output_padding {
+                            None => (0usize, 0usize),
+                            Some([p]) => (*p as usize, *p as usize),
+                            Some([p1, p2]) => (*p1 as usize, *p2 as usize),
+                            Some(p) => bail!("ConvTranspose 2D invalid output_padding {p:?}"),
+                        };
+                        if sh != sw || dh != dw || oph != opw {
+                            bail!("ConvTranspose 2D requires isotropic stride/dilation/output_padding");
+                        }
+                        let (pt, pl, pb, pr) = match pads {
+                            None => (0usize, 0usize, 0usize, 0usize),
+                            Some([p]) => (*p as usize, *p as usize, *p as usize, *p as usize),
+                            Some(&[a, b, c, d]) => (a as usize, b as usize, c as usize, d as usize),
+                            Some(p) => bail!("ConvTranspose 2D invalid pads {p:?}"),
+                        };
+                        let conv2d_grouped = |pad: usize| -> Result<Tensor> {
+                            if groups == 1 {
+                                xs.conv_transpose2d(ws, pad, oph, sh, dh)
+                            } else {
+                                let x_chunks = xs.chunk(groups, 1)?;
+                                let w_chunks = ws.chunk(groups, 0)?;
+                                let out_chunks = x_chunks
+                                    .iter()
+                                    .zip(&w_chunks)
+                                    .map(|(xb, wb)| xb.conv_transpose2d(wb, pad, oph, sh, dh))
+                                    .collect::<Result<Vec<_>>>()?;
+                                Tensor::cat(&out_chunks, 1)
+                            }
+                        };
+                        if pt == pl && pt == pb && pt == pr && output_shape.is_none() {
+                            conv2d_grouped(pt)?
+                        } else {
+                            let full = conv2d_grouped(0)?;
+                            let h = full.dim(2)?;
+                            let w = full.dim(3)?;
+                            full.narrow(2, pt, h.saturating_sub(pt + pb))?.narrow(
+                                3,
+                                pl,
+                                w.saturating_sub(pl + pr),
+                            )?
+                        }
+                    }
+                    rank => bail!(
+                        "unsupported weight rank {rank} in ConvTranspose {}",
+                        node.name
+                    ),
+                };
+                let ys = if let Some(b_name) = node.input.get(2).filter(|s| !s.is_empty()) {
+                    let bs = get(b_name)?;
                     let mut bs_shape = vec![1; ys.rank()];
                     bs_shape[1] = bs.elem_count();
                     ys.broadcast_add(&bs.reshape(bs_shape)?)?
@@ -1217,6 +1427,371 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 let output = input.floor()?;
                 values.insert(node.output[0].clone(), output);
             }
+            "Round" => {
+                let input = get(&node.input[0])?;
+                let output = input.round()?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "Reciprocal" => {
+                let input = get(&node.input[0])?;
+                let output = input.recip()?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "IsNaN" => {
+                let input = get(&node.input[0])?;
+                let output = input.ne(input)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "Elu" => {
+                let input = get(&node.input[0])?;
+                let alpha = get_attr_opt::<f32>(node, "alpha")?.copied().unwrap_or(1.0) as f64;
+                let output = input.elu(alpha)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "Softplus" => {
+                let input = get(&node.input[0])?;
+                let zero = input.zeros_like()?;
+                let pos = input.maximum(&zero)?;
+                let abs_neg = input.abs()?.neg()?;
+                let tail = (abs_neg.exp()? + 1.0)?.log()?;
+                let output = pos.add(&tail)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "Mod" => {
+                let a = get(&node.input[0])?;
+                let b = get(&node.input[1])?;
+                let fmod = get_attr_opt::<i64>(node, "fmod")?.copied().unwrap_or(0) != 0;
+                let out_shape = broadcast_shape(a.dims(), b.dims())?;
+                let a_b = a.broadcast_as(out_shape.as_slice())?;
+                let b_b = b.broadcast_as(out_shape.as_slice())?;
+                let dt = a.dtype();
+                let output = if dt.is_int() {
+                    let av = read_i64_vec(&a_b.flatten_all()?)?;
+                    let bv = read_i64_vec(&b_b.flatten_all()?)?;
+                    let rem: Vec<i64> = av
+                        .into_iter()
+                        .zip(bv)
+                        .map(|(x, y)| {
+                            if y == 0 {
+                                0
+                            } else if fmod {
+                                x % y
+                            } else {
+                                let r = x % y;
+                                if r != 0 && (r < 0) != (y < 0) {
+                                    r + y
+                                } else {
+                                    r
+                                }
+                            }
+                        })
+                        .collect();
+                    Tensor::from_vec(rem, out_shape.as_slice(), a.device())?.to_dtype(dt)?
+                } else {
+                    let av = a_b.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+                    let bv = b_b.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+                    let rem: Vec<f64> = av
+                        .into_iter()
+                        .zip(bv)
+                        .map(|(x, y)| if fmod { x % y } else { x - y * (x / y).floor() })
+                        .collect();
+                    Tensor::from_vec(rem, out_shape.as_slice(), a.device())?.to_dtype(dt)?
+                };
+                values.insert(node.output[0].clone(), output);
+            }
+            "RandomNormalLike" => {
+                let input = get(&node.input[0])?;
+                let mean = get_attr_opt::<f32>(node, "mean")?.copied().unwrap_or(0.0) as f64;
+                let scale = get_attr_opt::<f32>(node, "scale")?.copied().unwrap_or(1.0) as f64;
+                let dt = match get_attr_opt::<i64>(node, "dtype")?.copied() {
+                    Some(dt_i) => DataType::try_from(dt_i as i32)
+                        .ok()
+                        .and_then(dtype)
+                        .unwrap_or(input.dtype()),
+                    None => input.dtype(),
+                };
+                let output =
+                    Tensor::randn(mean, scale, input.shape(), input.device())?.to_dtype(dt)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "RandomUniformLike" => {
+                let input = get(&node.input[0])?;
+                let low = get_attr_opt::<f32>(node, "low")?.copied().unwrap_or(0.0) as f64;
+                let high = get_attr_opt::<f32>(node, "high")?.copied().unwrap_or(1.0) as f64;
+                let dt = match get_attr_opt::<i64>(node, "dtype")?.copied() {
+                    Some(dt_i) => DataType::try_from(dt_i as i32)
+                        .ok()
+                        .and_then(dtype)
+                        .unwrap_or(input.dtype()),
+                    None => input.dtype(),
+                };
+                let output =
+                    Tensor::rand(low, high, input.shape(), input.device())?.to_dtype(dt)?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "LayerNormalization" => {
+                let x = get(&node.input[0])?;
+                let scale = get(&node.input[1])?;
+                let bias = get_opt(2);
+                let raw_axis = get_attr_opt::<i64>(node, "axis")?.copied().unwrap_or(-1);
+                let axis = x.normalize_axis(raw_axis)?;
+                let eps = get_attr_opt::<f32>(node, "epsilon")?
+                    .copied()
+                    .unwrap_or(1e-5) as f64;
+                let x_dims = x.dims().to_vec();
+                let orig_dt = x.dtype();
+                let outer: usize = x_dims[..axis].iter().product::<usize>().max(1);
+                let inner: usize = x_dims[axis..].iter().product::<usize>().max(1);
+                let x_2d = x.to_dtype(DType::F32)?.reshape((outer, inner))?;
+                let mean = x_2d.mean_keepdim(1)?;
+                let centered = x_2d.broadcast_sub(&mean)?;
+                let var = centered.sqr()?.mean_keepdim(1)?;
+                let inv_std = (var + eps)?.sqrt()?.recip()?;
+                let norm = centered
+                    .broadcast_mul(&inv_std)?
+                    .reshape(x_dims.as_slice())?
+                    .to_dtype(orig_dt)?;
+                let mut y = norm.broadcast_mul(&scale.to_dtype(orig_dt)?)?;
+                if let Some(b_res) = bias {
+                    y = y.broadcast_add(&b_res?.to_dtype(orig_dt)?)?;
+                }
+                values.insert(node.output[0].clone(), y);
+                if let Some(mean_out) = node.output.get(1).filter(|s| !s.is_empty()) {
+                    let mut stat_shape = x_dims[..axis].to_vec();
+                    stat_shape.resize(x_dims.len(), 1);
+                    values.insert(mean_out.clone(), mean.reshape(stat_shape.as_slice())?);
+                }
+                if let Some(inv_out) = node.output.get(2).filter(|s| !s.is_empty()) {
+                    let mut stat_shape = x_dims[..axis].to_vec();
+                    stat_shape.resize(x_dims.len(), 1);
+                    values.insert(inv_out.clone(), inv_std.reshape(stat_shape.as_slice())?);
+                }
+            }
+            "NonZero" => {
+                let x = get(&node.input[0])?;
+                let dims = x.dims();
+                let rank = dims.len();
+                let vals = x.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?;
+                let mut nz_indices = Vec::new();
+                for (flat, &v) in vals.iter().enumerate() {
+                    if v != 0.0 {
+                        nz_indices.push(flat);
+                    }
+                }
+                let nnz = nz_indices.len();
+                let eff_rank = rank.max(1);
+                let mut out_data = vec![0i64; eff_rank * nnz];
+                if rank == 0 {
+                    // Scalar non-zero has single coordinate 0 (though ONNX typically gives rank >= 1).
+                    out_data.fill(0);
+                } else {
+                    let mut strides = vec![1usize; rank];
+                    for d in (0..rank.saturating_sub(1)).rev() {
+                        strides[d] = strides[d + 1] * dims[d + 1];
+                    }
+                    for (col, &flat) in nz_indices.iter().enumerate() {
+                        let mut rem = flat;
+                        for d in 0..rank {
+                            out_data[d * nnz + col] = (rem / strides[d]) as i64;
+                            rem %= strides[d];
+                        }
+                    }
+                }
+                let output = Tensor::from_vec(out_data, (eff_rank, nnz), x.device())?;
+                values.insert(node.output[0].clone(), output);
+            }
+            "ReduceProd" => {
+                let input = get(&node.input[0])?;
+                let axes_t = get_opt(1);
+                let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1) == 1;
+                let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
+                    .copied()
+                    .unwrap_or(0);
+                let axes = resolve_reduce_axes(node, axes_t, input.rank(), noop_with_empty_axes)?;
+                let output = if axes.is_empty() {
+                    input.clone()
+                } else {
+                    let dims = input.dims();
+                    let rank = dims.len();
+                    let mut out_dims = Vec::with_capacity(rank);
+                    let mut reduce_mask = vec![false; rank];
+                    for &a in &axes {
+                        reduce_mask[a] = true;
+                    }
+                    for (d, &sz) in dims.iter().enumerate() {
+                        if reduce_mask[d] {
+                            if keepdims {
+                                out_dims.push(1);
+                            }
+                        } else {
+                            out_dims.push(sz);
+                        }
+                    }
+                    let mut keep_dims_shape = Vec::with_capacity(rank);
+                    for (d, &sz) in dims.iter().enumerate() {
+                        keep_dims_shape.push(if reduce_mask[d] { 1 } else { sz });
+                    }
+                    let out_len: usize = keep_dims_shape.iter().product::<usize>().max(1);
+                    let in_strides = {
+                        let mut s = vec![1usize; rank];
+                        for d in (0..rank.saturating_sub(1)).rev() {
+                            s[d] = s[d + 1] * dims[d + 1];
+                        }
+                        s
+                    };
+                    let out_strides = {
+                        let mut s = vec![1usize; rank];
+                        for d in (0..rank.saturating_sub(1)).rev() {
+                            s[d] = s[d + 1] * keep_dims_shape[d + 1];
+                        }
+                        s
+                    };
+                    let orig_dt = input.dtype();
+                    if orig_dt.is_int() {
+                        let vals = read_i64_vec(&input.flatten_all()?)?;
+                        let mut acc = vec![1i64; out_len];
+                        for (idx, &v) in vals.iter().enumerate() {
+                            let mut rem = idx;
+                            let mut out_idx = 0usize;
+                            for d in 0..rank {
+                                let c = rem / in_strides[d];
+                                rem %= in_strides[d];
+                                if !reduce_mask[d] {
+                                    out_idx += c * out_strides[d];
+                                }
+                            }
+                            acc[out_idx] = acc[out_idx].wrapping_mul(v);
+                        }
+                        Tensor::from_vec(acc, out_dims.as_slice(), input.device())?
+                            .to_dtype(orig_dt)?
+                    } else {
+                        let vals = input
+                            .to_dtype(DType::F64)?
+                            .flatten_all()?
+                            .to_vec1::<f64>()?;
+                        let mut acc = vec![1.0f64; out_len];
+                        for (idx, &v) in vals.iter().enumerate() {
+                            let mut rem = idx;
+                            let mut out_idx = 0usize;
+                            for d in 0..rank {
+                                let c = rem / in_strides[d];
+                                rem %= in_strides[d];
+                                if !reduce_mask[d] {
+                                    out_idx += c * out_strides[d];
+                                }
+                            }
+                            acc[out_idx] *= v;
+                        }
+                        Tensor::from_vec(acc, out_dims.as_slice(), input.device())?
+                            .to_dtype(orig_dt)?
+                    }
+                };
+                values.insert(node.output[0].clone(), output);
+            }
+            "STFT" => {
+                let signal = get(&node.input[0])?;
+                let frame_step = read_i64_scalar(get(&node.input[1])?)? as usize;
+                let window = get_opt(2).transpose()?;
+                let frame_length = if let Some(fl_t) = get_opt(3) {
+                    read_i64_scalar(fl_t?)? as usize
+                } else if let Some(w) = window {
+                    w.dim(0)?
+                } else {
+                    bail!("STFT requires either window or frame_length input");
+                };
+                let onesided = get_attr_opt::<i64>(node, "onesided")?.copied().unwrap_or(1) != 0;
+                if frame_step == 0 || frame_length == 0 {
+                    bail!("STFT frame_step and frame_length must be > 0");
+                }
+                let orig_dt = signal.dtype();
+                let sig_dims = signal.dims();
+                let (batch, sig_len, is_complex) = match sig_dims {
+                    [b, t] => (*b, *t, false),
+                    [b, t, 1] => (*b, *t, false),
+                    [b, t, 2] => (*b, *t, true),
+                    _ => bail!("STFT unsupported signal shape {sig_dims:?}"),
+                };
+                let n_frames = if sig_len < frame_length {
+                    0
+                } else {
+                    (sig_len - frame_length) / frame_step + 1
+                };
+                let n_bins = if onesided {
+                    frame_length / 2 + 1
+                } else {
+                    frame_length
+                };
+                if n_frames == 0 {
+                    let out = Tensor::zeros((batch, 0, n_bins, 2), orig_dt, signal.device())?;
+                    values.insert(node.output[0].clone(), out);
+                } else {
+                    let win_vec: Option<Vec<f32>> = match window {
+                        Some(w) => Some(w.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?),
+                        None => None,
+                    };
+                    let sig_f32 = signal
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let mut x_re = Vec::with_capacity(batch * n_frames * frame_length);
+                    let mut x_im = if is_complex {
+                        Vec::with_capacity(batch * n_frames * frame_length)
+                    } else {
+                        Vec::new()
+                    };
+                    for bi in 0..batch {
+                        for fi in 0..n_frames {
+                            let start = fi * frame_step;
+                            for ni in 0..frame_length {
+                                let w = win_vec.as_ref().map(|wv| wv[ni]).unwrap_or(1.0);
+                                if is_complex {
+                                    let off = (bi * sig_len + start + ni) * 2;
+                                    x_re.push(sig_f32[off] * w);
+                                    x_im.push(sig_f32[off + 1] * w);
+                                } else {
+                                    let off = bi * sig_len + start + ni;
+                                    x_re.push(sig_f32[off] * w);
+                                }
+                            }
+                        }
+                    }
+                    let total_frames = batch * n_frames;
+                    let mut cos_w = Vec::with_capacity(frame_length * n_bins);
+                    let mut neg_sin_w = Vec::with_capacity(frame_length * n_bins);
+                    let two_pi_over_n = 2.0 * std::f64::consts::PI / (frame_length as f64);
+                    for ni in 0..frame_length {
+                        for ki in 0..n_bins {
+                            let angle = two_pi_over_n * (ki as f64) * (ni as f64);
+                            cos_w.push(angle.cos() as f32);
+                            neg_sin_w.push(-angle.sin() as f32);
+                        }
+                    }
+                    let xr_t =
+                        Tensor::from_vec(x_re, (total_frames, frame_length), signal.device())?;
+                    let cos_t = Tensor::from_vec(cos_w, (frame_length, n_bins), signal.device())?;
+                    let nsin_t =
+                        Tensor::from_vec(neg_sin_w, (frame_length, n_bins), signal.device())?;
+                    let (out_re, out_im) = if is_complex {
+                        let xi_t =
+                            Tensor::from_vec(x_im, (total_frames, frame_length), signal.device())?;
+                        // (xr + i xi)(cos - i sin) = (xr*cos + xi*sin) + i (xi*cos - xr*sin)
+                        let re = (xr_t.matmul(&cos_t)? - xi_t.matmul(&nsin_t)?)?;
+                        let im = (xr_t.matmul(&nsin_t)? + xi_t.matmul(&cos_t)?)?;
+                        (re, im)
+                    } else {
+                        (xr_t.matmul(&cos_t)?, xr_t.matmul(&nsin_t)?)
+                    };
+                    let stacked = Tensor::stack(
+                        &[
+                            out_re.reshape((batch, n_frames, n_bins))?,
+                            out_im.reshape((batch, n_frames, n_bins))?,
+                        ],
+                        3,
+                    )?
+                    .to_dtype(orig_dt)?;
+                    values.insert(node.output[0].clone(), stacked);
+                }
+            }
             // https://github.com/onnx/onnx/blob/main/docs/Operators.md#Constant
             "Constant" => {
                 let value = match node.attribute.iter().find(|attr| attr.name == "value") {
@@ -1327,24 +1902,91 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 let mode = get_attr_opt(node, "mode")?.unwrap_or("constant");
                 let data = get(&node.input[0])?;
                 let pads = get(&node.input[1])?;
-                if node.input.len() > 2 {
-                    bail!(
-                        "unsupported number of inputs {} for Pad node {:?}, expected 2",
-                        node.input.len(),
-                        node.name
-                    );
-                }
+                let const_val = get_opt(2).transpose()?.cloned();
+                let axes_t = get_opt(3).transpose()?;
+
                 if pads.rank() != 1 {
                     bail!("Pad expects 'pads' input to be 1D vector: {pads:?}");
                 }
-                if pads.dim(0).unwrap() != 2 * data.rank() {
-                    bail!("Pad expects 'pads' input len to be 2 * rank of 'data' input: pads: {}, data rank: {}", pads, data.rank());
-                }
-
-                let pads = pads.to_vec1::<i64>()?;
-                let (pads_pre, pads_post) = pads.split_at(pads.len() / 2);
+                let raw_pads = read_i64_vec(pads)?;
+                let (pads_pre, pads_post) = if let Some(ax_t) = axes_t {
+                    let axes = normalize_axes(&read_i64_vec(ax_t)?, data.rank())?;
+                    if raw_pads.len() != 2 * axes.len() {
+                        bail!(
+                            "Pad 'pads' len {} != 2 * axes len {}",
+                            raw_pads.len(),
+                            axes.len()
+                        );
+                    }
+                    let mut pre = vec![0i64; data.rank()];
+                    let mut post = vec![0i64; data.rank()];
+                    for (j, &ax) in axes.iter().enumerate() {
+                        pre[ax] = raw_pads[j];
+                        post[ax] = raw_pads[axes.len() + j];
+                    }
+                    (pre, post)
+                } else {
+                    if raw_pads.len() != 2 * data.rank() {
+                        bail!(
+                            "Pad expects 'pads' input len to be 2 * rank of 'data' input: pads: {}, data rank: {}",
+                            pads,
+                            data.rank()
+                        );
+                    }
+                    let (a, b) = raw_pads.split_at(raw_pads.len() / 2);
+                    (a.to_vec(), b.to_vec())
+                };
 
                 match mode {
+                    "constant" => {
+                        let fill_f64 = match const_val {
+                            Some(ref cv) => to_scalar_flexible::<f64>(&cv.to_dtype(DType::F64)?)?,
+                            None => 0.0,
+                        };
+                        let mut out = data.clone();
+                        for i in (0..data.rank()).rev() {
+                            let pre = pads_pre[i];
+                            let post = pads_post[i];
+                            if pre == 0 && post == 0 {
+                                continue;
+                            }
+                            if pre < 0 || post < 0 {
+                                let dim = out.dim(i)?;
+                                let start = (-pre).max(0) as usize;
+                                let end = (dim as i64 + post).max(start as i64) as usize;
+                                out = out.narrow(i, start, end - start)?;
+                            }
+                            let pre_u = pre.max(0) as usize;
+                            let post_u = post.max(0) as usize;
+                            if pre_u == 0 && post_u == 0 {
+                                continue;
+                            }
+                            if fill_f64 == 0.0 {
+                                out = out.pad_with_zeros(i, pre_u, post_u)?;
+                            } else {
+                                let mut parts = Vec::with_capacity(3);
+                                let mut dims = out.dims().to_vec();
+                                if pre_u > 0 {
+                                    dims[i] = pre_u;
+                                    parts.push(
+                                        Tensor::full(fill_f64, dims.as_slice(), out.device())?
+                                            .to_dtype(out.dtype())?,
+                                    );
+                                }
+                                parts.push(out.clone());
+                                if post_u > 0 {
+                                    dims[i] = post_u;
+                                    parts.push(
+                                        Tensor::full(fill_f64, dims.as_slice(), out.device())?
+                                            .to_dtype(out.dtype())?,
+                                    );
+                                }
+                                let refs: Vec<&Tensor> = parts.iter().collect();
+                                out = Tensor::cat(&refs, i)?;
+                            }
+                        }
+                        values.insert(node.output[0].clone(), out);
+                    }
                     "reflect" => {
                         let mut out = data.clone();
                         for (i, &dim) in data.dims().iter().enumerate().rev() {
@@ -1368,6 +2010,23 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                             out = out.index_select(&idx, i)?;
                         }
 
+                        values.insert(node.output[0].clone(), out);
+                    }
+                    "edge" => {
+                        let mut out = data.clone();
+                        for (i, &dim) in data.dims().iter().enumerate().rev() {
+                            let pre = pads_pre[i].max(0) as usize;
+                            let post = pads_post[i].max(0) as usize;
+                            if pre == 0 && post == 0 {
+                                continue;
+                            }
+                            let mut idx = Vec::with_capacity(pre + dim + post);
+                            idx.extend(std::iter::repeat_n(0i64, pre));
+                            idx.extend(0..dim as i64);
+                            idx.extend(std::iter::repeat_n((dim.saturating_sub(1)) as i64, post));
+                            let idx_t = Tensor::from_vec(idx, (pre + dim + post,), out.device())?;
+                            out = out.index_select(&idx_t, i)?;
+                        }
                         values.insert(node.output[0].clone(), out);
                     }
                     _ => bail!(
@@ -1550,30 +2209,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                     .copied()
                     .unwrap_or(0);
 
-                let raw_axes = if let Some(Ok(axes)) = axes_t {
-                    Some(read_i64_vec(axes)?)
-                } else if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
-                    Some(axes.to_vec())
-                } else {
-                    None
-                };
-
-                let n_dims = input.rank();
-                let axes: Vec<usize> = if let Some(axes) = raw_axes {
-                    if axes.is_empty() {
-                        if noop_with_empty_axes == 1 {
-                            vec![]
-                        } else {
-                            (0..n_dims).collect()
-                        }
-                    } else {
-                        normalize_axes(&axes, n_dims)?
-                    }
-                } else if noop_with_empty_axes == 1 && axes_t.is_some() {
-                    vec![]
-                } else {
-                    (0..n_dims).collect()
-                };
+                let axes = resolve_reduce_axes(node, axes_t, input.rank(), noop_with_empty_axes)?;
 
                 let output = if axes.is_empty() {
                     input.clone()
@@ -1786,34 +2422,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                     .copied()
                     .unwrap_or(0);
 
-                let raw_axes = if let Some(Ok(axes)) = axes_t {
-                    Some(read_i64_vec(axes)?)
-                } else if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
-                    Some(axes.to_vec())
-                } else {
-                    None
-                };
-
-                let axes: Vec<usize> = match raw_axes {
-                    Some(axes) => {
-                        if axes.is_empty() {
-                            if noop_with_empty_axes == 1 {
-                                vec![]
-                            } else {
-                                (0..input.rank()).collect()
-                            }
-                        } else {
-                            normalize_axes(&axes, input.rank())?
-                        }
-                    }
-                    None => {
-                        if noop_with_empty_axes == 1 && axes_t.is_some() {
-                            vec![]
-                        } else {
-                            (0..input.rank()).collect()
-                        }
-                    }
-                };
+                let axes = resolve_reduce_axes(node, axes_t, input.rank(), noop_with_empty_axes)?;
 
                 let output = if axes.is_empty() {
                     input.clone()
@@ -1830,42 +2439,14 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
             "ReduceL2" => {
                 let input = get(&node.input[0])?;
                 let axes_t = get_opt(1);
-                let has_axes_input = axes_t.is_some();
                 let keepdims = get_attr_opt::<i64>(node, "keepdims")?.copied().unwrap_or(1);
                 let noop_with_empty_axes = get_attr_opt::<i64>(node, "noop_with_empty_axes")?
                     .copied()
                     .unwrap_or(0);
 
                 let input_sq = input.sqr()?;
-
-                let raw_axes = if let Some(axes) = axes_t {
-                    Some(read_i64_vec(axes?)?)
-                } else if let Some(axes) = get_attr_opt::<[i64]>(node, "axes")? {
-                    Some(axes.to_vec())
-                } else {
-                    None
-                };
-
-                let axes: Vec<usize> = match raw_axes {
-                    Some(axes) => {
-                        if axes.is_empty() {
-                            if noop_with_empty_axes == 1 {
-                                vec![]
-                            } else {
-                                (0..input_sq.rank()).collect()
-                            }
-                        } else {
-                            normalize_axes(&axes, input_sq.rank())?
-                        }
-                    }
-                    None => {
-                        if noop_with_empty_axes == 1 && has_axes_input {
-                            vec![]
-                        } else {
-                            (0..input_sq.rank()).collect()
-                        }
-                    }
-                };
+                let axes =
+                    resolve_reduce_axes(node, axes_t, input_sq.rank(), noop_with_empty_axes)?;
 
                 let output = if axes.is_empty() {
                     input_sq.sqrt()?
@@ -2509,10 +3090,6 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
             "Resize" => {
                 let input = get(&node.input[0])?;
 
-                if input.rank() != 4 {
-                    bail!("Unsupported rank for nearest resize: {}", input.rank());
-                }
-
                 let scales = if node.input.len() > 2 && !node.input[2].is_empty() {
                     Some(get(&node.input[2])?)
                 } else {
@@ -2530,18 +3107,17 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                         bail!("Scales and sizes cannot both be set for Resize operation")
                     }
                     (Some(scales_tensor), None) => {
-                        let scale_values = scales_tensor.to_vec1::<f32>()?;
+                        let scale_values = scales_tensor.to_dtype(DType::F32)?.to_vec1::<f32>()?;
                         input
                             .dims()
                             .iter()
                             .enumerate()
-                            .map(|(i, &d)| (d as f32 * scale_values[i]) as usize)
+                            .map(|(i, &d)| ((d as f32) * scale_values[i]).floor() as usize)
                             .collect::<Vec<_>>()
                     }
-                    (None, Some(sizes_tensor)) => sizes_tensor
-                        .to_vec1::<i64>()?
-                        .iter()
-                        .map(|&d| d as usize)
+                    (None, Some(sizes_tensor)) => read_i64_vec(sizes_tensor)?
+                        .into_iter()
+                        .map(|d| d as usize)
                         .collect::<Vec<_>>(),
                     (None, None) => bail!("Either scales or sizes should be present"),
                 };
@@ -2549,9 +3125,7 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                 let coordinate_transformation_mode =
                     get_attr_opt::<str>(node, "coordinate_transformation_mode")?
                         .unwrap_or("half_pixel");
-                // Interpolation mode: nearest, linear, or cubic.
                 let mode = get_attr_opt::<str>(node, "mode")?.unwrap_or("nearest");
-                // How to determine the "nearest" pixel in nearest interpolation mode.
                 let nearest_mode =
                     get_attr_opt::<str>(node, "nearest_mode")?.unwrap_or("round_prefer_floor");
 
@@ -2559,20 +3133,62 @@ fn simple_eval_(graph: &onnx::GraphProto, values: &mut Edges) -> Result<HashMap<
                     bail!("Unsupported resize mode: {}", mode);
                 }
 
-                if nearest_mode != "floor" {
-                    bail!("Unsupported nearest_mode for resize: {}", nearest_mode);
-                }
-
-                if coordinate_transformation_mode != "asymmetric" {
-                    bail!(
-                        "Unsupported coordinate_transformation_mode for resize: {}",
-                        coordinate_transformation_mode
-                    );
-                }
-
-                let h = output_dims[2];
-                let w = output_dims[3];
-                let output = input.upsample_nearest2d(h, w)?;
+                let output = if input.rank() == 4
+                    && nearest_mode == "floor"
+                    && coordinate_transformation_mode == "asymmetric"
+                {
+                    input.upsample_nearest2d(output_dims[2], output_dims[3])?
+                } else {
+                    let mut out = input.clone();
+                    for (ax, (&in_sz, &out_sz)) in
+                        input.dims().iter().zip(output_dims.iter()).enumerate()
+                    {
+                        if in_sz == out_sz {
+                            continue;
+                        }
+                        let scale = (out_sz as f64) / (in_sz.max(1) as f64);
+                        let mut idxs = Vec::with_capacity(out_sz);
+                        for o in 0..out_sz {
+                            let x_orig = match coordinate_transformation_mode {
+                                "asymmetric" => (o as f64) / scale,
+                                "pytorch_half_pixel" => {
+                                    if out_sz > 1 {
+                                        (o as f64 + 0.5) / scale - 0.5
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                "align_corners" => {
+                                    if out_sz > 1 {
+                                        (o as f64) * ((in_sz - 1) as f64) / ((out_sz - 1) as f64)
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                _ => (o as f64 + 0.5) / scale - 0.5, // half_pixel
+                            };
+                            let nearest = match nearest_mode {
+                                "floor" => x_orig.floor(),
+                                "ceil" => x_orig.ceil(),
+                                "round_prefer_ceil" => (x_orig + 0.5).floor(),
+                                _ => {
+                                    // round_prefer_floor
+                                    let f = x_orig.floor();
+                                    if (x_orig - f) == 0.5 {
+                                        f
+                                    } else {
+                                        x_orig.round()
+                                    }
+                                }
+                            };
+                            let clamped = (nearest as i64).clamp(0, in_sz.saturating_sub(1) as i64);
+                            idxs.push(clamped);
+                        }
+                        let idx_t = Tensor::from_vec(idxs, (out_sz,), out.device())?;
+                        out = out.index_select(&idx_t, ax)?;
+                    }
+                    out
+                };
 
                 values.insert(node.output[0].clone(), output);
             }
@@ -2917,4 +3533,34 @@ pub(crate) fn normalize_axes(axes: &[i64], rank: usize) -> Result<Vec<usize>> {
         }
     }
     Ok(out)
+}
+
+fn resolve_reduce_axes(
+    node: &onnx::NodeProto,
+    axes_t: Option<Result<&Tensor>>,
+    rank: usize,
+    noop_with_empty_axes: i64,
+) -> Result<Vec<usize>> {
+    let has_axes_input = matches!(axes_t, Some(Ok(_)));
+    let raw_axes = match axes_t {
+        Some(Ok(axes)) => Some(read_i64_vec(axes)?),
+        Some(Err(_)) | None => get_attr_opt::<[i64]>(node, "axes")?.map(|axes| axes.to_vec()),
+    };
+    match raw_axes {
+        Some(axes) if axes.is_empty() => {
+            if noop_with_empty_axes == 1 {
+                Ok(vec![])
+            } else {
+                Ok((0..rank).collect())
+            }
+        }
+        Some(axes) => normalize_axes(&axes, rank),
+        None => {
+            if noop_with_empty_axes == 1 && has_axes_input {
+                Ok(vec![])
+            } else {
+                Ok((0..rank).collect())
+            }
+        }
+    }
 }

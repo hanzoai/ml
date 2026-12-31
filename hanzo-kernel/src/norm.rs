@@ -242,8 +242,10 @@ pub fn rms_norm_run<R: Runtime>(
     let oh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; rows * n]));
     let profile = crate::target::TargetProfile::from_runtime(client);
     let block = profile.recommended_rope_block();
+    let mut spec = crate::target::LaunchSpec::new_1d("rms_norm", block, 0);
+    spec.requires_coop_block = false;
     profile
-        .validate_launch(&crate::target::LaunchSpec::new_1d("layer_norm", block, 0))
+        .validate_launch(&spec)
         .unwrap_or_else(|e| panic!("{e}"));
     let grid = (rows as u32).div_ceil(block);
     unsafe {
@@ -360,8 +362,10 @@ pub fn layer_norm_run<R: Runtime>(
     let oh = client.create_from_slice(f32::as_bytes(&vec![0.0f32; rows * n]));
     let profile = crate::target::TargetProfile::from_runtime(client);
     let block = profile.recommended_rope_block();
+    let mut spec = crate::target::LaunchSpec::new_1d("layer_norm", block, 0);
+    spec.requires_coop_block = false;
     profile
-        .validate_launch(&crate::target::LaunchSpec::new_1d("layer_norm", block, 0))
+        .validate_launch(&spec)
         .unwrap_or_else(|e| panic!("{e}"));
     let grid = (rows as u32).div_ceil(block);
     unsafe {
@@ -554,7 +558,9 @@ pub fn rms_norm_tuned_bench<R: Runtime>(
     let profile = crate::target::TargetProfile::from_runtime(client);
     let mut spec = crate::target::LaunchSpec::new_1d("rms_norm_tuned", block, 0);
     spec.requires_coop_block = false;
-    profile.validate_launch(&spec).unwrap_or_else(|e| panic!("{e}"));
+    profile
+        .validate_launch(&spec)
+        .unwrap_or_else(|e| panic!("{e}"));
     let xh = client.create_from_slice(f32::as_bytes(x));
     let wh = client.create_from_slice(f32::as_bytes(w));
     let eph = client.create_from_slice(f32::as_bytes(&[eps]));

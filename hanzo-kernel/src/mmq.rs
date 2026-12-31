@@ -1555,8 +1555,7 @@ pub fn mmq_q4k_id_run<R: Runtime>(
     let target = Target::of(client);
     let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max;
-    mmq_validate_fixed(&profile, "mmq_q4k_id", plane as usize)
-        .unwrap_or_else(|e| panic!("{e}"));
+    mmq_validate_fixed(&profile, "mmq_q4k_id", plane as usize).unwrap_or_else(|e| panic!("{e}"));
     let xqh = client.create_from_slice(i8::as_bytes(xq));
     let xsh = client.create_from_slice(f32::as_bytes(xs));
     let xsumh = client.create_from_slice(f32::as_bytes(xsum));
@@ -2016,17 +2015,8 @@ pub fn mmq_q4k_wmma_tile_run<R: Runtime>(
     let target = Target::of(client);
     let profile = crate::target::TargetProfile::from_runtime(client);
     let plane = client.properties().hardware.plane_size_max as usize;
-    mmq_validate_tile(
-        &profile,
-        "mmq_q4k_wmma_tile",
-        wm,
-        wn,
-        rm,
-        rn,
-        plane,
-        false,
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
+    mmq_validate_tile(&profile, "mmq_q4k_wmma_tile", wm, wn, rm, rn, plane, false)
+        .unwrap_or_else(|e| panic!("{e}"));
     let bm = wm * rm * 16;
     let bn = wn * rn * 16;
     let xqh = client.create_from_slice(i8::as_bytes(xq));

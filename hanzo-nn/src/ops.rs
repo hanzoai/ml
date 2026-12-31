@@ -2345,7 +2345,16 @@ impl hanzo_ml::CustomOp3 for Sdpa {
         }
         let (b, h, lq, _) = q_l.shape().dims4()?;
         let (_, _, _, dv) = v_l.shape().dims4()?;
-        let out = q.sdpa_gqa(q_l, k, k_l, v, v_l, self.scale, self.do_causal, self.softcapping)?;
+        let out = q.sdpa_gqa(
+            q_l,
+            k,
+            k_l,
+            v,
+            v_l,
+            self.scale,
+            self.do_causal,
+            self.softcapping,
+        )?;
         Ok((out, Shape::from_dims(&[b, h, lq, dv])))
     }
 }

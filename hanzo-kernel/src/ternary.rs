@@ -409,8 +409,7 @@ pub fn matvec_pq2_0_plane<F: Float>(
                 #[unroll]
                 for i in 0usize..16usize {
                     let c_bits = ((w32 >> ((2 * i) as u32)) & 3u32) | 0x4B00_0000u32;
-                    let w_val =
-                        F::cast_from(f32::reinterpret(c_bits) - 8_388_609.0f32);
+                    let w_val = F::cast_from(f32::reinterpret(c_bits) - 8_388_609.0f32);
                     acc += w_val * y[i];
                 }
                 sumf[r] += d * acc;

@@ -2611,7 +2611,7 @@ mod dsl_metal_dispatch {
             e.dispatch_thread_groups(grid, tg);
         }
         md.wait_until_completed().unwrap();
-        let got: Vec<f32> = read_to_vec(&*ob, rows * n);
+        let got: Vec<f32> = read_to_vec(&ob, rows * n);
         let mut mr = 0f32;
         for (a, b) in want.iter().zip(got.iter()) {
             mr = mr.max((a - b).abs() / a.abs().max(1e-4));
@@ -2665,7 +2665,7 @@ mod dsl_metal_dispatch {
         .unwrap();
         md.wait_until_completed().unwrap();
 
-        let got: Vec<f32> = read_to_vec(&*ob, rows * n);
+        let got: Vec<f32> = read_to_vec(&ob, rows * n);
         let mr = want
             .iter()
             .zip(&got)

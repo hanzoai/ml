@@ -238,6 +238,8 @@ pub fn resolve_wgpu_features(supported: wgpu::Features) -> wgpu::Features {
     req
 }
 
+type AdapterCandidate = (usize, (u8, u8), u32, u32, String);
+
 /// Rank and deduplicate physical GPU adapters exposed across multiple APIs (e.g. the same GPU
 /// appearing under both DX12 and Vulkan on Windows, or Vulkan and GL on Linux), keeping the
 /// highest-priority backend per physical device and rejecting software adapters.
@@ -245,7 +247,7 @@ fn select_hardware_adapter_indices(
     target_os: &str,
     infos: &[(wgpu::Backend, wgpu::DeviceType, u32, u32, &str)],
 ) -> Vec<usize> {
-    let mut candidates: Vec<(usize, (u8, u8), u32, u32, String)> = infos
+    let mut candidates: Vec<AdapterCandidate> = infos
         .iter()
         .enumerate()
         .filter(|(_, (_, dtype, _, _, name))| !is_software_adapter(*dtype, name))
@@ -392,7 +394,9 @@ impl WgpuDevice {
 
     /// Maximum compute invocations per workgroup reported by the adapter.
     pub fn max_compute_invocations_per_workgroup(&self) -> u32 {
-        self.inner.adapter_info.max_compute_invocations_per_workgroup
+        self.inner
+            .adapter_info
+            .max_compute_invocations_per_workgroup
     }
 
     /// Strict conservative workgroup storage ceiling (`<= 32 KiB`) matching portable DX12 / WebGPU /
@@ -835,23 +839,39 @@ impl WgpuDevice {
         causal: bool,
         softcap: f32,
     ) -> Result<WgpuStorage> {
+        if q.count < b * h * lq * d || k.count < b * hkv * lk * d || v.count < b * hkv * lk * d {
+            crate::bail!("flash_attn_gqa_gpu: q/k/v storage smaller than tensor shape");
+        }
+        self.dispatch_flash_attn_gqa(
+            &q.buffer, &k.buffer, &v.buffer, b, h, hkv, lq, lk, d, scale, causal, softcap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_flash_attn_gqa(
+        &self,
+        qb: &wgpu::Buffer,
+        kb: &wgpu::Buffer,
+        vb: &wgpu::Buffer,
+        b: usize,
+        h: usize,
+        hkv: usize,
+        lq: usize,
+        lk: usize,
+        d: usize,
+        scale: f32,
+        causal: bool,
+        softcap: f32,
+    ) -> Result<WgpuStorage> {
         if d > 256 {
             crate::bail!("flash_attn_gqa_gpu: head_dim {d} > 256 (kernel limit)");
         }
         if hkv == 0 || !h.is_multiple_of(hkv) {
             crate::bail!("flash_attn_gqa_gpu: q heads {h} not a multiple of kv heads {hkv}");
         }
-        if q.count < b * h * lq * d || k.count < b * hkv * lk * d || v.count < b * hkv * lk * d {
-            crate::bail!("flash_attn_gqa_gpu: q/k/v storage smaller than tensor shape");
-        }
         let out = self.alloc_f32(b * h * lq * d)?;
         let mut params = pack_u32(&[
-            b as u32,
-            h as u32,
-            hkv as u32,
-            lq as u32,
-            lk as u32,
-            d as u32,
+            b as u32, h as u32, hkv as u32, lq as u32, lk as u32, d as u32,
         ]);
         params.extend_from_slice(&scale.to_ne_bytes());
         params.extend_from_slice(&(causal as u32).to_ne_bytes());
@@ -859,7 +879,7 @@ impl WgpuDevice {
         let total = b * h * lq;
         self.dispatch(
             "flash_attn_gqa",
-            &[&q.buffer, &k.buffer, &v.buffer, &out.buffer],
+            &[qb, kb, vb, &out.buffer],
             &params,
             ((total as u32).div_ceil(WG1D), 1, 1),
         )?;
@@ -1149,11 +1169,14 @@ impl WgpuStorage {
                 v_l.dims()
             );
         }
-        let qc = self.contiguous(q_l)?;
-        let kc = k.contiguous(k_l)?;
-        let vc = v.contiguous(v_l)?;
+        let mut qk = None;
+        let mut kk = None;
+        let mut vk = None;
+        let qb = self.contig_buf(q_l, &mut qk)?;
+        let kb = k.contig_buf(k_l, &mut kk)?;
+        let vb = v.contig_buf(v_l, &mut vk)?;
         self.device
-            .flash_attn_gqa_gpu(&qc, &kc, &vc, b, h, hkv, lq, lk, d, scale, causal, softcap)
+            .dispatch_flash_attn_gqa(&qb, &kb, &vb, b, h, hkv, lq, lk, d, scale, causal, softcap)
     }
 
     /// GPT-NeoX rotary embedding. `self`=src [b,h,t,d], cos/sin [t,d/2] or [b,t,d/2].

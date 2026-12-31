@@ -5,6 +5,7 @@
 //! Two styles, which is the RoPE footgun (engine CLAUDE.md pitfall #8):
 //!   - `rope_half`: GPT-NeoX / `is_gptx=true` -- pairs `(x[j], x[j + d/2])`.
 //!   - `rope_interleaved`: GPT-J / `is_gptx=false` -- adjacent pairs `(x[2j], x[2j+1])`.
+//!
 //! Using the wrong one gives cosine ~0.02 with the reference; both live here so a model picks by name.
 
 use crate::prelude::*;
