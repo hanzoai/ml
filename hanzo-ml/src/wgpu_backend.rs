@@ -93,6 +93,9 @@ fn kernel_wgsl(name: &str) -> Result<&'static str> {
         "rope_i" => include_str!("wgpu/shaders/rope_i.wgsl"),
         "rope_thd" => include_str!("wgpu/shaders/rope_thd.wgsl"),
         "hadamard_fwht" => include_str!("wgpu/shaders/hadamard_fwht.wgsl"),
+        "vision_mrope_qk" => include_str!("wgpu/shaders/vision_mrope_qk.wgsl"),
+        "vision_patch_merge_norm" => include_str!("wgpu/shaders/vision_patch_merge_norm.wgsl"),
+        "vision_varlen_sdpa" => include_str!("wgpu/shaders/vision_varlen_sdpa.wgsl"),
         _ => crate::bail!("wgpu: no WGSL kernel for `{name}`"),
     };
     Ok(s)
@@ -990,6 +993,18 @@ impl WgpuStorage {
         ((n as u32).div_ceil(WG1D), 1, 1)
     }
 
+    fn groups_1d_tiled(n: usize) -> (u32, u32, u32) {
+        let total_wg = (n as u32).div_ceil(WG1D).max(1);
+        const MAX_X: u32 = 65535;
+        if total_wg <= MAX_X {
+            (total_wg, 1, 1)
+        } else {
+            let gy = total_wg.div_ceil(MAX_X);
+            let gx = total_wg.div_ceil(gy);
+            (gx, gy, 1)
+        }
+    }
+
     // Materialize any (strided/broadcast) f32 layout into a fresh contiguous buffer of
     // `layout.elem_count()` elements via the strided_copy kernel. Identity for already-contiguous
     // offset-0 layouts. rank <= 6. Mirrors VulkanStorage::contiguous.
@@ -1295,6 +1310,145 @@ impl WgpuStorage {
             &[&srcb, &cb, &sb, &out.buffer],
             &pack_u32(&[b as u32, t as u32, h as u32, d as u32, batched_cs]),
             Self::groups_1d(pairs),
+        )?;
+        Ok(out)
+    }
+
+    /// Fused Vision M-RoPE / 2D RoPE on packed `Q [total_tokens, n_q_heads, d]` and
+    /// `K [total_tokens, n_kv_heads, d]` in a single WGPU dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_mrope_qk(
+        &self,
+        q_l: &Layout,
+        k: &WgpuStorage,
+        k_l: &Layout,
+        cos: &WgpuStorage,
+        cos_l: &Layout,
+        sin: &WgpuStorage,
+        sin_l: &Layout,
+        interleaved_pairs: bool,
+    ) -> Result<(WgpuStorage, WgpuStorage)> {
+        let (total_tokens, n_q_heads, d) = q_l.shape().dims3()?;
+        let (kt, n_kv_heads, kd) = k_l.shape().dims3()?;
+        if kt != total_tokens || kd != d {
+            crate::bail!("vision_mrope_qk: q/k shape mismatch {:?} vs {:?}", q_l.shape(), k_l.shape());
+        }
+        let mut qk = None;
+        let mut kk = None;
+        let mut ck = None;
+        let mut sk = None;
+        let qb = self.contig_buf(q_l, &mut qk)?;
+        let kb = k.contig_buf(k_l, &mut kk)?;
+        let cb = cos.contig_buf(cos_l, &mut ck)?;
+        let sb = sin.contig_buf(sin_l, &mut sk)?;
+        let q_out = self.device.alloc_f32(total_tokens * n_q_heads * d)?;
+        let k_out = self.device.alloc_f32(total_tokens * n_kv_heads * d)?;
+        let rows = total_tokens * (n_q_heads + n_kv_heads);
+        self.device.dispatch(
+            "vision_mrope_qk",
+            &[&qb, &kb, &cb, &sb, &q_out.buffer, &k_out.buffer],
+            &pack_u32(&[
+                total_tokens as u32,
+                n_q_heads as u32,
+                n_kv_heads as u32,
+                d as u32,
+                interleaved_pairs as u32,
+            ]),
+            Self::groups_1d_tiled(rows),
+        )?;
+        Ok((q_out, k_out))
+    }
+
+    /// Fused `m x m` spatial PatchMerger + pre/post-shuffle LayerNorm on WGPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_patch_merge_norm(
+        &self,
+        x_l: &Layout,
+        gamma: &WgpuStorage,
+        gamma_l: &Layout,
+        beta: &WgpuStorage,
+        beta_l: &Layout,
+        num_merged: usize,
+        h: usize,
+        w: usize,
+        d: usize,
+        merge_size: usize,
+        raster_input: bool,
+        postshuffle_norm: bool,
+        eps: f32,
+    ) -> Result<WgpuStorage> {
+        let mut xk = None;
+        let mut gk = None;
+        let mut bk = None;
+        let xb = self.contig_buf(x_l, &mut xk)?;
+        let gb = gamma.contig_buf(gamma_l, &mut gk)?;
+        let bb = beta.contig_buf(beta_l, &mut bk)?;
+        let merged_d = merge_size * merge_size * d;
+        let out = self.device.alloc_f32(num_merged * merged_d)?;
+        let mut params = pack_u32(&[
+            num_merged as u32,
+            h as u32,
+            w as u32,
+            d as u32,
+            merge_size as u32,
+            raster_input as u32,
+            postshuffle_norm as u32,
+        ]);
+        params.extend_from_slice(&eps.to_ne_bytes());
+        self.device.dispatch(
+            "vision_patch_merge_norm",
+            &[&xb, &gb, &bb, &out.buffer],
+            &params,
+            Self::groups_1d_tiled(num_merged),
+        )?;
+        Ok(out)
+    }
+
+    /// Variable-resolution packed `cu_seqlens` Vision SDPA on WGPU (`D <= 256`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_varlen_sdpa(
+        &self,
+        q_l: &Layout,
+        k: &WgpuStorage,
+        k_l: &Layout,
+        v: &WgpuStorage,
+        v_l: &Layout,
+        cu_seqlens: &[u32],
+        scale: f32,
+        causal: bool,
+    ) -> Result<WgpuStorage> {
+        let (total_tokens, n_heads, d) = q_l.shape().dims3()?;
+        let (kt, n_kv_heads, kd) = k_l.shape().dims3()?;
+        let (vt, nv_heads, vd) = v_l.shape().dims3()?;
+        if kt != total_tokens || vt != total_tokens || kd != d || vd != d || n_kv_heads != nv_heads {
+            crate::bail!("vision_varlen_sdpa: q/k/v shape mismatch");
+        }
+        if d > 256 {
+            crate::bail!("vision_varlen_sdpa: head_dim {d} > 256");
+        }
+        let mut qk = None;
+        let mut kk = None;
+        let mut vk = None;
+        let qb = self.contig_buf(q_l, &mut qk)?;
+        let kb = k.contig_buf(k_l, &mut kk)?;
+        let vb = v.contig_buf(v_l, &mut vk)?;
+        let cu_s = self.device.upload_ids(cu_seqlens)?;
+        let out = self.device.alloc_f32(total_tokens * n_heads * d)?;
+        let num_seqs = cu_seqlens.len().saturating_sub(1);
+        let mut params = pack_u32(&[
+            total_tokens as u32,
+            n_heads as u32,
+            n_kv_heads as u32,
+            d as u32,
+            num_seqs as u32,
+            causal as u32,
+        ]);
+        params.extend_from_slice(&scale.to_ne_bytes());
+        self.device.dispatch(
+            "vision_varlen_sdpa",
+            &[&qb, &kb, &vb, &cu_s.buffer, &out.buffer],
+            &params,
+            Self::groups_1d_tiled(total_tokens * n_heads),
         )?;
         Ok(out)
     }

@@ -84,6 +84,8 @@ pub mod pq2_pack17;
 pub mod rope;
 pub mod route;
 pub mod target;
+pub mod vision;
+pub mod vision_lower;
 pub mod zen6;
 pub mod zen7;
 pub mod zen8;

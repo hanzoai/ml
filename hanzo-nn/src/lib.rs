@@ -41,6 +41,7 @@ pub mod sigreg;
 pub mod ternary_lut;
 pub mod var_builder;
 pub mod var_map;
+pub mod vision;
 /// Re-export of [`attention::varlen`] for backward compatibility.
 pub mod varlen_attention {
     pub use crate::attention::varlen::*;

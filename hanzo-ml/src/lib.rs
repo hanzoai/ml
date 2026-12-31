@@ -114,6 +114,7 @@ pub mod ple_ngram;
 pub mod qsa;
 pub mod ttt;
 mod variable;
+pub mod vision;
 #[cfg(feature = "vulkan")]
 pub mod vulkan_backend;
 #[cfg(feature = "vulkan")]

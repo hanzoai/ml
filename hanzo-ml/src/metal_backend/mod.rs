@@ -2731,6 +2731,9 @@ dsl_artifacts! {
     "moe_mxfp4_grouped_proj_f32" => "moe_mxfp4_grouped_proj_f_f32",
     "moe_mxfp4_grouped_proj_f16" => "moe_mxfp4_grouped_proj_f_",
     "moe_mxfp4_grouped_proj_bf16" => "moe_mxfp4_grouped_proj_f_",
+    "vision_mrope_qk_f32" => "vision_mrope_qk_f_f32",
+    "vision_patch_merge_norm_blk_f32" => "vision_patch_merge_norm_blk_f_f32",
+    "vision_varlen_sdpa_blk_f32" => "vision_varlen_sdpa_blk_f_f32",
 }
 
 /// Resource binding kind for DSL kernel dispatch via [`MetalDevice::dispatch_dsl_bindings`].

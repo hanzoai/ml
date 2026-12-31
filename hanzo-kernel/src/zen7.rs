@@ -73,3 +73,9 @@ pub mod quant {
     pub use crate::quant as core;
     pub use crate::ternary;
 }
+
+/// Vision Transformer (ViT) M-RoPE, Spatial PatchMerger, and packed `cu_seqlens` SDPA kernels.
+pub mod vision {
+    pub use crate::vision::*;
+    pub use crate::vision_lower::*;
+}
