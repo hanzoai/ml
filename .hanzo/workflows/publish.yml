@@ -32,12 +32,11 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
-# Serialized, newest wins. Two runs in flight would both read crates.io
-# before either published, and the slower one would re-walk crates the
-# faster one already shipped.
+# One publish at a time: two in flight would both read crates.io before either
+# published, and the slower one would re-walk crates the faster one shipped.
 concurrency:
   group: publish
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:

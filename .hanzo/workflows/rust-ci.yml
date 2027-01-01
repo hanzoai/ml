@@ -82,18 +82,7 @@ jobs:
     name: Test Suite
     runs-on: [linux-amd64]
     steps:
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc; do
-            [ -e "$d" ] && sudo rm -rf "$d" || true
-          done
-          df -h
-        continue-on-error: true
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
       - name: Install protoc
         if: runner.os == 'Linux'
         run: |
