@@ -93,6 +93,7 @@ pub mod vision_delta;
 pub mod vision_delta_mlp;
 pub mod vision_delta_mrope;
 pub mod vision_delta_sdpa;
+pub mod vision_delta_window_sdpa;
 pub mod vision_lower;
 pub mod vision_tile_diff;
 pub mod zen6;
@@ -101,5 +102,7 @@ pub mod zen8;
 
 #[cfg(test)]
 mod full_encoder_chain_tests;
+#[cfg(test)]
+mod hybrid_encoder_chain_tests;
 #[cfg(test)]
 mod pipeline_chain_tests;
