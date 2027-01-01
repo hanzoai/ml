@@ -63,6 +63,7 @@ pub mod quant;
 
 pub mod attn;
 pub mod audio;
+pub mod audio_aec;
 pub mod audio_denoise;
 pub mod audio_lower;
 pub mod compiler;
@@ -89,6 +90,7 @@ pub mod route;
 pub mod target;
 pub mod vision;
 pub mod vision_delta;
+pub mod vision_delta_mrope;
 pub mod vision_lower;
 pub mod vision_tile_diff;
 pub mod zen6;
