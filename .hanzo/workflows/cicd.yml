@@ -28,10 +28,21 @@ jobs:
         with: { fetch-depth: 1 }
       - name: hanzo-ml autograd and MoE dispatch
         shell: bash
+        env:
+          CI_RUST_PIN: '70160a6990b52342b3e3675d8b3f3286f386c204'
+          CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
         run: |
           set -euo pipefail
           . .hanzo/scripts/cargo-env.sh
           # gemm-f16 emits fullfp16 inline asm; the runner's baseline aarch64 target lacks it.
           export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+fp16"
-          cargo test -p hanzo-ml --lib autograd_live
-          cargo test -p hanzo-ml --test custom_op_tests --test moe_dispatch
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          GIT_TERMINAL_PROMPT=0 git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
+          bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- bash -euo pipefail -c '
+            cargo test -p hanzo-ml --lib autograd_live
+            cargo test -p hanzo-ml --test custom_op_tests --test moe_dispatch
+          '

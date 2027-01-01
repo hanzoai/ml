@@ -7,16 +7,26 @@ on:
 
 name: Continuous integration
 
+env:
+  CI_RUST_PIN: '70160a6990b52342b3e3675d8b3f3286f386c204'
+  CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
+
 jobs:
   fmt:
     name: Rustfmt
     runs-on: [linux-amd64]
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
+      - name: Check rustfmt (Nix-safe Rust 1.100.1)
+        run: |
+          set -euo pipefail
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          GIT_TERMINAL_PROMPT=0 git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
+          bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- cargo fmt --all -- --check
 
   clippy:
     name: Clippy
@@ -41,13 +51,19 @@ jobs:
             export PATH="$HOME/.local/bin:$PATH"
           fi
           protoc --version
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Run workspace clippy and pyo3 onnx check
+      - name: Run workspace clippy and pyo3 onnx check (Nix-safe Rust 1.100.1)
         run: |
-          cargo clippy --workspace --tests --examples --benches -- -D warnings
-          cargo clippy -p hanzo-ml-pyo3 --features onnx -- -D warnings
+          set -euo pipefail
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          GIT_TERMINAL_PROMPT=0 git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
+          bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- bash -euo pipefail -c '
+            cargo clippy --workspace --tests --examples --benches -- -D warnings
+            cargo clippy -p hanzo-ml-pyo3 --features onnx -- -D warnings
+          '
       - name: Record Clippy gate verdict in Hanzo Insights
         if: always()
         env:
@@ -78,7 +94,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - uses: dtolnay/rust-toolchain@stable
       - name: Install protoc
         if: runner.os == 'Linux'
         run: |
@@ -109,13 +124,22 @@ jobs:
           mkdir -p "$dir"
           echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
           echo "target: $dir ($(du -sh "$dir" 2>/dev/null | cut -f1) warm)"
-      - name: Run tests
+      - name: Run tests (Nix-safe Rust 1.100.1)
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           if command -v ld.lld >/dev/null; then
             export RUSTFLAGS="-C link-arg=-fuse-ld=lld -C debuginfo=line-tables-only"
           else
             export RUSTFLAGS="-C debuginfo=line-tables-only"
           fi
-          cargo test -p hanzo-ml --lib quantized::
-          cargo test -p hanzo-nn -p hanzo-transformers --lib
+          forge="$(mktemp -d)"
+          git init -q "$forge"
+          GIT_TERMINAL_PROMPT=0 git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          rm -rf "$forge"
+          bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- bash -euo pipefail -c '
+            cargo test -p hanzo-ml --lib quantized::
+            cargo test -p hanzo-nn -p hanzo-transformers --lib
+          '
