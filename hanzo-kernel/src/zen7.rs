@@ -74,11 +74,12 @@ pub mod quant {
     pub use crate::ternary;
 }
 
-/// Vision Transformer (ViT) M-RoPE, Spatial PatchMerger, tile-diff/delta-tile merge, delta M-RoPE, sparse delta SDPA, 2D spatial window delta SDPA, sparse delta MLP, and packed SDPA kernels.
+/// Vision Transformer (ViT) M-RoPE, Spatial PatchMerger, tile-diff/delta-tile merge, delta M-RoPE, sparse delta SDPA, 2D spatial window delta SDPA, sparse delta MLP (`F32`, packed `F16`, exact GGUF `Q4_0`), and packed SDPA kernels.
 pub mod vision {
     pub use crate::vision::*;
     pub use crate::vision_delta::*;
     pub use crate::vision_delta_mlp::*;
+    pub use crate::vision_delta_mlp_quant::*;
     pub use crate::vision_delta_mrope::*;
     pub use crate::vision_delta_sdpa::*;
     pub use crate::vision_delta_window_sdpa::*;

@@ -91,6 +91,7 @@ pub mod target;
 pub mod vision;
 pub mod vision_delta;
 pub mod vision_delta_mlp;
+pub mod vision_delta_mlp_quant;
 pub mod vision_delta_mrope;
 pub mod vision_delta_sdpa;
 pub mod vision_delta_window_sdpa;
@@ -106,3 +107,5 @@ mod full_encoder_chain_tests;
 mod hybrid_encoder_chain_tests;
 #[cfg(test)]
 mod pipeline_chain_tests;
+#[cfg(test)]
+mod quant_encoder_chain_tests;
