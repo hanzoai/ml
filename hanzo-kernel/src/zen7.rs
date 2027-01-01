@@ -74,8 +74,14 @@ pub mod quant {
     pub use crate::ternary;
 }
 
-/// Vision Transformer (ViT) M-RoPE, Spatial PatchMerger, and packed `cu_seqlens` SDPA kernels.
+/// Vision Transformer (ViT) M-RoPE, Spatial PatchMerger, delta-tile merge, and packed SDPA kernels.
 pub mod vision {
     pub use crate::vision::*;
+    pub use crate::vision_delta::*;
     pub use crate::vision_lower::*;
+}
+
+/// Fused Audio STFT + Mel filterbank + log10/ln/dB front-end DSL kernels (Whisper / Cohere / Qwen3-ASR).
+pub mod audio {
+    pub use crate::audio_lower::*;
 }

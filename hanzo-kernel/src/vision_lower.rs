@@ -72,7 +72,7 @@ pub fn cuda_device_properties() -> DeviceProperties {
     props
 }
 
-fn new_cuda_builder() -> KernelBuilder {
+pub(crate) fn new_cuda_builder() -> KernelBuilder {
     let props = cuda_device_properties();
     let mut builder = KernelBuilder::default();
     builder.runtime_properties(TargetProperties::default());
@@ -81,7 +81,10 @@ fn new_cuda_builder() -> KernelBuilder {
     builder
 }
 
-fn compile_cuda_definition(def: KernelDefinition, _arch: &CudaArchitecture) -> Result<String, String> {
+pub(crate) fn compile_cuda_definition(
+    def: KernelDefinition,
+    _arch: &CudaArchitecture,
+) -> Result<String, String> {
     let opts = CompilationOptions {
         warp_size: 32,
         supports_features: CppSupportedFeatures {
@@ -137,7 +140,7 @@ fn metal_device_properties() -> DeviceProperties {
 }
 
 #[cfg(feature = "metal")]
-fn new_metal_builder() -> KernelBuilder {
+pub(crate) fn new_metal_builder() -> KernelBuilder {
     let props = metal_device_properties();
     let mut builder = KernelBuilder::default();
     builder.runtime_properties(TargetProperties::default());
@@ -147,7 +150,7 @@ fn new_metal_builder() -> KernelBuilder {
 }
 
 #[cfg(feature = "metal")]
-fn compile_metal_definition(def: KernelDefinition) -> Result<String, String> {
+pub(crate) fn compile_metal_definition(def: KernelDefinition) -> Result<String, String> {
     let opts = CompilationOptions {
         warp_size: 32,
         supports_features: CppSupportedFeatures {
@@ -334,14 +337,8 @@ pub fn lower_vision_metal<F: Float + CubeElement>(
     })
 }
 
-/// Lower the three ViT DSL kernels to canonical WGSL source (`--features wgpu` / `--features metal`).
 #[cfg(any(feature = "wgpu", feature = "metal"))]
-pub fn lower_vision_wgsl<F: Float + CubeElement>(
-    max_d: usize,
-    sdpa_nt: usize,
-    norm_nt: usize,
-) -> Result<VisionLoweredBundle, String> {
-    use cubecl::wgpu::WgslCompiler;
+pub(crate) fn new_wgsl_builder() -> KernelBuilder {
     let mem = MemoryDeviceProperties {
         max_page_size: 256 * 1024 * 1024,
         alignment: 32,
@@ -368,33 +365,43 @@ pub fn lower_vision_wgsl<F: Float + CubeElement>(
         cubecl::profile::TimingMethod::System,
     );
     register_supported_types(&mut props);
-    let make_builder = || {
-        let mut b = KernelBuilder::default();
-        b.runtime_properties(TargetProperties::default());
-        b.device_properties(&props);
-        AddressType::U32.register(&mut b.scope);
-        b
-    };
-    let compile_wgsl = |def: KernelDefinition| -> Result<String, String> {
-        let mut compiler = WgslCompiler::default();
-        let repr = compiler
-            .compile(
-                def,
-                &Default::default(),
-                ExecutionMode::Unchecked,
-                StorageType::Scalar(ElemType::UInt(UIntKind::U32)),
-            )
-            .map_err(|e| format!("WgslCompiler::compile failed: {e:?}"))?;
-        Ok(canonicalize(&repr.to_string()))
-    };
-    let mrope = compile_wgsl(build_vision_mrope_qk_def::<F>(make_builder(), 64))?;
-    let patch_merge = compile_wgsl(build_vision_patch_merge_norm_blk_def::<F>(
-        make_builder(),
+    let mut b = KernelBuilder::default();
+    b.runtime_properties(TargetProperties::default());
+    b.device_properties(&props);
+    AddressType::U32.register(&mut b.scope);
+    b
+}
+
+#[cfg(any(feature = "wgpu", feature = "metal"))]
+pub(crate) fn compile_wgsl_definition(def: KernelDefinition) -> Result<String, String> {
+    use cubecl::wgpu::WgslCompiler;
+    let mut compiler = WgslCompiler::default();
+    let repr = compiler
+        .compile(
+            def,
+            &Default::default(),
+            ExecutionMode::Unchecked,
+            StorageType::Scalar(ElemType::UInt(UIntKind::U32)),
+        )
+        .map_err(|e| format!("WgslCompiler::compile failed: {e:?}"))?;
+    Ok(canonicalize(&repr.to_string()))
+}
+
+/// Lower the three ViT DSL kernels to canonical WGSL source (`--features wgpu` / `--features metal`).
+#[cfg(any(feature = "wgpu", feature = "metal"))]
+pub fn lower_vision_wgsl<F: Float + CubeElement>(
+    max_d: usize,
+    sdpa_nt: usize,
+    norm_nt: usize,
+) -> Result<VisionLoweredBundle, String> {
+    let mrope = compile_wgsl_definition(build_vision_mrope_qk_def::<F>(new_wgsl_builder(), 64))?;
+    let patch_merge = compile_wgsl_definition(build_vision_patch_merge_norm_blk_def::<F>(
+        new_wgsl_builder(),
         norm_nt,
         Target::WebGpu,
     ))?;
-    let varlen_sdpa = compile_wgsl(build_vision_varlen_sdpa_blk_def::<F>(
-        make_builder(),
+    let varlen_sdpa = compile_wgsl_definition(build_vision_varlen_sdpa_blk_def::<F>(
+        new_wgsl_builder(),
         max_d,
         sdpa_nt,
     ))?;
@@ -404,6 +411,34 @@ pub fn lower_vision_wgsl<F: Float + CubeElement>(
         varlen_sdpa,
     })
 }
+
+/// Canonical registry of all 18 hardware/API [`TargetProfile`]s supported by `hanzo-kernel`.
+pub fn all_target_profiles() -> [TargetProfile; 18] {
+    [
+        TargetProfile::cuda(),
+        TargetProfile::rocm_rdna3(),
+        TargetProfile::rocm_rdna4(),
+        TargetProfile::rocm_cdna(),
+        TargetProfile::rocm_gfx1151(),
+        TargetProfile::vulkan_spirv(),
+        TargetProfile::vulkan_radv(),
+        TargetProfile::vulkan_intel_arc(),
+        TargetProfile::vulkan_console_ps5(),
+        TargetProfile::wgpu_dx12_xbox(),
+        TargetProfile::wgpu_dx12_desktop(),
+        TargetProfile::wgpu_webgpu(),
+        TargetProfile::wgpu_webgpu_min_spec(),
+        TargetProfile::metal_apple_silicon(),
+        TargetProfile::cpu_host(),
+        TargetProfile::cpu_avx512(),
+        TargetProfile::cpu_avx2(),
+        TargetProfile::cpu_neon(),
+    ]
+}
+
+/// Process-wide mutex serializing live Metal GPU microbenchmarks across parallel `cargo test` threads.
+#[cfg(all(test, feature = "metal"))]
+pub(crate) static METAL_BENCH_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Lowered backend source bundle for the three ViT DSL kernels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,34 +512,24 @@ mod tests {
 
     #[test]
     fn all_target_profiles_plan_and_validate_vit_kernels() {
-        let profiles = [
-            TargetProfile::cuda(),
-            TargetProfile::rocm_rdna3(),
-            TargetProfile::rocm_rdna4(),
-            TargetProfile::rocm_cdna(),
-            TargetProfile::rocm_gfx1151(),
-            TargetProfile::vulkan_spirv(),
-            TargetProfile::vulkan_radv(),
-            TargetProfile::vulkan_intel_arc(),
-            TargetProfile::vulkan_console_ps5(),
-            TargetProfile::wgpu_dx12_xbox(),
-            TargetProfile::wgpu_dx12_desktop(),
-            TargetProfile::wgpu_webgpu(),
-            TargetProfile::wgpu_webgpu_min_spec(),
-            TargetProfile::metal_apple_silicon(),
-            TargetProfile::cpu_host(),
-            TargetProfile::cpu_avx512(),
-            TargetProfile::cpu_avx2(),
-            TargetProfile::cpu_neon(),
-        ];
+        let profiles = all_target_profiles();
 
         for p in &profiles {
             let plan = plan_vision_for_profile(p).unwrap_or_else(|e| {
                 panic!("ViT plan failed for {:?} ({:?}): {e}", p.api, p.device_class)
             });
+            let delta_plan = crate::vision_delta::plan_vision_delta_for_profile(p).unwrap_or_else(
+                |e| panic!("Vision delta plan failed for {:?} ({:?}): {e}", p.api, p.device_class),
+            );
             assert!(
                 plan.patch_merge_spec.shared_bytes <= p.memory.safe_shared_memory_bytes,
                 "patch_merge shared bytes exceeded on {:?}",
+                p.device_class
+            );
+            assert!(
+                delta_plan.delta_gather_merge_spec.shared_bytes
+                    <= p.memory.safe_shared_memory_bytes,
+                "delta_gather_merge shared bytes exceeded on {:?}",
                 p.device_class
             );
             assert!(
@@ -827,5 +852,10 @@ mod tests {
             1e-6,
         );
         assert!(max_abs_diff(&got_pm, &ref_pm) <= 1e-4);
+
+        let delta_report = crate::vision_delta::verify_and_bench_vision_delta_metal();
+        assert!(delta_report.rmsnorm_max_abs_err < 1e-4);
+        assert!(delta_report.layernorm_vs_full_max_abs_err < 1e-4);
+        assert!(delta_report.speedup > 1.0);
     }
 }

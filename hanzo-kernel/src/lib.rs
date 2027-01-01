@@ -62,6 +62,8 @@ pub mod mmq;
 pub mod quant;
 
 pub mod attn;
+pub mod audio;
+pub mod audio_lower;
 pub mod compiler;
 pub mod dag;
 pub mod dflash2_qsa;
@@ -85,6 +87,7 @@ pub mod rope;
 pub mod route;
 pub mod target;
 pub mod vision;
+pub mod vision_delta;
 pub mod vision_lower;
 pub mod zen6;
 pub mod zen7;
