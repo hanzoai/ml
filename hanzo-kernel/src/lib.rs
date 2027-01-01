@@ -91,8 +91,12 @@ pub mod target;
 pub mod vision;
 pub mod vision_delta;
 pub mod vision_delta_mrope;
+pub mod vision_delta_sdpa;
 pub mod vision_lower;
 pub mod vision_tile_diff;
 pub mod zen6;
 pub mod zen7;
 pub mod zen8;
+
+#[cfg(test)]
+mod pipeline_chain_tests;
