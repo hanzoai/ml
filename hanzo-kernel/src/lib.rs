@@ -90,10 +90,13 @@ pub mod route;
 pub mod target;
 pub mod vision;
 pub mod vision_delta;
+pub mod vision_delta_fp16_fast;
 pub mod vision_delta_mlp;
 pub mod vision_delta_mlp_quant;
 pub mod vision_delta_mrope;
+pub mod vision_delta_mrope_f16;
 pub mod vision_delta_sdpa;
+pub mod vision_delta_sdpa_f16;
 pub mod vision_delta_window_sdpa;
 pub mod vision_lower;
 pub mod vision_tile_diff;
@@ -101,6 +104,8 @@ pub mod zen6;
 pub mod zen7;
 pub mod zen8;
 
+#[cfg(test)]
+mod fp16_encoder_chain_tests;
 #[cfg(test)]
 mod full_encoder_chain_tests;
 #[cfg(test)]
