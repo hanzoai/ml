@@ -12,13 +12,13 @@ __device__ void cast_(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
             out[i] = inp[i];
         }
     }
     else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = inp[strided_i];
         }
     }
@@ -37,13 +37,13 @@ __device__ void cast_fp8_(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
             out[i] = F8E4M3_TO_FLOAT(inp[i]);
         }
     }
     else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = F8E4M3_TO_FLOAT(inp[strided_i]);
         }
     }
@@ -59,13 +59,13 @@ __device__ void cast_fp8_into_(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
             out[i] = __nv_fp8_e4m3((float)inp[i]);
         }
     }
     else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = __nv_fp8_e4m3((float)inp[strided_i]);
         }
     }
@@ -82,13 +82,13 @@ __device__ void cast_through(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
             out[i] = static_cast<T>(static_cast<I>(inp[i]));
         }
     }
     else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = static_cast<T>(static_cast<I>(inp[strided_i]));
         }
     }
@@ -169,13 +169,13 @@ extern "C" __global__ void cast_bf16_f32(
                 out[i] = __bfloat162float(inp[i]);
             }
         } else {
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
                 out[i] = __bfloat162float(inp[i]);
             }
         }
     } else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = __bfloat162float(inp[strided_i]);
         }
     }
@@ -204,13 +204,13 @@ extern "C" __global__ void cast_f32_bf16(
                 out[i] = __float2bfloat16_rn(inp[i]);
             }
         } else {
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
                 out[i] = __float2bfloat16_rn(inp[i]);
             }
         }
     } else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = __float2bfloat16_rn(inp[strided_i]);
         }
     }

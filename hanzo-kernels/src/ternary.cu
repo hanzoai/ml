@@ -18,15 +18,15 @@ extern "C" __global__ void FN_NAME(  \
     if (is_contiguous(num_dims, dims, strides) \
         && is_contiguous(num_dims, dims, strides_f) \
         && is_contiguous(num_dims, dims, strides_t)) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
             out[i] = ids[i] ? t[i] : f[i]; \
         } \
     } \
     else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides); \
-            unsigned strided_i_t = get_strided_index(i, num_dims, dims, strides_t); \
-            unsigned strided_i_f = get_strided_index(i, num_dims, dims, strides_f); \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides); \
+            size_t strided_i_t = get_strided_index(i, num_dims, dims, strides_t); \
+            size_t strided_i_f = get_strided_index(i, num_dims, dims, strides_f); \
             out[i] = ids[strided_i] ? t[strided_i_t] : f[strided_i_f]; \
         } \
     } \

@@ -53,16 +53,16 @@ __device__ void index_select(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     bool b = is_contiguous(num_dims, dims, strides);
-    for (unsigned int dst_i = blockIdx.x * blockDim.x + threadIdx.x; dst_i < numel; dst_i += blockDim.x * gridDim.x) {
-          unsigned int left_i = dst_i / (ids_dim_size * right_size);
-          unsigned int id_i = dst_i / right_size % ids_dim_size;
-          unsigned int right_i = dst_i % right_size;
+    for (size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; dst_i < numel; dst_i += (size_t)blockDim.x * gridDim.x) {
+          size_t left_i = dst_i / (ids_dim_size * right_size);
+          size_t id_i = dst_i / right_size % ids_dim_size;
+          size_t right_i = dst_i % right_size;
           if (ids[id_i] == max_value<I>()) {
             out[dst_i] = static_cast<T>(0);
           } else {
             assert(ids[id_i] < src_dim_size);
-            unsigned int src_i = left_i * (src_dim_size * right_size) + ids[id_i] * right_size + right_i;
-            unsigned strided_i = b ? src_i : get_strided_index(src_i, num_dims, dims, strides);
+            size_t src_i = left_i * (src_dim_size * right_size) + (size_t)ids[id_i] * right_size + right_i;
+            size_t strided_i = b ? src_i : get_strided_index(src_i, num_dims, dims, strides);
             out[dst_i] = inp[strided_i];
           }
     }
@@ -93,7 +93,7 @@ __device__ void gather(
     const size_t ids_dim_size,
     const size_t right_size
 ) {
-    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
         size_t post = i % right_size;
         const I idx = ids[i];
         if (ids[i] == max_value<I>()) {
@@ -131,7 +131,7 @@ __device__ void index_add(
     const size_t right_size
 ) {
       const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+      for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
           const size_t pre = i / right_size;
           const size_t post = i % right_size;
           for (unsigned int j = 0; j < ids_dim_size; ++j) {
@@ -160,7 +160,7 @@ __device__ void scatter_add_f8(
     const size_t right_size
 ) {
       const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+      for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
           const size_t pre = i / right_size;
           const size_t post = i % right_size;
           for (unsigned int j = 0; j < src_dim_size; ++j) {
@@ -184,7 +184,7 @@ __device__ void index_add_f8(
     const size_t right_size
 ) {
       const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+      for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
           const size_t pre = i / right_size;
           const size_t post = i % right_size;
           for (unsigned int j = 0; j < ids_dim_size; ++j) {
@@ -232,7 +232,7 @@ __device__ void scatter(
     const size_t right_size
 ) {
       const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+      for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
           const size_t pre = i / right_size;
           const size_t post = i % right_size;
           for (unsigned int j = 0; j < src_dim_size; ++j) {
@@ -258,7 +258,7 @@ __device__ void scatter_add(
     const size_t right_size
 ) {
       const size_t numel = left_size * right_size;
-      for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+      for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
           const size_t pre = i / right_size;
           const size_t post = i % right_size;
           for (unsigned int j = 0; j < src_dim_size; ++j) {

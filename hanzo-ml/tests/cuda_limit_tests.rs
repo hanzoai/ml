@@ -3,29 +3,30 @@ use hanzo_ml::{Result, Shape};
 
 #[test]
 fn test_cuda_max_element_limit() -> Result<()> {
-    assert_eq!(MAX_CUDA_ELEMENTS, 2_147_483_647);
-    assert_eq!(MAX_CUDA_ELEMENTS, i32::MAX as usize);
+    assert_eq!(MAX_CUDA_ELEMENTS, 1usize << 40);
+    assert!(MAX_CUDA_ELEMENTS > i32::MAX as usize);
 
     // Boundary conditions:
     // Exactly at the boundary: must succeed.
     assert!(check_elem_count(MAX_CUDA_ELEMENTS).is_ok());
 
-    // Below the boundary: must succeed.
+    // Below the boundary (including > 2^31 tensors like PLE tables & batched lm_head): must succeed.
     assert!(check_elem_count(0).is_ok());
     assert!(check_elem_count(1024).is_ok());
+    assert!(check_elem_count(2_709_520_384).is_ok());
+    assert!(check_elem_count(3_221_225_472).is_ok());
+    assert!(check_elem_count(6_610_223_104).is_ok());
     assert!(check_elem_count(MAX_CUDA_ELEMENTS - 1).is_ok());
 
-    // One past the boundary: must be refused.
+    // One past the 64-bit safety boundary: must be refused.
     assert!(check_elem_count(MAX_CUDA_ELEMENTS + 1).is_err());
     assert!(check_elem_count(usize::MAX).is_err());
 
-    // Specific case from LLM.md:
-    // Padded F32 pass at 16,384 tokens with 12 heads:
-    // 16,384 * 16,384 * 12 = 3,221,225,472 scores (> 2^31 - 1)
+    // 64-bit grid-stride shapes > 2^31 must succeed cleanly:
     let shape = Shape::from((16384, 16384, 12));
     assert_eq!(shape.elem_count(), 3_221_225_472);
-    assert!(check_elem_count(shape.elem_count()).is_err());
-    assert!(check_shape_elem_count(&shape).is_err());
+    assert!(check_elem_count(shape.elem_count()).is_ok());
+    assert_eq!(check_shape_elem_count(&shape)?, 3_221_225_472);
 
     Ok(())
 }
@@ -63,7 +64,7 @@ fn test_cuda_device_refuses_large_tensor() -> Result<()> {
         return Ok(());
     }
     let dev = hanzo_ml::Device::new_cuda(0)?;
-    let shape = Shape::from((16384, 16384, 12));
+    let shape = Shape::from((MAX_CUDA_ELEMENTS + 1, 1));
     let res = hanzo_ml::Tensor::zeros(shape, hanzo_ml::DType::F32, &dev);
     assert!(res.is_err());
     Ok(())
@@ -75,9 +76,9 @@ fn test_cuda_refuses_broadcast_to_device() -> Result<()> {
         return Ok(());
     }
     let cuda_dev = hanzo_ml::Device::new_cuda(0)?;
-    // Create a 1-element tensor on CPU, then broadcast it to > 2^31 elements
+    // Create a 1-element tensor on CPU, then broadcast it past MAX_CUDA_ELEMENTS
     let cpu_t = hanzo_ml::Tensor::zeros((1, 1), hanzo_ml::DType::F32, &hanzo_ml::Device::Cpu)?;
-    let broadcasted = cpu_t.broadcast_as((16384, 16384, 12))?;
+    let broadcasted = cpu_t.broadcast_as((MAX_CUDA_ELEMENTS + 1, 1))?;
     // Moving this broadcasted tensor to CUDA must be refused
     let res = broadcasted.to_device(&cuda_dev);
     assert!(res.is_err());
@@ -91,7 +92,7 @@ fn test_cuda_refuses_broadcast_as() -> Result<()> {
     }
     let cuda_dev = hanzo_ml::Device::new_cuda(0)?;
     let cuda_t = hanzo_ml::Tensor::zeros((1, 1), hanzo_ml::DType::F32, &cuda_dev)?;
-    let res = cuda_t.broadcast_as((16384, 16384, 12));
+    let res = cuda_t.broadcast_as((MAX_CUDA_ELEMENTS + 1, 1));
     assert!(res.is_err());
     Ok(())
 }

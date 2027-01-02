@@ -4,7 +4,7 @@
 
 template<typename T>
 __device__ void fill_with(T *buf, T value, const size_t numel) {
-    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
         buf[i] = value;
     }
 }
@@ -16,13 +16,12 @@ extern "C" __global__ void fill_f64(double *buf, double value, const size_t nume
 
 template<typename T>
 __device__ void copy2d(const T *src, T *dst, uint32_t d1, uint32_t d2, uint32_t src_s, uint32_t dst_s) {
-  uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= d1 * d2) {
-    return;
+  const size_t total = (size_t)d1 * (size_t)d2;
+  for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)blockDim.x * gridDim.x) {
+    size_t idx1 = idx / d2;
+    size_t idx2 = idx - (size_t)d2 * idx1;
+    dst[idx1 * dst_s + idx2] = src[idx1 * src_s + idx2];
   }
-  uint32_t idx1 = idx / d2;
-  uint32_t idx2 = idx - d2 * idx1;
-  dst[idx1 * dst_s + idx2] = src[idx1 * src_s + idx2];
 }
 
 #define COPY2D_OP(TYPENAME, FNNAME) \
@@ -48,13 +47,13 @@ extern "C" __global__ void FN_NAME( \
     const size_t *dims = info; \
     const size_t *strides = info + num_dims; \
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
             out[i] = inp; \
         } \
     } \
     else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides); \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides); \
             out[strided_i] = inp; \
         } \
     } \

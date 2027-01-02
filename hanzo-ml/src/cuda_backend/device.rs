@@ -72,10 +72,37 @@ impl CudaCaptureConstSlab {
 const CUDA_GRAPH_HTOD_CACHE_MAX_BYTES: usize = 4096;
 
 /// Maximum number of elements supported in a single CUDA allocation or tensor.
-/// CUDA kernel index calculations (and `LaunchConfig`) typically rely on 32-bit signed
-/// integers (`int` / `i32`). Elements beyond `i32::MAX` (2^31 - 1 = 2,147,483,647) silently
-/// overflow thread/block indexing, causing computational corruption.
-pub const MAX_CUDA_ELEMENTS: usize = i32::MAX as usize; // 2,147,483,647
+/// All CUDA elementwise/strided kernels use 64-bit `size_t` indexing and 64-bit
+/// `launch_cfg_for_num_elems`, so tensors beyond `i32::MAX` (e.g. 2.7B PLE tables
+/// or 6.6B batched projections) execute without 32-bit overflow.
+pub const MAX_CUDA_ELEMENTS: usize = 1usize << 40; // 1,099,511,627,776 (1T elements)
+
+/// Maximum 1D `gridDim.x` supported on SM 3.0+ CUDA devices (`2^31 - 1`).
+/// With 1024 threads/block, `MAX_CUDA_GRID_BLOCKS` covers `> 2.19T` elements in one launch
+/// (exceeding `MAX_CUDA_ELEMENTS`), while grid-stride loops cover any remainder cleanly.
+pub const MAX_CUDA_GRID_BLOCKS: u32 = i32::MAX as u32;
+
+/// 64-bit safe replacement for `LaunchConfig::for_num_elems(numel as u32)`.
+/// Avoids truncating `numel > u32::MAX` to `u32` when computing `grid_dim.x`.
+#[inline]
+pub fn launch_cfg_for_num_elems(numel: usize) -> cudarc::driver::LaunchConfig {
+    const BLOCK_DIM: u32 = 1024;
+    if numel == 0 {
+        return cudarc::driver::LaunchConfig {
+            grid_dim: (0, 1, 1),
+            block_dim: (BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+    }
+    let blocks = numel
+        .div_ceil(BLOCK_DIM as usize)
+        .min(MAX_CUDA_GRID_BLOCKS as usize) as u32;
+    cudarc::driver::LaunchConfig {
+        grid_dim: (blocks.max(1), 1, 1),
+        block_dim: (BLOCK_DIM, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
 
 #[inline]
 pub fn check_elem_count(len: usize) -> Result<()> {

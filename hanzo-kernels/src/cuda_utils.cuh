@@ -26,13 +26,13 @@ __device__ bool is_contiguous(
     return true;
 }
 
-__device__ unsigned int get_strided_index(
-    unsigned int idx,
+__device__ size_t get_strided_index(
+    size_t idx,
     const size_t num_dims,
     const size_t *dims,
     const size_t *strides
 ) {
-    unsigned int strided_i = 0;
+    size_t strided_i = 0;
     for (unsigned int d = 0; d < num_dims; d++) {
         unsigned int dim_idx = num_dims - 1 - d;
         strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
@@ -41,15 +41,15 @@ __device__ unsigned int get_strided_index(
     return strided_i;
 }
 
-__device__ unsigned int restrided(
-    const unsigned int strided_i,
+__device__ size_t restrided(
+    const size_t strided_i,
     const size_t num_dims,
     const size_t *dims,
     const size_t *strides,
     const size_t *new_strides
 ) {
-    unsigned int idx = 0;
-    for (int d = 0; d < num_dims; d++) {
+    size_t idx = 0;
+    for (unsigned int d = 0; d < num_dims; d++) {
         idx += (strides[d] == 0 ? 0 : (strided_i / strides[d]) % dims[d]) * new_strides[d];
     }
     return idx;
@@ -79,7 +79,7 @@ __device__ void chunk_sum(
     __shared__ T buf[1024];
 
     // assumes that threads where i >= numel have already exited
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int block_i = threadIdx.x;
 
     // Fall back to atomicAdd if chunk_len is small to reduce overhead
@@ -89,7 +89,7 @@ __device__ void chunk_sum(
     }
     buf[block_i] = data;
 
-    unsigned int chunk_i = i % chunk_len;
+    unsigned int chunk_i = (unsigned int)(i % chunk_len);
     unsigned int chunk_start = max((int)(block_i - chunk_i), 0);
     unsigned int chunk_end = min((unsigned int)(block_i + chunk_len - chunk_i), blockDim.x);
 

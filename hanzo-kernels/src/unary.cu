@@ -14,14 +14,14 @@ extern "C" __global__ void FN_NAME( \
     const size_t *dims = info; \
     const size_t *strides = info + num_dims; \
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
             TYPENAME x = inp ? inp[i] : out[i]; \
             out[i] = FUNC; \
         } \
     } \
     else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides); \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides); \
             TYPENAME x = inp ? inp[strided_i] : out[i]; \
             out[i] = FUNC; \
         } \
@@ -77,14 +77,14 @@ extern "C" __global__ void FN_NAME( \
     const size_t *dims = info; \
     const size_t *strides = info + num_dims; \
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
             TYPENAME x = inp ? inp[i] : out[i]; \
             out[i] = FUNC; \
         } \
     } \
     else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides); \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides); \
             TYPENAME x = inp ? inp[strided_i] : out[i]; \
             out[i] = FUNC; \
         } \
@@ -115,7 +115,7 @@ extern "C" __global__ void FN_NAME( \
             const size_t vec_numel = numel / 8; \
             const float4 *inp4 = reinterpret_cast<const float4*>(inp); \
             float4 *out4 = reinterpret_cast<float4*>(out); \
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float4 v = inp4[i]; \
                 __nv_bfloat16 *vp = reinterpret_cast<__nv_bfloat16*>(&v); \
                 _Pragma("unroll") \
@@ -126,19 +126,19 @@ extern "C" __global__ void FN_NAME( \
                 out4[i] = v; \
             } \
             const size_t tail_start = vec_numel * 8; \
-            for (unsigned int i = tail_start + blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float xf = __bfloat162float(inp ? inp[i] : out[i]); \
                 out[i] = __float2bfloat16(FLOAT_FUNC); \
             } \
         } else { \
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float xf = __bfloat162float(inp ? inp[i] : out[i]); \
                 out[i] = __float2bfloat16(FLOAT_FUNC); \
             } \
         } \
     } else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides); \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides); \
             float xf = __bfloat162float(inp ? inp[strided_i] : out[i]); \
             out[i] = __float2bfloat16(FLOAT_FUNC); \
         } \
@@ -160,21 +160,21 @@ extern "C" __global__ void ucopy_bf16(
             const size_t vec_numel = numel / 8;
             const float4 *inp4 = reinterpret_cast<const float4*>(inp);
             float4 *out4 = reinterpret_cast<float4*>(out);
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) {
                 out4[i] = inp4[i];
             }
             const size_t tail_start = vec_numel * 8;
-            for (unsigned int i = tail_start + blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
                 out[i] = inp ? inp[i] : out[i];
             }
         } else {
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
                 out[i] = inp ? inp[i] : out[i];
             }
         }
     } else {
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
-            unsigned strided_i = get_strided_index(i, num_dims, dims, strides);
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+            size_t strided_i = get_strided_index(i, num_dims, dims, strides);
             out[i] = inp ? inp[strided_i] : out[i];
         }
     }

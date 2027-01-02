@@ -15,17 +15,17 @@ extern "C" __global__ void FN_NAME( \
     bool lhs_cont = dims_and_strides == nullptr || is_contiguous(num_dims, dims, lhs_strides); \
     bool rhs_cont = dims_and_strides == nullptr || is_contiguous(num_dims, dims, rhs_strides); \
     if (lhs_cont && rhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
             TYPENAME x = lhs[i]; \
             TYPENAME y = rhs[i]; \
             out[i] = FUNC; \
         } \
     } else if (lhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; \
-            unsigned int rhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; \
+            size_t rhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; \
                 rhs_i += i_dim * rhs_strides[d]; \
                 tmp_i /= dims[d]; \
             } \
@@ -34,11 +34,11 @@ extern "C" __global__ void FN_NAME( \
             out[i] = FUNC; \
         } \
     } else if (rhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; \
-            unsigned int lhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; \
+            size_t lhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; \
                 lhs_i += i_dim * lhs_strides[d]; \
                 tmp_i /= dims[d]; \
             } \
@@ -47,12 +47,12 @@ extern "C" __global__ void FN_NAME( \
             out[i] = FUNC; \
         } \
     } else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; \
-            unsigned int lhs_i = 0; \
-            unsigned int rhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; \
+            size_t lhs_i = 0; \
+            size_t rhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; \
                 lhs_i += i_dim * lhs_strides[d]; \
                 rhs_i += i_dim * rhs_strides[d]; \
                 tmp_i /= dims[d]; \
@@ -92,7 +92,7 @@ extern "C" __global__ void FN_NAME( \
             const float4 *lhs4 = reinterpret_cast<const float4*>(lhs); \
             const float4 *rhs4 = reinterpret_cast<const float4*>(rhs); \
             float4 *out4 = reinterpret_cast<float4*>(out); \
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float4 a = lhs4[i]; \
                 float4 b = rhs4[i]; \
                 __nv_bfloat162 *a2 = reinterpret_cast<__nv_bfloat162*>(&a); \
@@ -104,39 +104,39 @@ extern "C" __global__ void FN_NAME( \
                 out4[i] = a; \
             } \
             const size_t tail_start = vec_numel * 8; \
-            for (unsigned int i = tail_start + blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
                 __nv_bfloat16 x = lhs[i], y = rhs[i]; \
                 out[i] = SCALAR_FUNC; \
             } \
         } else { \
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
                 __nv_bfloat16 x = lhs[i], y = rhs[i]; \
                 out[i] = SCALAR_FUNC; \
             } \
         } \
     } else if (lhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; unsigned int rhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; size_t rhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; rhs_i += i_dim * rhs_strides[d]; tmp_i /= dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; rhs_i += i_dim * rhs_strides[d]; tmp_i /= dims[d]; \
             } \
             __nv_bfloat16 x = lhs[i], y = rhs[rhs_i]; \
             out[i] = SCALAR_FUNC; \
         } \
     } else if (rhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; unsigned int lhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; size_t lhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; lhs_i += i_dim * lhs_strides[d]; tmp_i /= dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; lhs_i += i_dim * lhs_strides[d]; tmp_i /= dims[d]; \
             } \
             __nv_bfloat16 x = lhs[lhs_i], y = rhs[i]; \
             out[i] = SCALAR_FUNC; \
         } \
     } else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; unsigned int lhs_i = 0, rhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; size_t lhs_i = 0, rhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; \
                 lhs_i += i_dim * lhs_strides[d]; rhs_i += i_dim * rhs_strides[d]; \
                 tmp_i /= dims[d]; \
             } \
@@ -171,45 +171,45 @@ extern "C" __global__ void FN_NAME( \
             const float4 *lhs4 = reinterpret_cast<const float4*>(lhs); \
             const float4 *rhs4 = reinterpret_cast<const float4*>(rhs); \
             float4 *out4 = reinterpret_cast<float4*>(out); \
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float4 a = lhs4[i], b = rhs4[i]; \
                 F4_BODY \
                 out4[i] = a; \
             } \
             const size_t tail_start = vec_numel * 4; \
-            for (unsigned int i = tail_start + blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float x = lhs[i], y = rhs[i]; \
                 out[i] = SCALAR_FUNC; \
             } \
         } else { \
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float x = lhs[i], y = rhs[i]; \
                 out[i] = SCALAR_FUNC; \
             } \
         } \
     } else if (lhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; unsigned int rhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; size_t rhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; rhs_i += i_dim * rhs_strides[d]; tmp_i /= dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; rhs_i += i_dim * rhs_strides[d]; tmp_i /= dims[d]; \
             } \
             float x = lhs[i], y = rhs[rhs_i]; \
             out[i] = SCALAR_FUNC; \
         } \
     } else if (rhs_cont) { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; unsigned int lhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; size_t lhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; lhs_i += i_dim * lhs_strides[d]; tmp_i /= dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; lhs_i += i_dim * lhs_strides[d]; tmp_i /= dims[d]; \
             } \
             float x = lhs[lhs_i], y = rhs[i]; \
             out[i] = SCALAR_FUNC; \
         } \
     } else { \
-        for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) { \
-            unsigned int tmp_i = i; unsigned int lhs_i = 0, rhs_i = 0; \
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
+            size_t tmp_i = i; size_t lhs_i = 0, rhs_i = 0; \
             for (int d = num_dims - 1; d >= 0; d--) { \
-                unsigned int i_dim = tmp_i % dims[d]; \
+                size_t i_dim = tmp_i % dims[d]; \
                 lhs_i += i_dim * lhs_strides[d]; rhs_i += i_dim * rhs_strides[d]; \
                 tmp_i /= dims[d]; \
             } \

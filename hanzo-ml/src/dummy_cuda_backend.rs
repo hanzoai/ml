@@ -5,16 +5,16 @@ use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, DType, Error, Layout, Result, Shape};
 
 /// Maximum number of elements supported in a single CUDA allocation or tensor.
-/// CUDA kernel index calculations (and `LaunchConfig`) typically rely on 32-bit signed
-/// integers (`int` / `i32`). Elements beyond `i32::MAX` (2^31 - 1 = 2,147,483,647) silently
-/// overflow thread/block indexing, causing computational corruption.
-pub const MAX_CUDA_ELEMENTS: usize = i32::MAX as usize; // 2,147,483,647
+/// All CUDA elementwise/strided kernels use 64-bit `size_t` grid-stride indexing
+/// with grid-capped `launch_cfg_for_num_elems`, so tensors beyond `i32::MAX`
+/// (e.g. 2.7B PLE tables or 6.6B batched projections) execute without 32-bit overflow.
+pub const MAX_CUDA_ELEMENTS: usize = 1usize << 40; // 1,099,511,627,776 (1T elements)
 
 #[inline]
 pub fn check_elem_count(len: usize) -> Result<()> {
     if len > MAX_CUDA_ELEMENTS {
         crate::bail!(
-            "tensor element count {len} exceeds maximum CUDA 32-bit element limit ({MAX_CUDA_ELEMENTS}); use tiled operations instead"
+            "tensor element count {len} exceeds maximum CUDA element limit ({MAX_CUDA_ELEMENTS})"
         );
     }
     Ok(())
@@ -33,7 +33,7 @@ pub fn check_shape_elem_count(shape: &Shape) -> Result<usize> {
             Some(c) if c <= MAX_CUDA_ELEMENTS => count = c,
             _ => {
                 crate::bail!(
-                    "tensor element count exceeds maximum CUDA 32-bit element limit ({MAX_CUDA_ELEMENTS}); use tiled operations instead"
+                    "tensor element count exceeds maximum CUDA element limit ({MAX_CUDA_ELEMENTS})"
                 );
             }
         }

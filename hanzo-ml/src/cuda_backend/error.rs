@@ -44,7 +44,7 @@ pub enum CudaError {
         module_name: String,
     },
 
-    #[error("tensor element count {elem_count} exceeds maximum CUDA 32-bit element limit ({max_elements}); use tiled operations instead")]
+    #[error("tensor element count {elem_count} exceeds maximum CUDA element limit ({max_elements})")]
     TooManyElements {
         elem_count: usize,
         max_elements: usize,
