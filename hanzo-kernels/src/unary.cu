@@ -111,9 +111,10 @@ extern "C" __global__ void FN_NAME( \
     const size_t *dims = info; \
     const size_t *strides = info + num_dims; \
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) { \
-        if (numel >= 8 && is_aligned_16(inp) && is_aligned_16(out)) { \
+        const __nv_bfloat16 *src = inp ? inp : out; \
+        if (numel >= 8 && is_aligned_16(src) && is_aligned_16(out)) { \
             const size_t vec_numel = numel / 8; \
-            const float4 *inp4 = reinterpret_cast<const float4*>(inp); \
+            const float4 *inp4 = reinterpret_cast<const float4*>(src); \
             float4 *out4 = reinterpret_cast<float4*>(out); \
             for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) { \
                 float4 v = inp4[i]; \
@@ -127,12 +128,12 @@ extern "C" __global__ void FN_NAME( \
             } \
             const size_t tail_start = vec_numel * 8; \
             for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
-                float xf = __bfloat162float(inp ? inp[i] : out[i]); \
+                float xf = __bfloat162float(src[i]); \
                 out[i] = __float2bfloat16(FLOAT_FUNC); \
             } \
         } else { \
             for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) { \
-                float xf = __bfloat162float(inp ? inp[i] : out[i]); \
+                float xf = __bfloat162float(src[i]); \
                 out[i] = __float2bfloat16(FLOAT_FUNC); \
             } \
         } \
@@ -156,6 +157,9 @@ extern "C" __global__ void ucopy_bf16(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
+        if (inp == nullptr) {
+            return;
+        }
         if (numel >= 8 && is_aligned_16(inp) && is_aligned_16(out)) {
             const size_t vec_numel = numel / 8;
             const float4 *inp4 = reinterpret_cast<const float4*>(inp);
@@ -182,24 +186,24 @@ extern "C" __global__ void ucopy_bf16(
 
 UNARY_OP_BF16_VEC(usilu_bf16, xf / (1.0f + expf(-xf)))
 UNARY_OP_BF16_VEC(usigmoid_bf16, 1.0f / (1.0f + expf(-xf)))
+UNARY_OP_BF16_VEC(uexp_bf16, expf(xf))
+UNARY_OP_BF16_VEC(ulog_bf16, logf(xf))
+UNARY_OP_BF16_VEC(utanh_bf16, tanhf(xf))
+UNARY_OP_BF16_VEC(uerf_bf16, erff(xf))
+UNARY_OP_BF16_VEC(usqrt_bf16, sqrtf(xf))
+UNARY_OP_BF16_VEC(ugelu_bf16, gelu_fwd(xf))
+UNARY_OP_BF16_VEC(ugelu_erf_bf16, gelu_erf_fwd(xf))
 
 UNARY_OP(__nv_bfloat16, uneg_bf16, -x)
 UNARY_OP(__nv_bfloat16, urecip_bf16, recipg(x))
-UNARY_OP(__nv_bfloat16, uexp_bf16, expg(x))
-UNARY_OP(__nv_bfloat16, ulog_bf16, logg(x))
 UNARY_OP(__nv_bfloat16, usin_bf16, sing(x))
 UNARY_OP(__nv_bfloat16, ucos_bf16, cosg(x))
-UNARY_OP(__nv_bfloat16, utanh_bf16, tanhg(x))
-UNARY_OP(__nv_bfloat16, uerf_bf16, erfg(x))
 UNARY_OP(__nv_bfloat16, uceil_bf16, ceilg(x))
 UNARY_OP(__nv_bfloat16, ufloor_bf16, floorg(x))
 UNARY_OP(__nv_bfloat16, uround_bf16, roundg(x))
 UNARY_OP(__nv_bfloat16, unormcdf_bf16, normcdfg(x))
 UNARY_OP(__nv_bfloat16, uabs_bf16, absg(x))
 UNARY_OP(__nv_bfloat16, usqr_bf16, x*x)
-UNARY_OP(__nv_bfloat16, usqrt_bf16, sqrtg(x))
-UNARY_OP(__nv_bfloat16, ugelu_bf16, gelu_fwd(x))
-UNARY_OP(__nv_bfloat16, ugelu_erf_bf16, gelu_erf_fwd(x))
 UNARY_OP(__nv_bfloat16, urelu_bf16, relu_fwd(x))
 UNARY_OP1(__nv_bfloat16, uelu_bf16, elu_fwd(x, param))
 UNARY_OP1(__nv_bfloat16, upowf_bf16, powg(x, param))

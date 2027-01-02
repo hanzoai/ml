@@ -90,10 +90,12 @@ impl hanzo_ml::CustomOp1 for Sigmoid {
     ) -> Result<(hanzo_ml::CudaStorage, Shape)> {
         use hanzo_ml::backend::BackendStorage;
         use hanzo_ml::cuda_backend::cudarc::driver::{
-            CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg, ValidAsZeroBits,
+            CudaSlice, DeviceRepr, PushKernelArg, ValidAsZeroBits,
         };
         use hanzo_ml::cuda_backend::SlicePtrOrNull;
-        use hanzo_ml::cuda_backend::{kernel_name, kernels, Map1, WrapErr};
+        use hanzo_ml::cuda_backend::{
+            kernel_name, kernels, launch_cfg_for_num_elems, Map1, WrapErr,
+        };
         use hanzo_ml::{CudaDevice, WithDType};
 
         struct S;
@@ -107,7 +109,7 @@ impl hanzo_ml::CustomOp1 for Sigmoid {
                 let shape = layout.shape();
                 let dims = shape.dims();
                 let el_count = shape.elem_count();
-                let cfg = LaunchConfig::for_num_elems(el_count as u32);
+                let cfg = launch_cfg_for_num_elems(el_count);
                 let ds = SlicePtrOrNull::params_from_layout(dev, layout)?;
                 let src = &src.slice(layout.start_offset()..);
                 let func = dev.get_or_load_func(&kernel_name::<T>("usigmoid"), &kernels::UNARY)?;

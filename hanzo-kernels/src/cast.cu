@@ -155,17 +155,37 @@ extern "C" __global__ void cast_bf16_f32(
         if (numel >= 8 && is_aligned_16(inp)) {
             const size_t vec_numel = numel / 8;
             const float4 *inp4 = reinterpret_cast<const float4*>(inp);
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += blockDim.x * gridDim.x) {
-                float4 v = inp4[i];
-                const __nv_bfloat16 *bp = reinterpret_cast<const __nv_bfloat16*>(&v);
-                float *outp = out + i * 8;
-                #pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    outp[j] = __bfloat162float(bp[j]);
+            if (is_aligned_16(out)) {
+                float4 *out4 = reinterpret_cast<float4*>(out);
+                for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) {
+                    float4 v = inp4[i];
+                    const __nv_bfloat16 *bp = reinterpret_cast<const __nv_bfloat16*>(&v);
+                    out4[i * 2] = make_float4(
+                        __bfloat162float(bp[0]),
+                        __bfloat162float(bp[1]),
+                        __bfloat162float(bp[2]),
+                        __bfloat162float(bp[3])
+                    );
+                    out4[i * 2 + 1] = make_float4(
+                        __bfloat162float(bp[4]),
+                        __bfloat162float(bp[5]),
+                        __bfloat162float(bp[6]),
+                        __bfloat162float(bp[7])
+                    );
+                }
+            } else {
+                for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) {
+                    float4 v = inp4[i];
+                    const __nv_bfloat16 *bp = reinterpret_cast<const __nv_bfloat16*>(&v);
+                    float *outp = out + i * 8;
+                    #pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        outp[j] = __bfloat162float(bp[j]);
+                    }
                 }
             }
             const size_t tail_start = vec_numel * 8;
-            for (unsigned int i = tail_start + blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
                 out[i] = __bfloat162float(inp[i]);
             }
         } else {
@@ -188,10 +208,33 @@ extern "C" __global__ void cast_f32_bf16(
     const size_t *dims = info;
     const size_t *strides = info + num_dims;
     if (info == nullptr || is_contiguous(num_dims, dims, strides)) {
-        if (numel >= 4 && is_aligned_16(inp)) {
+        if (numel >= 8 && is_aligned_16(inp) && is_aligned_16(out)) {
+            const size_t vec_numel = numel / 8;
+            const float4 *inp4 = reinterpret_cast<const float4*>(inp);
+            float4 *out4 = reinterpret_cast<float4*>(out);
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) {
+                float4 v0 = inp4[i * 2];
+                float4 v1 = inp4[i * 2 + 1];
+                float4 outv;
+                __nv_bfloat16 *outp = reinterpret_cast<__nv_bfloat16*>(&outv);
+                outp[0] = __float2bfloat16_rn(v0.x);
+                outp[1] = __float2bfloat16_rn(v0.y);
+                outp[2] = __float2bfloat16_rn(v0.z);
+                outp[3] = __float2bfloat16_rn(v0.w);
+                outp[4] = __float2bfloat16_rn(v1.x);
+                outp[5] = __float2bfloat16_rn(v1.y);
+                outp[6] = __float2bfloat16_rn(v1.z);
+                outp[7] = __float2bfloat16_rn(v1.w);
+                out4[i] = outv;
+            }
+            const size_t tail_start = vec_numel * 8;
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
+                out[i] = __float2bfloat16_rn(inp[i]);
+            }
+        } else if (numel >= 4 && is_aligned_16(inp)) {
             const size_t vec_numel = numel / 4;
             const float4 *inp4 = reinterpret_cast<const float4*>(inp);
-            for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vec_numel; i += (size_t)blockDim.x * gridDim.x) {
                 float4 v = inp4[i];
                 __nv_bfloat16 *outp = out + i * 4;
                 outp[0] = __float2bfloat16_rn(v.x);
@@ -200,7 +243,7 @@ extern "C" __global__ void cast_f32_bf16(
                 outp[3] = __float2bfloat16_rn(v.w);
             }
             const size_t tail_start = vec_numel * 4;
-            for (unsigned int i = tail_start + blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += blockDim.x * gridDim.x) {
+            for (size_t i = tail_start + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += (size_t)blockDim.x * gridDim.x) {
                 out[i] = __float2bfloat16_rn(inp[i]);
             }
         } else {

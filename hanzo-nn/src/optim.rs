@@ -387,7 +387,7 @@ mod fused {
             let mut b = func.builder();
             hanzo_ml::builder_arg!(
                 b,
-                n as u32,
+                n,
                 s.lr,
                 s.beta1,
                 s.beta2,
@@ -460,7 +460,7 @@ mod fused {
             // SAFETY: every block writes its entry.
             let part = unsafe { dev.alloc::<f32>(blocks)? };
             let mut b = func.builder();
-            hanzo_ml::builder_arg!(b, n as u32);
+            hanzo_ml::builder_arg!(b, n);
             b.arg(&x);
             b.arg(&part);
             // SAFETY: ffi.

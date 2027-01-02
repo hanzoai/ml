@@ -5,7 +5,7 @@
 BINARY_OP_BF16_VEC(badd_bf16, __hadd2, x + y)
 BINARY_OP_BF16_VEC(bmul_bf16, __hmul2, x * y)
 BINARY_OP(__nv_bfloat16, bdiv_bf16, x / y)
-BINARY_OP(__nv_bfloat16, bsub_bf16, x - y)
+BINARY_OP_BF16_VEC(bsub_bf16, __hsub2, x - y)
 BINARY_OP(__nv_bfloat16, bmaximum_bf16, maxg(x, y))
 BINARY_OP(__nv_bfloat16, bminimum_bf16, ming(x, y))
 BINARY_OP_OUT(__nv_bfloat16, uint8_t, eq_bf16, x == y)
@@ -61,7 +61,7 @@ BINARY_OP(double, bmul_f64, x * y);
 BINARY_OP(uint8_t, bmul_u8, x * y);
 BINARY_OP(uint32_t, bmul_u32, x * y);
 BINARY_OP(int64_t, bmul_i64, x * y);
-BINARY_OP(float, bsub_f32, x - y)
+BINARY_OP_F32_VEC(bsub_f32, a.x -= b.x; a.y -= b.y; a.z -= b.z; a.w -= b.w;, x - y)
 BINARY_OP(double, bsub_f64, x - y);
 BINARY_OP(uint8_t, bsub_u8, x - y);
 BINARY_OP(uint32_t, bsub_u32, x - y);

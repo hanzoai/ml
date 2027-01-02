@@ -20,7 +20,7 @@ __device__ void conv1d(
   const size_t *src_s = info + 3;
   const size_t *k_dims = info + 6;
   const size_t *k_s = info + 9;
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t k_size = k_dims[2];
   const size_t c_out = k_dims[0];
   const size_t c_in = src_dims[1];
@@ -63,7 +63,7 @@ __device__ void im2col1d(
     const T *src,
     T *dst
 ) {
-  const size_t thread_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t thread_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // dst: (b_size, l_out, c_in, l_k)
   // src: (b_size, c_in, l_in)
   if (thread_i >= numel) {
@@ -108,7 +108,7 @@ __device__ void col2im1d(
     const T *src,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, l_in, c_out, l_k)
   // dst: (b_size, c_out, l_out)
   if (dst_i >= dst_el) {
@@ -155,7 +155,7 @@ __device__ void im2col(
     const T *src,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // dst: (b_size, h_out, w_out, c_in, h_k, w_k)
   // src: (b_size, c_in, h_in, w_in)
   if (dst_i >= dst_numel) {
@@ -219,7 +219,7 @@ __device__ void conv2d(
     const T *kernel,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, c_in, h_in, w_in)
   // k: (c_out, c_in, h_k, w_k)
   const size_t *src_dims = info;
@@ -281,7 +281,7 @@ __device__ void conv_transpose1d(
     const T *kernel,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, c_in, l_in)
   // k: (c_in, c_out, l_k)
   const size_t *src_dims = info;
@@ -336,7 +336,7 @@ __device__ void conv_transpose2d(
     const T *kernel,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, c_in, h_in, w_in)
   // k: (c_in, c_out, h_k, w_k)
   const size_t *src_dims = info;
@@ -398,7 +398,7 @@ __device__ void avg_pool2d(
     const T *src,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, c_in, w_in, h_in)
   const size_t *src_dims = info;
   const size_t *src_s = info + 4;
@@ -450,7 +450,7 @@ __device__ void max_pool2d(
     const T *src,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, c_in, w_in, h_in)
   const size_t *src_dims = info;
   const size_t *src_s = info + 4;
@@ -507,7 +507,7 @@ __device__ void upsample_nearest2d(
     const T *src,
     T *dst
 ) {
-  const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   // src: (b_size, c_in, w_in, h_in)
   const size_t *src_dims = info;
   const size_t *src_s = info + 4;
@@ -552,7 +552,7 @@ __device__ void upsample_bilinear2d(
     const scalar_t *src,
     scalar_t *dst
 ) {
-    const size_t dst_i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t dst_i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     
     // src: (b_size, c_in, h_in, w_in)  // Standard NCHW layout
     const size_t *src_dims = info;

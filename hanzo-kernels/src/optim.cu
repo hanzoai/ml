@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 extern "C" __global__ void adamw_f32(
-    const uint32_t n,
+    const size_t n,
     const float lr,
     const float beta1,
     const float beta2,
@@ -17,7 +17,7 @@ extern "C" __global__ void adamw_f32(
     float *m,
     float *v
 ) {
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         const float gi = g[i] * grad_scale;
         const float mi = beta1 * m[i] + (1.0f - beta1) * gi;
         const float vi = beta2 * v[i] + (1.0f - beta2) * gi * gi;
@@ -37,10 +37,10 @@ static __device__ __forceinline__ float wsum(float x) {
 }
 
 // Each block's Σx² into `part[blockIdx.x]`; `sumsq_add` adds them in block order.
-extern "C" __global__ void sumsq_f32(const uint32_t n, const float *x, float *part) {
+extern "C" __global__ void sumsq_f32(const size_t n, const float *x, float *part) {
     __shared__ float partial[32];
     float acc = 0.0f;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         const float xi = x[i];
         acc += xi * xi;
     }
