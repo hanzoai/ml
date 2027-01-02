@@ -20,10 +20,10 @@ void qsa_index_score_f_(
 ) {
 uint total_thread_in_threadgroup = threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z;
 uint threads_per_simdgroup_checked = min(simd_size, threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z);
-threadgroup uchar dynamic_shared_mem[1040];
+threadgroup uchar dynamic_shared_mem[1152];
 // Shared array size: 256, 1024 bytes
 threadgroup float* shared_memory_8 = reinterpret_cast<threadgroup float*>(&dynamic_shared_mem[0]);
-// Shared array size: 4, 16 bytes
+// Shared array size: 32, 128 bytes
 threadgroup float* shared_memory_9 = reinterpret_cast<threadgroup float*>(&dynamic_shared_mem[1024]);
 uint l_mut_11;
 float l_mut_18;
@@ -39,7 +39,7 @@ const bool l_6 = l_4 || l_5;
 if (l_6) {
 return;}
 const uint l_7 = total_thread_in_threadgroup / simd_size;
-const bool l_10 = thread_index_in_threadgroup < uint(4);
+const bool l_10 = thread_index_in_threadgroup < uint(32);
 if (l_10) {
 shared_memory_9[thread_index_in_threadgroup] = float(0.0);
 }

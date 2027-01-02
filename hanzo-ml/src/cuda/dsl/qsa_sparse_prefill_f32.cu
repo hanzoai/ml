@@ -24,7 +24,7 @@ extern __shared__ __align__(4) uint8 dynamic_shared_mem[];
 uint32 *shared_memory_52 = reinterpret_cast<uint32*>(&dynamic_shared_mem[0]);
 // Shared array size: 1, 4 bytes
 uint32 *shared_memory_53 = reinterpret_cast<uint32*>(&dynamic_shared_mem[32]);
-// Shared array size: 16, 64 bytes
+// Shared array size: 64, 256 bytes
 float *shared_memory_54 = reinterpret_cast<float*>(&dynamic_shared_mem[36]);
 float l_mut_26;
 float l_mut_31;
@@ -44,7 +44,7 @@ uint32 l_mut_93;
 float l_mut_98;
 uint32 l_mut_105;
 uint32 l_mut_118;
-float l_mut_213;
+float l_mut_212;
 const uint32 l_0 = buffer_6[uint32(0)];
 const uint32 l_1 = buffer_6[uint32(1)];
 const uint32 l_2 = buffer_6[uint32(2)];
@@ -372,28 +372,28 @@ __syncthreads();
 l_mut_98 = float(-3.3999999521443642e38);
 
 for (uint32 l_mut_211 = uint32(0); l_mut_211 < l_89; ++l_mut_211) {
-const float l_212 = shared_memory_54[l_mut_211];
-l_mut_213 = l_212;
-const bool l_214 = l_14 > uint32(1);
-if (l_214) {
-const uint32 l_215 = uint32(8) + l_mut_211;
+l_mut_212 = float(0.0);
+
+for (uint32 l_mut_213 = uint32(0); l_mut_213 < l_14; ++l_mut_213) {
+const uint32 l_214 = l_mut_213 * uint32(8);
+const uint32 l_215 = l_214 + l_mut_211;
 const float l_216 = shared_memory_54[l_215];
-l_mut_213 = l_mut_213 + l_216;
+l_mut_212 = l_mut_212 + l_216;
 }
-const bool l_217 = l_mut_213 > l_mut_98;
+const bool l_217 = l_mut_212 > l_mut_98;
 if (l_217) {
-l_mut_98 = l_mut_213;
+l_mut_98 = l_mut_212;
 }
 }
-l_mut_213 = l_mut_98;
-const bool l_218 = l_mut_50 > l_mut_213;
+l_mut_212 = l_mut_98;
+const bool l_218 = l_mut_50 > l_mut_212;
 if (l_218) {
-l_mut_213 = l_mut_50;
+l_mut_212 = l_mut_50;
 }
 l_mut_98 = float(0.0);
 const bool l_219 = l_mut_50 > float(-3.0000000054977558e38);
 if (l_219) {
-const float l_220 = l_mut_50 - l_mut_213;
+const float l_220 = l_mut_50 - l_mut_212;
 const float l_221 = exp(l_220);
 l_mut_98 = l_221;
 }
@@ -404,15 +404,15 @@ l_mut_48 = l_mut_48 * l_mut_98;
 l_mut_49 = l_mut_49 * l_mut_98;
 
 for (uint32 l_mut_222 = uint32(0); l_mut_222 < l_89; ++l_mut_222) {
-const float l_223 = shared_memory_54[l_mut_222];
-l_mut_98 = l_223;
-const bool l_224 = l_14 > uint32(1);
-if (l_224) {
-const uint32 l_225 = uint32(8) + l_mut_222;
+l_mut_98 = float(0.0);
+
+for (uint32 l_mut_223 = uint32(0); l_mut_223 < l_14; ++l_mut_223) {
+const uint32 l_224 = l_mut_223 * uint32(8);
+const uint32 l_225 = l_224 + l_mut_222;
 const float l_226 = shared_memory_54[l_225];
 l_mut_98 = l_mut_98 + l_226;
 }
-const float l_227 = l_mut_98 - l_mut_213;
+const float l_227 = l_mut_98 - l_mut_212;
 const float l_228 = exp(l_227);
 l_mut_51 = l_mut_51 + l_228;
 const uint32 l_229 = shared_memory_52[l_mut_222];
@@ -563,39 +563,39 @@ const float l_317 = l_228 * l_316;
 l_mut_49 = l_mut_49 + l_317;
 }
 }
-l_mut_50 = l_mut_213;
+l_mut_50 = l_mut_212;
 __syncthreads();
 
 }
 }
-l_mut_213 = float(0.0);
+l_mut_212 = float(0.0);
 const bool l_318 = l_mut_51 > float(0.0);
 if (l_318) {
 const float l_319 = float(1.0) / l_mut_51;
-l_mut_213 = l_319;
+l_mut_212 = l_319;
 }
 const bool l_320 = threadIdxGlobal < l_3;
 if (l_320) {
 const uint32 l_321 = l_22 + threadIdxGlobal;
-const float l_322 = l_mut_46 * l_mut_213;
+const float l_322 = l_mut_46 * l_mut_212;
 buffer_5[l_321] = l_322;
 }
 const bool l_323 = l_23 < l_3;
 if (l_323) {
 const uint32 l_324 = l_22 + l_23;
-const float l_325 = l_mut_47 * l_mut_213;
+const float l_325 = l_mut_47 * l_mut_212;
 buffer_5[l_324] = l_325;
 }
 const bool l_326 = l_24 < l_3;
 if (l_326) {
 const uint32 l_327 = l_22 + l_24;
-const float l_328 = l_mut_48 * l_mut_213;
+const float l_328 = l_mut_48 * l_mut_212;
 buffer_5[l_327] = l_328;
 }
 const bool l_329 = l_25 < l_3;
 if (l_329) {
 const uint32 l_330 = l_22 + l_25;
-const float l_331 = l_mut_49 * l_mut_213;
+const float l_331 = l_mut_49 * l_mut_212;
 buffer_5[l_330] = l_331;
 }
 

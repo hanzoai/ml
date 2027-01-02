@@ -354,9 +354,11 @@ pub fn gdn_decode_mixer_128<F: Float>(
 
     let mut q_buf = SharedMemory::<f32>::new(128usize);
     let mut k_buf = SharedMemory::<f32>::new(128usize);
-    let mut sg_q = SharedMemory::<f32>::new(4usize);
-    let mut sg_k = SharedMemory::<f32>::new(4usize);
-    if tid < 4usize {
+    // One slot per plane: 128 lanes over planes of 8 (lavapipe), 16 (Mali), 32 or 64.
+    let nwarps = 128usize / (PLANE_DIM as usize);
+    let mut sg_q = SharedMemory::<f32>::new(16usize);
+    let mut sg_k = SharedMemory::<f32>::new(16usize);
+    if tid < 16usize {
         sg_q[tid] = 0.0f32;
         sg_k[tid] = 0.0f32;
     }
@@ -370,8 +372,12 @@ pub fn gdn_decode_mixer_128<F: Float>(
         sg_k[sg] = k_sq;
     }
     sync_cube();
-    let q_tot = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
-    let k_tot = sg_k[0] + sg_k[1] + sg_k[2] + sg_k[3];
+    let mut q_tot = 0.0f32;
+    let mut k_tot = 0.0f32;
+    for w in 0..nwarps {
+        q_tot += sg_q[w];
+        k_tot += sg_k[w];
+    }
     // q_scale = 1 / sqrt(128)
     q_buf[tid] = q_raw / (q_tot + 1e-6f32).sqrt() * 0.08838835f32;
     k_buf[tid] = k_raw / (k_tot + 1e-6f32).sqrt();
@@ -403,7 +409,7 @@ pub fn gdn_decode_mixer_128<F: Float>(
         y_val += sj * q_buf[j];
     }
 
-    if tid < 4usize {
+    if tid < 16usize {
         sg_q[tid] = 0.0f32;
     }
     sync_cube();
@@ -412,7 +418,10 @@ pub fn gdn_decode_mixer_128<F: Float>(
         sg_q[(UNIT_POS / PLANE_DIM) as usize] = y_sq;
     }
     sync_cube();
-    let y_tot = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
+    let mut y_tot = 0.0f32;
+    for w in 0..nwarps {
+        y_tot += sg_q[w];
+    }
     let inv_rms = 1.0f32 / (y_tot / 128.0f32 + eps).sqrt();
 
     let z_sig = 1.0f32 / (1.0f32 + (-zv).exp());
